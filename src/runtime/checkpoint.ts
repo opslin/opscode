@@ -18,7 +18,7 @@ export function checkpointTool(ledger: LedgerStore, scope: ToolScope): Tool {
       schema: {
         type: "object",
         properties: {
-          plan: { type: "array", items: { type: "object", properties: { step: { type: "string" }, status: { type: "string", enum: ["pending", "in_progress", "done"] } }, required: ["step", "status"] } },
+          plan: { type: "array", items: { type: "object", properties: { step: { type: "string" }, status: { type: "string", enum: ["pending", "in_progress", "done"] }, size: { type: "string", enum: ["hard", "normal", "chore"], description: "How hard the step is" }, done_when: { type: "string", description: "How to check it is done" }, risks: { type: "array", items: { type: "string" }, description: "What can go wrong (bad input, errors...): only those that apply" } }, required: ["step", "status"] } },
           decisions: { type: "array", items: { type: "string" }, description: "New decisions only" },
           next: { type: "string", description: "The next step" },
           notes: { type: "string", description: "Anything else the next engine needs" },

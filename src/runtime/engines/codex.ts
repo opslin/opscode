@@ -7,7 +7,8 @@ import { branchCreations, guardBranch } from "./branchGuard";
 import { autoAsks, classifyCommand, riskOf } from "./safety";
 import { skillsNote } from "./skillsNote";
 import { spawnProgram } from "../proc";
-import { relative, isAbsolute } from "node:path";
+import { relative, isAbsolute, join } from "node:path";
+import { readdirSync } from "node:fs";
 import type { PermissionMode } from "../../shared/protocol";
 import type { Engine, EngineInput, TurnHost } from "../turns";
 import { cleanEnv, type EngineStore } from "./detect";
@@ -15,6 +16,7 @@ import type { AccountStore } from "./accounts";
 import { CHIEF_MCP, FILE_LINK_NOTE, STEP_NOTE, priorContext, repoNote } from "./claude";
 import { DEVICES_MCP } from "../devices/mcp";
 import { codexAnswers, normalizeQuestions } from "../ask";
+import { brainUpdateNote } from "../brain";
 
 /**
  * Opscode mode -> Codex sandbox + approval policy. Codex's own sandbox (workspace-write) has no network, no Docker
@@ -278,16 +280,20 @@ export class CodexEngine implements Engine {
       await rpc.call("initialize", { clientInfo: { name: "opscode", title: "Opscode", version: "0.0.1" }, capabilities: null });
       rpc.notify("initialized");
       // Opscode's browser over MCP, for this turn only (the token dies when the turn ends).
+      const limits = !brain && host.limits ? { ...(host.limits.toolOutputTokens > 0 ? { tool_output_token_limit: host.limits.toolOutputTokens } : {}), ...(host.limits.compactTokens > 0 ? { model_auto_compact_token_limit: host.limits.compactTokens } : {}) } : {};
+      // The Godot tool server is only for Godot projects: elsewhere it is switched off for this thread (its tool list costs tokens on every step).
+      const godotOff = !brain && !isGodotProject(host.root) ? { "mcp_servers.godot-ai": { command: "godot-ai", enabled: false } } : {};
       const config = brain
         ? { [`mcp_servers.${CHIEF_MCP}`]: { url: brain.mcp.url, http_headers: { Authorization: `Bearer ${brain.mcp.token}` }, tool_timeout_sec: 600 }, ...BRAIN_CONFIG }
-        : host.devices ? { [`mcp_servers.${DEVICES_MCP}`]: { url: host.devices.url, http_headers: { Authorization: `Bearer ${host.devices.token}` }, tool_timeout_sec: 600 } } : undefined;
-      const common = { cwd: host.root, approvalPolicy: policy.approvalPolicy, sandbox: policy.sandbox, ...(chat.model ? { model: chat.model } : {}), ...(config ? { config } : {}) };
+        : host.devices || Object.keys(limits).length || Object.keys(godotOff).length ? { ...(host.devices ? { [`mcp_servers.${DEVICES_MCP}`]: { url: host.devices.url, http_headers: { Authorization: `Bearer ${host.devices.token}` }, tool_timeout_sec: 600 } } : {}), ...limits, ...godotOff } : undefined;
+      // approvalsReviewer "user": Opscode answers Codex's questions by risk (engines/safety.ts). Without this, a Codex set to "auto_review" starts a hidden reviewer chat that re-reads the whole conversation for each risky command (107M tokens in 29 such chats).
+      const common = { cwd: host.root, approvalsReviewer: "user", approvalPolicy: policy.approvalPolicy, sandbox: policy.sandbox, ...(chat.model ? { model: chat.model } : {}), ...(config ? { config } : {}) };
       let thread: Record<string, unknown> | null = null;
       if (chat.engine_session) {
         try { thread = await rpc.call("thread/resume", { threadId: chat.engine_session, ...common }); } catch { thread = null; }
       }
       const fresh = !thread;
-      const dev = brain ? "" : [host.memory ? `Notes the user keeps for this work (follow them as the user's own words):\n${host.memory}` : "", FILE_LINK_NOTE, STEP_NOTE, repoNote(host.root), host.devices?.note ?? "", skillsNote(host.skillFiles ?? [])].filter(Boolean).join("\n\n");
+      const dev = brain ? "" : [host.brain?.text ?? "", host.memory ? `Notes the user keeps for this work (follow them as the user's own words):\n${host.memory}` : "", FILE_LINK_NOTE, STEP_NOTE, repoNote(host.root), host.devices?.note ?? "", skillsNote(host.skillFiles ?? [])].filter(Boolean).join("\n\n");
       if (!thread) thread = await rpc.call("thread/start", { ...common, ...(brain ? { baseInstructions: brain.system } : {}), ...(dev ? { developerInstructions: dev } : {}) });
       threadId = String((thread.thread as { id?: unknown } | undefined)?.id ?? "");
       if (!threadId) throw new Error("Codex did not start a thread");
@@ -307,6 +313,11 @@ export class CodexEngine implements Engine {
         if (injected) host.handoffSent?.("inject", (h.kind === "update" ? h.text : h.bare).length + h.messages.reduce((n, m) => n + m.text.length, 0));
         else { lead = `${h.text}\n\n`; host.handoffSent?.("message", h.text.length); }
       }
+      // Notes from the project memory that match this message and were not given to this chat before.
+      if (!fresh && !brain && host.memoryNew) lead = `Notes from your project memory for this message (follow them as the user's own words):\n${host.memoryNew}\n\n${lead}`;
+      // A rules file changed since this chat last saw the brain: tell it once.
+      if (!fresh && !brain && host.brain && chat.brain !== host.brain.version) lead = `${brainUpdateNote(host.brain.text)}\n\n${lead}`;
+      if (!brain && host.brain && (fresh || chat.brain !== host.brain.version)) host.setEngineState({ brain: host.brain.version });
       const text = lead + input.text;
       // Reference images (brand logo, earlier assets) go in as local images, like `codex exec -i`.
       const imgs = (input.images ?? []).map((path) => ({ type: "localImage", path }));
@@ -318,4 +329,15 @@ export class CodexEngine implements Engine {
       if (!exited) rpc.close();
     }
   }
+}
+
+/** A Godot project has a project.godot file in its folder or one or two levels down. */
+export function isGodotProject(root: string): boolean {
+  const look = (dir: string, depth: number): boolean => {
+    let names: import("node:fs").Dirent[];
+    try { names = readdirSync(dir, { withFileTypes: true }); } catch { return false; }
+    if (names.some((e) => e.isFile() && e.name === "project.godot")) return true;
+    return depth > 0 && names.some((e) => e.isDirectory() && !e.name.startsWith(".") && e.name !== "node_modules" && look(join(dir, e.name), depth - 1));
+  };
+  return look(root, 2);
 }

@@ -46,7 +46,7 @@ export class ChatStore {
 
   list(workspaceId?: string): ChatMeta[] {
     return this.chats
-      .filter((c) => !c.voice && (workspaceId === undefined || c.workspace_id === workspaceId))
+      .filter((c) => !c.voice && !c.review && (workspaceId === undefined || c.workspace_id === workspaceId))
       .map((c) => ({ ...c }))
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
   }
@@ -78,6 +78,17 @@ export class ChatStore {
     this.saveMeta();
     return { ...c };
   }
+
+  /** Marks a chat as a second-model review's hidden chat. */
+  setReview(id: string, review: { of: string }): ChatMeta | undefined {
+    const c = this.get(id);
+    if (!c) return undefined;
+    c.review = review;
+    this.saveMeta();
+    return { ...c };
+  }
+  /** Ids of every review chat (leftovers of a crash are swept at start). */
+  reviewChatIds(): string[] { return this.chats.filter((c) => c.review).map((c) => c.id); }
 
   /** Ids of every voice agent chat (leftovers of a crash are swept at start). */
   voiceChatIds(): string[] { return this.chats.filter((c) => c.voice).map((c) => c.id); }
@@ -119,11 +130,36 @@ export class ChatStore {
     return { ...c };
   }
 
+  /** Auto model on (level) or off (null). Not touched by the router's own switches. */
+  setAuto(id: string, auto: ChatMeta["auto"] | null): ChatMeta | undefined {
+    const c = this.get(id);
+    if (!c) return undefined;
+    if (auto) c.auto = auto; else delete c.auto;
+    this.saveMeta();
+    return { ...c };
+  }
+
   /** Pins the account an engine runs on in this chat. */
   pinAccount(id: string, engine: AgentEngineId, account: string): ChatMeta | undefined {
     const c = this.get(id);
     if (!c) return undefined;
     c.accounts = { ...(c.accounts ?? {}), [engine]: account };
+    this.saveMeta();
+    return { ...c };
+  }
+
+  /** The engine's session is let go (the chat, its messages and its record stay): the next message starts a fresh session. */
+  forgetSession(id: string): ChatMeta | undefined {
+    const c = this.get(id);
+    if (!c) return undefined;
+    if (isAgentEngine(c.engine) && c.engine_sessions?.[c.engine]) {
+      const s = { ...c.engine_sessions };
+      delete s[c.engine];
+      if (Object.keys(s).length) c.engine_sessions = s; else delete c.engine_sessions;
+    }
+    delete c.engine_session;
+    delete c.brain;
+    if (c.usage) { delete c.usage.context_tokens; delete c.usage.context_window; }
     this.saveMeta();
     return { ...c };
   }
@@ -188,13 +224,14 @@ export class ChatStore {
   }
 
   /** What an engine reports after a turn: its session id and token usage. */
-  setEngineState(id: string, patch: { engine_session?: string; usage?: import("../shared/protocol").ChatUsage; connectors?: import("../shared/protocol").ChatConnector[] }): ChatMeta | undefined {
+  setEngineState(id: string, patch: { brain?: string; engine_session?: string; usage?: import("../shared/protocol").ChatUsage; connectors?: import("../shared/protocol").ChatConnector[] }): ChatMeta | undefined {
     const c = this.get(id);
     if (!c) return undefined;
     if (patch.engine_session) {
       c.engine_session = patch.engine_session;
       if (isAgentEngine(c.engine)) c.engine_sessions = { ...(c.engine_sessions ?? {}), [c.engine]: patch.engine_session };
     }
+    if (patch.brain !== undefined) c.brain = patch.brain;
     if (patch.usage) c.usage = patch.usage;
     if (patch.connectors) c.connectors = patch.connectors;
     this.saveMeta();

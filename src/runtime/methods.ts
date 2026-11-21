@@ -4,6 +4,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   PERMISSION_MODES,
+  NOTE_KINDS,
   ASK_LIMITS,
   ErrorCode,
   LIMITS,
@@ -16,6 +17,7 @@ import {
 } from "../shared/protocol";
 import { listDir, readFile, readFileChunk, writeFile } from "./files";
 import { BRANCH_RULES, type BranchRules } from "./engines/branchGuard";
+import { BRAIN_BUDGET_CHARS, brainFor } from "./brain";
 import { importPaths, saveBlob, thumbnail, voiceNotePath, LIMITS as ATTACH_LIMITS } from "./attachments";
 import { resolveExisting, rootOf } from "./paths";
 import {
@@ -76,6 +78,8 @@ export interface MethodDeps {
   workspaces: WorkspaceStore;
   terminals: TerminalManager;
   turns: TurnManager;
+  /** The project brain (rules, notes, taste for every engine) and the person's taste file. */
+  brain: { compile(root: string): import("./brain").Brain; tasteGet(): string; tasteSet(text: string): void };
   providers: ProviderStore;
   memory: MemoryStore;
   chats: ChatStore;
@@ -345,6 +349,32 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
     }, ASK_LIMITS.QUESTIONS)), skip: optional(bool) }), (p) =>
       deps.turns.answer(p.turn_id, p.call_id, p.answers?.map((a) => ({ id: a.id, picks: a.picks, ...(a.other !== undefined ? { other: a.other } : {}) })), p.skip === true)),
   );
+  // What every engine knows about a project: the sources, their size, and what each engine is given.
+  def("brain.get", method(true, object({ workspace_id: id }), (p) => {
+    const w = workspaceOr404(p.workspace_id);
+    const brain = deps.brain.compile(rootOf(w));
+    const engines = ["claude-code", "codex", "antigravity", "qoder", "api"].map((e) => {
+      const b = brainFor(brain, e);
+      return { engine: e, tokens: b.tokens, version: b.version, skipped: b.skipped };
+    });
+    return {
+      sources: brain.parts.map((x) => ({ kind: x.kind, label: x.label, ...(x.path ? { path: x.path } : {}), tokens: x.tokens, read_by: x.readBy, ...(x.deduped ? { deduped: x.deduped } : {}) })),
+      engines,
+      conflicts: brain.conflicts,
+      budget_tokens: Math.round(BRAIN_BUDGET_CHARS / 4),
+      taste: deps.brain.tasteGet(),
+      memory: (() => {
+        const all = deps.memory.list().filter((n) => n.scope === "global" || n.scope === w.id);
+        return {
+          kept: all.filter((n) => n.state === "kept").length,
+          drafts: all.filter((n) => n.state === "draft").map((n) => ({ id: n.id, body: n.body, kind: n.kind ?? null, scope: n.scope === "global" ? "global" : "project", from_chat: n.source?.by === "chat" })),
+          always: all.filter((n) => n.state === "kept" && (n.pinned || !n.kind || n.kind === "rule" || n.kind === "taste")).length,
+          stale: deps.memory.stale(w.id).map((n) => ({ id: n.id, title: n.title, body: n.body.slice(0, 160) })),
+        };
+      })(),
+    };
+  }));
+  def("brain.taste.set", method(true, object({ text: str({ max: 20_000 }) }), (p) => { deps.brain.tasteSet(p.text); return { ok: true }; }));
   // The project's rule for new git branches: ask (default), stay on the current branch, or allow new ones.
   def("branch.rule", method(true, object({ workspace_id: id }), (p) => { workspaceOr404(p.workspace_id); return { rule: deps.branches.get(p.workspace_id) }; }));
   def("branch.rule.set", method(true, object({ workspace_id: id, rule: oneOf(...BRANCH_RULES) }), (p) => { workspaceOr404(p.workspace_id); deps.branches.set(p.workspace_id, p.rule); return { rule: p.rule }; }));
@@ -499,7 +529,22 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
     method(true, object({ chat_id: id, engine: engineId, model: optional(str({ min: 1, max: 120 })), effort: optional(effort) }), (p) => {
       chatOr404(p.chat_id);
       if (deps.turns.runningChats().includes(p.chat_id)) throw fail.conflict("wait for the current reply to finish");
+      // The person's own pick wins: Auto model is turned off for this chat.
+      deps.chats.setAuto(p.chat_id, null);
       const chat = deps.chats.setEngine(p.chat_id, { engine: p.engine, model: p.model, effort: p.effort });
+      chatsChanged();
+      return { chat };
+    }),
+  );
+  def(
+    "chat.set_auto",
+    method(true, object({ chat_id: id, level: optional(oneOf("max", "balanced", "saver")), codex_for_build: optional(bool), off: optional(bool) }), (p) => {
+      const c = chatOr404(p.chat_id);
+      if (deps.turns.runningChats().includes(p.chat_id)) throw fail.conflict("wait for the current reply to finish");
+      if (p.off) { const chat = deps.chats.setAuto(p.chat_id, null); chatsChanged(); return { chat }; }
+      if (c.chief || c.voice || c.origin) throw fail.invalid("Auto model is for normal chats");
+      if (c.engine !== "claude-code" && c.engine !== "codex") throw fail.invalid("Auto model works with Claude Code and Codex chats");
+      const chat = deps.chats.setAuto(p.chat_id, { level: p.level ?? c.auto?.level ?? "balanced", ...(p.codex_for_build ?? c.auto?.codex_for_build ? { codex_for_build: true } : {}), ...(c.auto?.last_tier ? { last_tier: c.auto.last_tier } : {}) });
       chatsChanged();
       return { chat };
     }),
@@ -653,16 +698,16 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
   def("memory.list", method(true, object({}), () => ({ notes: deps.memory.list() })));
   def(
     "memory.add",
-    method(true, object({ body: str({ min: 1, max: 4000 }), title: optional(str({ max: 400 })), scope: noteScope, pinned: optional(bool) }), (p) => {
+    method(true, object({ body: str({ min: 1, max: 4000 }), title: optional(str({ max: 400 })), scope: noteScope, pinned: optional(bool), kind: optional(oneOf(...NOTE_KINDS)) }), (p) => {
       if (p.scope !== "global") workspaceOr404(p.scope);
-      const note = guardNote(() => deps.memory.add({ body: p.body, title: p.title, scope: p.scope, pinned: p.pinned }));
+      const note = guardNote(() => deps.memory.add({ body: p.body, title: p.title, scope: p.scope, pinned: p.pinned, ...(p.kind ? { kind: p.kind } : {}) }));
       notesChanged();
       return { note };
     }),
   );
   def(
     "memory.update",
-    method(true, object({ id, body: optional(str({ min: 1, max: 4000 })), title: optional(str({ max: 400 })), scope: optional(noteScope), state: optional(noteState), pinned: optional(bool) }), (p) => {
+    method(true, object({ id, body: optional(str({ min: 1, max: 4000 })), title: optional(str({ max: 400 })), scope: optional(noteScope), state: optional(noteState), pinned: optional(bool), kind: optional(oneOf(...NOTE_KINDS)), checked: optional(bool) }), (p) => {
       if (p.scope !== undefined && p.scope !== "global") workspaceOr404(p.scope);
       const { id: noteId, ...patch } = p;
       const note = guardNote(() => deps.memory.update(noteId, patch));
@@ -691,6 +736,13 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
     method(true, object({ id }), (p) => {
       if (!guardNote(() => deps.mcp.remove(p.id))) throw fail.notFound("no such server");
       return { removed: true };
+    }),
+  );
+  def(
+    "mcp.set_exposure",
+    method(true, object({ id, mode: oneOf("research", "all") }), (p) => {
+      if (!guardNote(() => deps.mcp.setExposure(p.id, p.mode))) throw fail.notFound("no such server");
+      return { servers: deps.mcp.list() };
     }),
   );
   def(

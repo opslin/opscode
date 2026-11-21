@@ -34,7 +34,26 @@ export interface LedgerTurn {
 }
 
 export type PlanStatus = "pending" | "in_progress" | "done";
-export interface PlanStep { step: string; status: PlanStatus }
+export type StepSize = "hard" | "normal" | "chore";
+/** A plan step. size / done_when / risks come from the planning model (R2): how hard it is, how to check it, what can go wrong. */
+export interface PlanStep { step: string; status: PlanStatus; size?: StepSize; done_when?: string; risks?: string[] }
+
+const stepSize = (v: unknown): StepSize | undefined => { const x = String(v ?? "").toLowerCase(); return x === "hard" || x === "normal" || x === "chore" ? x : x === "easy" || x === "small" ? "chore" : undefined; };
+const keyOf = (t: string): string => t.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+/** The extra fields of one plan item as sent by a model (size, done_when, risks), cleaned and clipped. */
+function stepExtras(x: unknown): Pick<PlanStep, "size" | "done_when" | "risks"> {
+  const o = (x && typeof x === "object" ? x : {}) as Record<string, unknown>;
+  const size = stepSize(o.size);
+  const done = typeof o.done_when === "string" ? redact(clip(o.done_when.trim(), 200)) : "";
+  const risks = Array.isArray(o.risks) ? o.risks.map((r) => redact(clip(String(r ?? "").trim(), 120))).filter(Boolean).slice(0, 6) : [];
+  return { ...(size ? { size } : {}), ...(done ? { done_when: done } : {}), ...(risks.length ? { risks } : {}) };
+}
+/** A status-only update of the same plan (TodoWrite, the engine's own plan) keeps what the planner said about each step. */
+function carryExtras(next: PlanStep[], old: PlanStep[] | undefined): PlanStep[] {
+  if (!old?.length) return next;
+  const by = new Map(old.map((o) => [keyOf(o.step), o] as const));
+  return next.map((n) => { const o = by.get(keyOf(n.step)); return o && !n.size && !n.done_when && !n.risks ? { ...n, ...(o.size ? { size: o.size } : {}), ...(o.done_when ? { done_when: o.done_when } : {}), ...(o.risks ? { risks: o.risks } : {}) } : n; });
+}
 /** Who wrote something: the engine, and the model when known ("codex/gpt-6.1-sol"). */
 export interface ByLine { text: string; by: string; at: string }
 
@@ -69,7 +88,7 @@ export interface Ledger {
 /** A ledger as read: with the commands that still fail (no later passing run of the same command). */
 export type LedgerView = Ledger & { open_errors: LedgerCommand[] };
 
-const CAP = { steps: 30, step: 300, decisions: 12, decision: 400, next: 600, notes: 1500, files: 80, commands: 12, users: 6, turns: 20, denied: 6, goal: 1200, user: 1500, reply: 2000, detail: 400 } as const;
+const CAP = { steps: 30, step: 300, decisions: 12, decision: 400, next: 600, notes: 3000, files: 80, commands: 12, users: 6, turns: 20, denied: 6, goal: 1200, user: 1500, reply: 2000, detail: 400 } as const;
 
 const READ_TOOLS = new Set(["Read", "read_file"]);
 const WRITE_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit", "write_file"]);
@@ -161,7 +180,7 @@ export function planMarkdown(l: Ledger): string {
     `Goal: ${l.goal || "(not stated)"}`,
     "",
     "## Plan",
-    ...(l.plan?.steps.length ? l.plan.steps.map((p, i) => `${i + 1}. ${mark(p.status)} ${p.step}${p.status === "in_progress" ? " (in progress)" : ""}`) : ["(no plan yet)"]),
+    ...(l.plan?.steps.length ? l.plan.steps.flatMap((p, i) => [`${i + 1}. ${mark(p.status)} ${p.step}${p.size ? ` [${p.size}]` : ""}${p.status === "in_progress" ? " (in progress)" : ""}`, ...(p.done_when ? [`   - Done when: ${p.done_when}`] : []), ...(p.risks?.length ? [`   - What can go wrong (handle and test): ${p.risks.join("; ")}`] : [])]) : ["(no plan yet)"]),
     ...(l.plan?.explanation ? ["", l.plan.explanation] : []),
     ...(l.decisions.length ? ["", "## Decisions (do not redo)", ...l.decisions.map((d) => `- ${d.text} (${d.by})`)] : []),
     ...(l.next ? ["", "## Next step", l.next.text] : []),
@@ -333,15 +352,19 @@ export class LedgerStore {
   }
 
   /** The engine's own plan (Codex turn/plan/updated, Claude TodoWrite): replaces the plan. */
+  /** Called when a chat's plan was set (by an engine's own plan or by task_checkpoint): the screen shows it as a checklist. */
+  onPlan?: (chatId: string, plan: NonNullable<Ledger["plan"]>) => void;
+
   setPlan(chatId: string, steps: { step: string; status: unknown }[], explanation?: string): void {
     const l = this.load(chatId, true);
     if (!l) return;
-    const clean = steps.map((x) => ({ step: redact(clip(String(x.step ?? "").trim(), CAP.step)), status: planStatus(x.status) })).filter((x) => x.step).slice(0, CAP.steps);
+    const clean = carryExtras(steps.map((x) => ({ step: redact(clip(String(x.step ?? "").trim(), CAP.step)), status: planStatus(x.status) })).filter((x) => x.step).slice(0, CAP.steps), l.plan?.steps);
     if (!clean.length) return;
     this.planTouched.add(chatId);
     l.plan = { steps: clean, by: this.byOf.get(chatId) ?? "unknown", at: now(), ...(explanation?.trim() ? { explanation: redact(clip(explanation.trim(), CAP.notes)) } : {}) };
     this.touch(chatId, l);
     this.writePlanFile(l);
+    try { this.onPlan?.(chatId, l.plan); } catch { /* the screen is best effort */ }
   }
 
   /** task_checkpoint: the model saves the plan, decisions, next step and notes. Returns the plan file's path (relative), if written. */
@@ -352,9 +375,9 @@ export class LedgerStore {
     const at = now();
     const saved: string[] = [];
     if (Array.isArray(c.plan)) {
-      const steps = c.plan.map((x) => (typeof x === "string" ? { step: x, status: "pending" } : { step: String((x as Record<string, unknown>)?.step ?? ""), status: (x as Record<string, unknown>)?.status }));
-      const clean = steps.map((x) => ({ step: redact(clip(x.step.trim(), CAP.step)), status: planStatus(x.status) })).filter((x) => x.step).slice(0, CAP.steps);
-      if (clean.length) { l.plan = { steps: clean, by, at }; this.planTouched.add(chatId); saved.push(`plan (${clean.length} steps)`); }
+      const steps = c.plan.map((x) => (typeof x === "string" ? { step: x, status: "pending", extras: {} } : { step: String((x as Record<string, unknown>)?.step ?? ""), status: (x as Record<string, unknown>)?.status, extras: stepExtras(x) }));
+      const clean = carryExtras(steps.map((x) => ({ step: redact(clip(x.step.trim(), CAP.step)), status: planStatus(x.status), ...x.extras })).filter((x) => x.step).slice(0, CAP.steps), l.plan?.steps);
+      if (clean.length) { l.plan = { steps: clean, by, at }; this.planTouched.add(chatId); saved.push(`plan (${clean.length} steps)`); try { this.onPlan?.(chatId, l.plan); } catch { /* the screen is best effort */ } }
     }
     const decisions = Array.isArray(c.decisions) ? c.decisions : typeof c.decisions === "string" ? [c.decisions] : [];
     for (const d of decisions) {

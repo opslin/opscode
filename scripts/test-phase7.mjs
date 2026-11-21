@@ -150,7 +150,7 @@ try {
   step(textEv("looking"));
   let turn = await submit(c2.id, "mode read");
   await waitFor(() => finished(turn), 8000);
-  t.check("read mode offers only read tools (and run_agent, whose helpers are read-only there; skill_find only searches; task_checkpoint only saves the plan; ask_user only asks the person)", JSON.stringify(toolNames()) === JSON.stringify(["ask_user", "list_dir", "read_file", "run_agent", "save_note", "skill_find", "task_checkpoint", "use_skill"]), toolNames().join(","));
+  t.check("read mode offers only read tools (and run_agent, whose helpers are read-only there; skill_find only searches; task_checkpoint only saves the plan; ask_user only asks the person; history_search only reads this chat)", JSON.stringify(toolNames()) === JSON.stringify(["ask_user", "code_find", "code_outline", "code_read", "history_search", "list_dir", "read_file", "run_agent", "save_note", "skill_find", "task_checkpoint", "use_skill"]), toolNames().join(","));
   step(toolEv("w1", "write_file", { path: "nope.txt", content: "x" }));
   step(textEv("ok"));
   turn = await submit(c2.id, "write anyway");

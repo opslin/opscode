@@ -21,13 +21,21 @@ import { ErrorState } from "@/components/assistant-ui/elements/error-state";
 
 export type MsgPart =
   | { kind: "text"; text: string }
+  | { kind: "plan"; steps: PlanStepV[]; by?: string; missing?: string[] }
+  | { kind: "check"; items: { level: "fail" | "warn"; text: string }[]; review?: { state: "running" | "done" | "failed"; by: string; count?: number; note?: string } }
+  | { kind: "route"; role: "plan" | "build" | "chore" | "fix"; tier: string; engine: string; model?: string; effort?: string; reasons: string[]; from?: { engine?: string; model?: string }; fresh?: boolean; note?: string }
   | { kind: "tool"; call_id: string; tool: string; summary: string; detail?: string; status: "awaiting_approval" | "awaiting_answer" | "running" | "done" | "error" | "denied"; output?: string; branch?: { names: string[]; current: string }; choices?: { id: string; label: string; hint?: string }[]; questions?: AskQ[]; answers?: { id: string; picks: string[]; other?: string }[]; skipped?: boolean };
+interface PlanStepV { step: string; status: "pending" | "in_progress" | "done"; size?: "hard" | "normal" | "chore"; done_when?: string; risks?: string[] }
 interface AskQ { id: string; header?: string; question: string; options: { label: string; description?: string }[]; multi?: boolean }
 export interface MsgSnap { turnId: string; parts: MsgPart[]; status: "streaming" | "complete" | "interrupted" | "failed"; error?: string; startedAt?: number; endedAt?: number }
 export interface MsgHandlers {
   approve(callId: string, allow: boolean, remember?: "allow" | "current", choice?: string): void;
   /** Opens the question card of this call again (it sits on top of the message box). */
   openQuestion?(callId: string): void;
+  /** The reply ended with plan steps still open: continue with the rest. */
+  continuePlan?(): void;
+  /** The done check found something: send the list back to the engine to fix. */
+  fixChecks?(items: { level: "fail" | "warn"; text: string }[]): void;
   continue?(): void;
   retry?(): void;
   /** Opscode's markdown renderer: text -> a DOM node. */
@@ -67,6 +75,90 @@ function diffOf(tool: string, detail: string | undefined): { lines: DiffLine[]; 
   }
   if (!lines.length) return null;
   return { lines: lines.slice(0, 80), add: lines.filter((l) => l.kind === "added").length, del: lines.filter((l) => l.kind === "removed").length };
+}
+
+const ROLE_NAME = { plan: "Plan", build: "Build", chore: "Quick change", fix: "Fix" } as const;
+const modelShort = (engine: string, model?: string): string => {
+  if (!model) return engine === "codex" ? "Codex" : "Claude";
+  if (/opus/i.test(model)) return "Opus";
+  if (/sonnet/i.test(model)) return "Sonnet";
+  if (/haiku/i.test(model)) return "Haiku";
+  return engine === "codex" ? `Codex ${model.replace(/^gpt-/, "")}` : model;
+};
+
+/** Auto model: which model this reply ran on and why (a small chip above the reply). */
+function RouteChip({ r }: { r: Extract<MsgPart, { kind: "route" }> }) {
+  const why = [...r.reasons, r.from ? `changed from ${modelShort(r.from.engine ?? r.engine, r.from.model)}` : "", r.fresh ? "started a fresh session with the hand-off, so nothing was re-read" : "", r.note ?? ""].filter(Boolean).join(". ");
+  return (
+    <div className="route-chip" data-slot="route-chip" title={why}>
+      <b>{modelShort(r.engine, r.model)}</b>
+      <span>{ROLE_NAME[r.role]}{r.effort ? ` · ${r.effort}` : ""}</span>
+    </div>
+  );
+}
+
+/** "Check before done": what Opscode found when the reply ended (local, no model), and what a second model found when it reviewed the work. */
+function CheckCard({ items, review, onFix }: { items: { level: "fail" | "warn"; text: string }[]; review?: { state: "running" | "done" | "failed"; by: string; count?: number; note?: string }; onFix?: () => void }) {
+  const fails = items.filter((x) => x.level === "fail").length;
+  const reviewLine = review
+    ? review.state === "running" ? `${review.by} is reviewing the finished work…`
+      : review.state === "failed" ? `The review by ${review.by} did not finish${review.note ? `: ${review.note}` : ""}.`
+        : review.count ? `Reviewed by ${review.by}: ${review.count} ${review.count === 1 ? "problem" : "problems"} listed above.` : `Reviewed by ${review.by}: no real problems found.`
+    : "";
+  return (
+    <div className="check-card" data-state={items.length ? (fails ? "fail" : "warn") : "review"} data-slot="check-card" data-review={review?.state}>
+      <div className="check-head"><span className="check-title">{items.length || !review ? "Check before done" : "Review"}</span>{items.length ? <span className="check-count">{items.length} {items.length === 1 ? "thing" : "things"} to look at</span> : null}</div>
+      {items.length ? (
+        <ul className="check-items">
+          {items.map((x, i) => (
+            <li key={i} data-level={x.level}><span className="check-mark">{x.level === "fail" ? "✕" : "!"}</span><span className="check-text">{x.text}</span></li>
+          ))}
+        </ul>
+      ) : null}
+      {reviewLine ? <div className="check-review" data-slot="check-review">{reviewLine}</div> : null}
+      {onFix && items.length && review?.state !== "running" ? <div className="check-foot"><button type="button" onClick={onFix}>Fix these</button></div> : null}
+    </div>
+  );
+}
+
+/** The engine's plan as a checklist: live while it works, and what is left when the reply ends. */
+function PlanCard({ plan, finished, onContinue }: { plan: Extract<MsgPart, { kind: "plan" }>; finished: boolean; onContinue?: () => void }) {
+  const done = plan.steps.filter((s) => s.status === "done").length;
+  const left = plan.steps.length - done;
+  const [open, setOpen] = useState(true);
+  return (
+    <div className="plan-card" data-state={finished && left ? "open-steps" : done === plan.steps.length ? "done" : "working"} data-slot="plan-card">
+      <button type="button" className="plan-head" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <span className="plan-title">Plan</span>
+        <span className="plan-count">{done}/{plan.steps.length}</span>
+        <span className="plan-bar"><span style={{ width: `${Math.round((done / plan.steps.length) * 100)}%` }} /></span>
+      </button>
+      {open ? (
+        <ol className="plan-steps">
+          {plan.steps.map((s, i) => (
+            <li key={i} data-status={s.status}>
+              <span className="plan-mark">{s.status === "done" ? "✓" : s.status === "in_progress" ? "›" : ""}</span>
+              <span className="plan-text" title={[s.done_when ? `Done when: ${s.done_when}` : "", s.risks?.length ? `Can go wrong: ${s.risks.join("; ")}` : ""].filter(Boolean).join("\n") || undefined}>{s.step}</span>
+              {s.size && s.size !== "normal" ? <span className="plan-size" data-size={s.size}>{s.size}</span> : null}
+              {s.risks?.length ? <span className="plan-risks" title={`Can go wrong: ${s.risks.join("; ")}`}>{s.risks.length} to test</span> : null}
+            </li>
+          ))}
+        </ol>
+      ) : null}
+      {plan.missing?.length ? (
+        <div className="plan-missing" data-slot="plan-missing">
+          <strong>May be missing from the plan</strong> (a guess, please look):
+          <ul>{plan.missing.map((a, i) => <li key={i}>{a}</li>)}</ul>
+        </div>
+      ) : null}
+      {finished && left ? (
+        <div className="plan-left" data-slot="plan-left">
+          <span>{left} {left === 1 ? "step is" : "steps are"} not done.</span>
+          {onContinue ? <button type="button" onClick={onContinue}>Continue</button> : null}
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 /** What a question card left in the chat: waiting (with Open), what you chose, or skipped. */
@@ -149,12 +241,16 @@ export function Message({ m, on }: { m: MsgSnap; on: MsgHandlers }) {
   const now = useTick(streaming);
   const [open, setOpen] = useState(false);
   const tools = m.parts.filter((p): p is Extract<MsgPart, { kind: "tool" }> => p.kind === "tool");
+  const plan = m.parts.find((p): p is Extract<MsgPart, { kind: "plan" }> => p.kind === "plan");
+  const check = m.parts.find((p): p is Extract<MsgPart, { kind: "check" }> => p.kind === "check");
+  const route = m.parts.find((p): p is Extract<MsgPart, { kind: "route" }> => p.kind === "route");
   const lastTool = m.parts.reduce((n, p, i) => (p.kind === "tool" ? i : n), -1);
   // The answer is the text after the last tool; text before it is commentary inside the work.
   const answer = m.parts.slice(lastTool + 1).filter((p): p is { kind: "text"; text: string } => p.kind === "text").map((p) => p.text).join("");
   const asking = tools.filter((p) => p.status === "awaiting_approval");
   const questions = tools.filter((p) => !!p.questions?.length);
   const entries: RunActivityEntry[] = m.parts.slice(0, lastTool + 1).flatMap((p, i): RunActivityEntry[] => {
+    if (p.kind === "plan" || p.kind === "check" || p.kind === "route") return [];
     if (p.kind === "text") return p.text.trim() ? [{ id: `t${i}`, kind: "commentary", label: p.text.trim().split("\n")[0]!.slice(0, 120), content: <Markdown text={p.text} md={on.markdown} /> }] : [];
     if (p.status === "awaiting_approval" || p.questions?.length) return [];
     const Icon = ICON[p.tool] ?? WrenchIcon;
@@ -177,6 +273,9 @@ export function Message({ m, on }: { m: MsgSnap; on: MsgHandlers }) {
           onOpenChange={setOpen}
         />
       ) : null}
+      {route ? <RouteChip r={route} /> : null}
+      {plan ? <PlanCard plan={plan} finished={m.status === "complete"} {...(on.continuePlan ? { onContinue: on.continuePlan } : {})} /> : null}
+      {check ? <CheckCard items={check.items} {...(check.review ? { review: check.review } : {})} {...(on.fixChecks ? { onFix: () => on.fixChecks!(check.items) } : {})} /> : null}
       {questions.map((p) => <AskLine key={p.call_id} p={p} {...(on.openQuestion ? { open: () => on.openQuestion!(p.call_id) } : {})} />)}
       {asking.map((p) => p.choices?.length ? (
         // More than one way to say yes (where a skill is installed): one button per choice, what each means in the details.

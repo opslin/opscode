@@ -19,6 +19,7 @@ import { skillsNote } from "./skillsNote";
 import { CHIEF_MCP, FILE_LINK_NOTE, STEP_NOTE, priorContext, repoNote } from "./claude";
 import { DEVICES_MCP } from "../devices/mcp";
 import { QUESTION_BLOCK_NOTE } from "../ask";
+import { brainUpdateNote } from "../brain";
 
 /** The voice agent's own tool a call belongs to (agents name MCP tools like `mcp_opscode_chief_work_status`), if any. */
 function chiefToolOf(tools: { def: { name: string }; describe(i: Record<string, unknown>): { summary: string } }[], u: Record<string, unknown>): (typeof tools)[number] | undefined {
@@ -285,7 +286,11 @@ export class AcpEngine implements Engine {
       let lead = "";
       if (input.handoff) { lead = `${input.handoff.text}\n\n`; host.handoffSent?.("message", input.handoff.text.length); }
       else if (fresh) lead = priorContext(input.history);
-      const notes = brain ? `<instructions>\n${brain.system}\n</instructions>` : [host.memory ? `Notes the user keeps for this work (follow them as the user's own words):\n${host.memory}` : "", FILE_LINK_NOTE, STEP_NOTE, repoNote(host.root), host.devices && init.mcpHttp ? host.devices.note : QUESTION_BLOCK_NOTE, skillsNote(host.skillFiles ?? [])].filter(Boolean).join("\n\n");
+      const notes = brain ? `<instructions>\n${brain.system}\n</instructions>` : [host.brain?.text ?? "", host.memory ? `Notes the user keeps for this work (follow them as the user's own words):\n${host.memory}` : "", FILE_LINK_NOTE, STEP_NOTE, repoNote(host.root), host.devices && init.mcpHttp ? host.devices.note : QUESTION_BLOCK_NOTE, skillsNote(host.skillFiles ?? [])].filter(Boolean).join("\n\n");
+      if (!fresh && !brain && host.memoryNew) lead = `Notes from your project memory for this message (follow them as the user's own words):\n${host.memoryNew}\n\n${lead}`;
+      // A rules file changed since this chat last saw the brain: tell it once. The brain is marked as seen either way.
+      if (!fresh && !brain && host.brain && chat.brain !== host.brain.version) lead = `${brainUpdateNote(host.brain.text)}\n\n${lead}`;
+      if (!brain && host.brain && (fresh || chat.brain !== host.brain.version)) host.setEngineState({ brain: host.brain.version });
       const text = `${fresh && notes ? `${notes}\n\n` : ""}${lead}${input.text}`;
       const blocks: Record<string, unknown>[] = [{ type: "text", text }];
       if (init.image) {

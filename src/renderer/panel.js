@@ -267,7 +267,7 @@ const note = (text) => h("p", { class: "ov-note" }, text);
 function overviewSurface(ctx) {
   const body = h("div", { class: "ov" });
   const root = h("div", { class: "sp-scroll" }, body);
-  const open = { environment: true, context: ctx.tab.params?.focus === "context", connectors: false, changes: true, servers: false, agents: false };
+  const open = { environment: true, context: ctx.tab.params?.focus === "context", knowledge: false, connectors: false, changes: true, servers: false, agents: false };
   let secs = {};
   let busy = false;
   let tick = 0;
@@ -285,10 +285,11 @@ function overviewSurface(ctx) {
   async function refresh() {
     if (busy) return;
     busy = true;
-    const [env, ch, sv] = await Promise.all([
+    const [env, ch, sv, kn] = await Promise.all([
       state.client.call("workspace.env", { workspace_id: ctx.ws.id }).then((r) => r.env).catch(() => null),
       state.client.call("changes.diff", { workspace_id: ctx.ws.id }).catch(() => null),
       state.client.call("workspace.servers", { workspace_id: ctx.ws.id }).then((r) => r.servers).catch(() => []),
+      state.client.call("brain.get", { workspace_id: ctx.ws.id }).catch(() => null),
     ]);
     busy = false;
     // Read the folds now (not before the await), so a click made while loading sticks.
@@ -335,7 +336,41 @@ function overviewSurface(ctx) {
         : engine === "api" ? h("p", { class: "ov-text" }, `About ${shortNum(est.tokens)} of ${shortNum(200_000)} tokens (estimated from the text).`)
         : note("The engine has not reported its context use in this session."),
       u ? h("p", { class: "ov-note" }, `This chat so far: ${shortNum(u.input_tokens)} in · ${shortNum(u.output_tokens)} out · ${shortNum(u.cached_tokens)} from cache.`) : null,
-      snap ? expiry : null);
+      snap ? expiry : null,
+      (engine === "claude-code" || engine === "codex") && (state.settings?.fresh_session_tokens ?? 100000) > 0
+        ? h("p", { class: "ov-note" }, `Past ${shortNum(state.settings?.fresh_session_tokens ?? 100000)} tokens, your next message starts a fresh session with a short hand-off, so the chat stays fast and cheap. Change it in Models & keys.`) : null);
+
+    // Knowledge: what every engine is told about this project (rules files, notes, your taste), in tokens.
+    const ENG = { "claude-code": "Claude Code", codex: "Codex", antigravity: "Antigravity", qoder: "Qoder", api: "Built-in agent" };
+    const taste = h("textarea", { class: "ov-taste", rows: 4, placeholder: "Your taste, in a few lines: design and code preferences every engine should follow (for example: white screens, navy and yellow, big rounded corners; real data only; don't re-architect).", "aria-label": "Your taste", value: kn?.taste ?? "" });
+    const saveTaste = h("button", { class: "ov-link", type: "button", onclick: async () => { try { await state.client.call("brain.taste.set", { text: taste.value }); toast("Saved. Every engine gets it from its next message."); void refresh(); } catch (e) { toast(e.message); } } }, "Save your taste");
+    // A first version of the taste to edit (nothing is saved until "Save your taste").
+    const TASTE_START = "Answers: short, plain sentences; say what was done and what was NOT tested.\nWork: plan first for big changes; one step at a time; finish every point I asked; ask with options when a real decision is needed.\nCode: senior quality; read the existing code first and follow its patterns; smallest change that works; no re-architecture unless I ask; handle errors and edge cases; no dead code; no secrets in code.\nDone means proven: it builds, tests pass, the app opens, and UI changes are checked on screen.\nNever commit, push, deploy or change a live server or database without my clear yes.";
+    const suggest = h("button", { class: "ov-link", type: "button", hidden: !!kn?.taste?.trim(), onclick: () => { taste.value = TASTE_START; suggest.hidden = true; taste.focus(); } }, "Suggest a start");
+    const call = async (m, p, msg) => { try { await state.client.call(m, p); if (msg) toast(msg); void refresh(); } catch (e) { toast(e.message); } };
+    const mem = kn?.memory;
+    const memoryRows = !mem ? [] : [
+      h("p", { class: "ov-note" }, `Opscode memory: ${mem.kept} note${mem.kept === 1 ? "" : "s"} kept (${mem.always} always given: pinned, rules, taste, your own notes); the others go in only when they match the message, at most 5. All engines get the same ones.`),
+      ...mem.drafts.slice(0, 8).map((d) => h("div", { class: "ov-draft", dataset: { draft: d.id } },
+        h("span", { class: "ov-draft-text" }, h("span", { class: "ov-muted" }, d.from_chat ? "Learned from a chat: " : "Draft: "), d.body),
+        h("button", { class: "btn btn-sm", type: "button", onclick: () => call("memory.update", { id: d.id, state: "kept", ...(d.kind ? {} : { kind: "rule" }) }, "Kept. Every engine follows it from the next message.") }, "Keep"),
+        h("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => call("memory.delete", { id: d.id }) }, "Forget"))),
+      ...mem.stale.slice(0, 5).map((n) => h("div", { class: "ov-draft", dataset: { stale: n.id } },
+        h("span", { class: "ov-draft-text" }, h("span", { class: "ov-muted" }, "Still true? "), n.title ? `${n.title}: ` : "", n.body),
+        h("button", { class: "btn btn-sm", type: "button", onclick: () => call("memory.update", { id: n.id, checked: true }) }, "Yes"),
+        h("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => call("memory.delete", { id: n.id }) }, "Forget"))),
+    ];
+    const knowledge = section("Knowledge", { open: open.knowledge, summary: kn ? h("span", { class: "ov-muted" }, `${kn.sources.length} source${kn.sources.length === 1 ? "" : "s"}${kn.conflicts.length + (kn.memory?.stale.length ?? 0) ? ` · ${kn.conflicts.length + kn.memory.stale.length} to check` : ""}${kn.memory?.drafts.length ? ` · ${kn.memory.drafts.length} new` : ""}`) : null },
+      !kn ? note("Couldn't read what the engines know.")
+        : h("div", {},
+          h("p", { class: "ov-note" }, `What every engine is told about this project, kept short on purpose (about ${shortNum(kn.budget_tokens)} tokens). Longer notes are listed with their paths and opened only when needed.`),
+          ...kn.conflicts.map((c) => h("p", { class: "ov-warn", dataset: { conflict: "1" } }, c)),
+          ...kn.sources.map((x) => row(x.kind === "memory" || x.kind === "feedback" ? "layers" : x.kind === "taste" ? "star" : "file", x.label, `${shortNum(x.tokens)} tokens${x.deduped ? ` · ${x.deduped} repeated line${x.deduped === 1 ? "" : "s"} left out` : ""}`, { title: x.path ?? x.label })),
+          kn.sources.length ? null : note("No rules files or notes found in this project. Add an AGENTS.md or CLAUDE.md, or write your taste below."),
+          h("p", { class: "ov-note" }, "Given to each engine (what it doesn't already read by itself):"),
+          ...kn.engines.map((e) => row("sliders", ENG[e.engine] ?? e.engine, e.tokens ? `${shortNum(e.tokens)} tokens` : "reads it all itself", { title: e.skipped.length ? `Reads by itself: ${e.skipped.join(", ")}` : "" })),
+          ...memoryRows,
+          taste, h("div", { class: "ov-actions" }, suggest, saveTaste)));
 
     // Connectors: what the engine of this chat can actually call.
     let conRows = [];
@@ -369,7 +404,7 @@ function overviewSurface(ctx) {
     const agents = section("Agents", { open: open.agents || runs.length > 0, summary: runs.length ? h("span", { class: "ov-muted" }, String(runs.length)) : null },
       runs.length === 0 ? note("When the agent hands part of the work to a helper, it shows up here.")
         : h("button", { class: "sp-row", type: "button", onclick: () => ctx.panel.open("agents") }, icon("users"), h("span", { class: "grow" }, h("span", { class: "sp-row-title" }, `${runs.length} helper run${runs.length === 1 ? "" : "s"}`), h("span", { class: "sp-row-sub" }, `${runs.filter((r) => r.status === "running" || r.status === "awaiting_approval").length} working`))));
-    secs = { environment, context, connectors, changes, servers, agents };
+    secs = { environment, context, knowledge, connectors, changes, servers, agents };
     put(body, ...Object.values(secs).map((s) => s.el));
     void paintRemote(false);
   }

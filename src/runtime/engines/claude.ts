@@ -22,6 +22,8 @@ import { guardBranch } from "./branchGuard";
 import { SKILL_FINDER_NOTE } from "../skillFinder";
 import { CHECKPOINT_NOTE } from "../checkpoint";
 import { IMAGE_NOTE } from "../imageNote";
+import { CODE_NOTE } from "../codeTools";
+import { WEB_NOTE } from "../webTools";
 import { QUESTION_NOTE, claudeAnswers, normalizeQuestions, resultText, type AskResult } from "../ask";
 
 /** The MCP server name a Chief's tools appear under in Claude Code (tools are mcp__opscode_chief__<name>). */
@@ -46,7 +48,7 @@ export function longLived(call: { name: string; input: Record<string, unknown> }
 export const FILE_LINK_NOTE = "When you give the user a file or folder you made or changed, link it with its full path: [name](</absolute/path/to/file>). Opscode shows it as a link they can open or show in Finder.";
 
 /** Every step re-sends the whole conversation, so fewer, fuller steps cost less (each extra tool call re-reads the context). */
-export const STEP_NOTE = "Work in few, full steps: put related shell commands into one call (chain them with && and print only what you need, e.g. with head or grep), read several files in one go when you can, and do not re-read a file you just read or wrote. Each extra tool call costs a full re-read of the conversation.";
+export const STEP_NOTE = "Work in few, full steps: put related shell commands into one call (chain them with && and print only what you need, e.g. with head or grep), read several files in one go when you can, and do not re-read a file you just read or wrote. Each extra tool call costs a full re-read of the conversation. When you write or change code, also handle and test the unhappy paths (bad input, empty data, errors, no permission, a double action), not only the happy path, and do not add code the task does not need.";
 
 const repoNotes = new Map<string, string>();
 /**
@@ -72,7 +74,7 @@ export const BROWSER_NOTE = "To see or test a web page (for example this project
 export const IOS_NOTE = "To run or check an iOS app, use the ios_simulator tool: build with xcodebuild for the simulator, then launch with app_path, and look with screenshot (its pixels are tap points).";
 /** The prompt note for whichever device tools a turn has. */
 export function devicesNote(names: string[]): string {
-  return [names.some((n) => n.startsWith("browser_")) ? BROWSER_NOTE : "", names.includes("ios_simulator") ? IOS_NOTE : "", names.includes("skill_find") ? SKILL_FINDER_NOTE : "", names.includes("task_checkpoint") ? CHECKPOINT_NOTE : "", names.includes("image_generate") ? IMAGE_NOTE : "", names.includes("ask_user") ? QUESTION_NOTE : ""].filter(Boolean).join("\n\n");
+  return [names.some((n) => n.startsWith("browser_")) ? BROWSER_NOTE : "", names.includes("ios_simulator") ? IOS_NOTE : "", names.includes("skill_find") ? SKILL_FINDER_NOTE : "", names.includes("task_checkpoint") ? CHECKPOINT_NOTE : "", names.includes("image_generate") ? IMAGE_NOTE : "", names.includes("ask_user") ? QUESTION_NOTE : "", names.includes("code_outline") ? CODE_NOTE : "", names.includes("web_search") ? WEB_NOTE : ""].filter(Boolean).join("\n\n");
 }
 
 /** One line for a tool card, with paths shown relative to the project. */
@@ -146,7 +148,7 @@ export class ClaudeCodeEngine implements Engine {
       // Opscode's browser (and later simulators) over MCP. Opscode decides modes and approvals for these
       // tools itself, so Claude Code is told they are allowed and does not ask a second time.
       if (host.devices) args.push("--mcp-config", JSON.stringify({ mcpServers: { [DEVICES_MCP]: { type: "http", url: host.devices.url, headers: { Authorization: `Bearer ${host.devices.token}` } } } }), "--allowedTools", `mcp__${DEVICES_MCP}`);
-      const notes = [host.memory ? `Notes the user keeps for this work (follow them as the user's own words):\n${host.memory}` : "", "When the user writes @path, they mean that file or folder in this project.", FILE_LINK_NOTE, STEP_NOTE, repoNote(host.root), host.devices?.note ?? "", skillsNote(host.skillFiles ?? [])].filter(Boolean).join("\n\n");
+      const notes = [host.brain?.text ?? "", host.memory ? `Notes the user keeps for this work (follow them as the user's own words):\n${host.memory}` : "", "When the user writes @path, they mean that file or folder in this project.", FILE_LINK_NOTE, STEP_NOTE, repoNote(host.root), host.devices?.note ?? "", skillsNote(host.skillFiles ?? [])].filter(Boolean).join("\n\n");
       args.push("--append-system-prompt", notes);
     }
 

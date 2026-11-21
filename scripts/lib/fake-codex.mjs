@@ -78,6 +78,7 @@ process.stdin.on("data", (d) => {
     }
     else if (m.method === "account/login/cancel") { clearInterval(globalThis.__loginTimer); out({ id: m.id, result: { status: "canceled" } }); note("account/login/completed", { loginId: globalThis.__loginId, success: false, error: "Login server error: Login was not completed" }); }
     else if (m.method === "model/list") out({ id: m.id, result: { data: [...(process.env.OPSCODE_FAKE_CODEX_MODELS ?? "").split(",").filter(Boolean).map((x) => ({ id: x, model: x, displayName: x, hidden: false })), { id: "gpt-fake", model: "gpt-fake", displayName: "GPT Fake", hidden: false, supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }] }] } });
+    if (m.method === "thread/start" || m.method === "thread/resume") L({ godot_config: m.params?.config?.["mcp_servers.godot-ai"] ?? null, cwd: m.params?.cwd });
     if ((m.method === "thread/start" || m.method === "thread/resume") && m.params?.config?.["mcp_servers.opscode_devices"]) dev = m.params.config["mcp_servers.opscode_devices"];
     // The voice agent / a Manager: its own tools over MCP, Codex's other tools switched off.
     if ((m.method === "thread/start" || m.method === "thread/resume") && m.params?.config?.["mcp_servers.opscode_chief"]) {
@@ -161,6 +162,16 @@ async function run(p) {
     note("turn/completed", { threadId: thread, turn: { id: "turn-1", status: "completed" } });
     return;
   }
+  // A second-model review (Opscode's review prompt): FAKE_REVIEW_NONE / _BAD / _HANG in the diff pick the answer.
+  if (p.input[0].text.includes("You are a senior reviewer from a different model family")) {
+    if (process.env.OPSCODE_FAKE_ENGINE_LOG) appendFileSync(process.env.OPSCODE_FAKE_ENGINE_LOG, JSON.stringify({ bin: "codex", review: true }) + "\n");
+    if (p.input[0].text.includes("FAKE_REVIEW_HANG")) { delta("thinking"); return; }
+    if (p.input[0].text.includes("FAKE_REVIEW_NONE")) delta("NO FINDINGS");
+    else if (p.input[0].text.includes("FAKE_REVIEW_BAD")) delta("Looks mostly fine to me, nothing to add.");
+    else delta("FINDING | src/cart.ts:12 | high | The total ignores empty carts | Return 0 when there are no items\nFINDING | src/cart.ts:30 | medium | The API error is not handled | Show the error and keep the cart");
+    note("turn/completed", { threadId: thread, turn: { id: "turn-1", status: "completed" } });
+    return;
+  }
   // FAKE_ASSET=<path>: "make" an image there (a tiny PNG) and report it; FAKE_ASSET_LOST=<path>: report a file that was never saved.
   const made = /FAKE_ASSET=([\w./-]+)/.exec(p.input[0].text);
   const lost = /FAKE_ASSET_LOST=([\w./-]+)/.exec(p.input[0].text);
@@ -191,8 +202,31 @@ async function run(p) {
     note("turn/completed", { threadId: thread, turn: { id: "turn-1", status: "completed" } });
     return;
   }
+  // FAKE_DONE=ui|ui_seen|fail|clean: what a reply did (edits, commands) and what it claimed, for the done check.
+  const dn = /FAKE_DONE=(\w+)/.exec(text)?.[1];
+  if (dn) {
+    const edit = (path) => { const fc = { type: "fileChange", id: `fc-${dn}`, status: "inProgress", changes: [{ path: join(process.cwd(), path), diff: "+1" }] }; note("item/started", { threadId: thread, turnId: "turn-1", item: fc }); note("item/completed", { threadId: thread, turnId: "turn-1", item: { ...fc, status: "completed" } }); };
+    const cmd = (command, code, out) => { const ex = { type: "commandExecution", id: `ex-${dn}-${Math.random().toString(36).slice(2, 6)}`, command: `/bin/zsh -lc "${command}"`, cwd: process.cwd(), status: "inProgress" }; note("item/started", { threadId: thread, turnId: "turn-1", item: ex }); note("item/completed", { threadId: thread, turnId: "turn-1", item: { ...ex, status: "completed", exitCode: code, aggregatedOutput: out } }); };
+    if (dn === "ui") { edit("lib/screens/home.dart"); delta("Done. I tested it and it works correctly."); }
+    if (dn === "ui_seen") { edit("lib/screens/home.dart"); cmd("flutter run -d chrome", 0, "Launching lib/main.dart on Chrome"); delta("Done. The home screen shows the new banner."); }
+    if (dn === "fail") { edit("src/cart.ts"); cmd("npm test", 1, "FAIL cart.test.ts\nExpected 12 but got 10"); delta("All done."); }
+    if (dn === "clean") { edit("src/cart.ts"); cmd("npm test", 0, "PASS cart.test.ts\n1 passed"); delta("Fixed and tested."); }
+    if (dn === "honest") { edit("lib/screens/home.dart"); delta("Done, but not tested on screen: I could not run the app here."); }
+    note("turn/completed", { threadId: thread, turn: { id: "turn-1", status: "completed" } });
+    return;
+  }
   // FAKE_CODEX_LIMIT: Codex runs out of its plan limit mid-turn (error, no retry).
   if (text.includes("FAKE_CODEX_LIMIT")) { note("error", { threadId: thread, turnId: "turn-1", willRetry: false, error: { message: "You've hit your usage limit. Upgrade to Pro or try again at 5:00 PM." } }); return; }
+  // FAKE_PLAN5=N: a plan of 5 steps with N still open. Each "Your plan still has K open steps" note from Opscode (auto-continue)
+  // closes one more step, so the plan makes progress while it is being continued.
+  {
+    const p5 = /FAKE_PLAN5=(\d)/.exec(text);
+    const cont = /Your plan still has (\d+) open step/.exec(text);
+    if (p5 || cont) {
+      const open = cont ? Math.max(0, Number(cont[1]) - 1) : Number(p5[1]);
+      note("turn/plan/updated", { threadId: thread, turnId: "turn-1", explanation: "plan", plan: Array.from({ length: 5 }, (_, i) => ({ step: `Step ${i + 1}`, status: i < 5 - open ? "completed" : "pending" })) });
+    }
+  }
   // FAKE_CODEX_PLAN: Codex's own plan (turn/plan/updated), like its update_plan tool.
   if (text.includes("FAKE_CODEX_PLAN")) note("turn/plan/updated", { threadId: thread, turnId: "turn-1", explanation: "Codex plan", plan: [{ step: "Read the cart code", status: "completed" }, { step: "Fix the total", status: "inProgress" }, { step: "Run the tests", status: "pending" }] });
   // FAKE_LIST_PLAN: plans in words only (a numbered list), no task_checkpoint, like a real Codex did.
@@ -221,6 +255,6 @@ async function run(p) {
     if (r.decision === "accept") { writeFileSync(join(process.cwd(), "from-codex.txt"), "hi\n"); note("item/completed", { threadId: thread, turnId: "turn-1", item: { ...item, status: "completed", exitCode: 0, aggregatedOutput: "" } }); delta("Done."); }
     else { note("item/completed", { threadId: thread, turnId: "turn-1", item: { ...item, status: "declined" } }); delta("Not run."); }
   } else delta(`Codex says: ${text.split("\n").pop()}`);
-  note("thread/tokenUsage/updated", { threadId: thread, turnId: "turn-1", tokenUsage: { total: { totalTokens: 130, inputTokens: 120, cachedInputTokens: 100, outputTokens: 10 }, last: { totalTokens: 130 }, modelContextWindow: 400000 } });
+  note("thread/tokenUsage/updated", { threadId: thread, turnId: "turn-1", tokenUsage: { total: { totalTokens: 130, inputTokens: 120, cachedInputTokens: 100, outputTokens: 10 }, last: { totalTokens: text.includes("FAKE_BIG_CTX") ? 160000 : text.includes("FAKE_MID_CTX") ? 90000 : 130 }, modelContextWindow: 400000 } });
   note("turn/completed", { threadId: thread, turn: { id: "turn-1", status: "completed" } });
 }

@@ -29,3 +29,10 @@ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
 whom the Software is furnished to do so, subject to the following conditions: The above copyright notice and this permission
 notice shall be included in all copies or substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT
 WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.
+
+## Ideas used in Opscode's built-in skills (src/runtime/builtinSkills.ts)
+
+The built-in skills are Opscode's own short texts. Some steps follow methods described in these MIT-licensed projects (no text was copied):
+
+- superpowers, Copyright (c) 2025 Jesse Vincent, MIT License (systematic debugging, verification before completion, brainstorming before building, writing plans, code review).
+- jcode, Copyright (c) 2025 Jeremy Huang, MIT License (the optimization skill: measure first, find the real bottleneck, biggest wins first).

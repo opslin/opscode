@@ -3,8 +3,9 @@
 // prints READY_LINE, and exits cleanly on SIGTERM or if its parent disappears.
 
 import { homedir } from "node:os";
+import { join } from "node:path";
 import { execFile } from "node:child_process";
-import { createReadStream, existsSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { READY_LINE, type Bootstrap } from "../shared/protocol";
 import { buildMethods } from "./methods";
 import { startServer } from "./server";
@@ -33,6 +34,7 @@ import { CodexEngine } from "./engines/codex";
 import { AcpEngine } from "./engines/acp";
 import { EngineRefresher } from "./engines/refresh";
 import { LimitsStore } from "./engines/limits";
+import { opusBlocked } from "./chief/route";
 import { AccountStore } from "./engines/accounts";
 import { UsageService } from "./usage";
 import { LibraryService } from "./library";
@@ -45,6 +47,11 @@ import { DeviceBridge } from "./devices/bridge";
 import { browserTools } from "./devices/browser";
 import { IosSimulators, iosTool } from "./devices/ios";
 import { askTool } from "./ask";
+import { historyTool } from "./history";
+import { codeTools } from "./codeTools";
+import { webTools, type WebHost } from "./webTools";
+import { compileBrain } from "./brain";
+import { correctionsIn } from "./memory";
 import { DEVICES_MCP_PATH, DeviceGrants, devicesMcpHandler } from "./devices/mcp";
 import type { ToolScope } from "./turns";
 import { WorkspaceStore } from "./workspaces";
@@ -240,8 +247,11 @@ async function main(): Promise<void> {
       simsRef = sims;
       sims?.hasDevices(); // learn early whether any simulator exists
       if (sims) sims.onActivity = (udid, label) => hub.broadcast({ method: "ios.activity", params: { udid, label } });
+      // Web research for every engine: web_search and web_read over the first web connector that works (Firecrawl, then TinyFish).
+      mcp.ownWeb = () => settings.get().web_research;
+      const webHost: WebHost = { providers: () => mcp.webProviders(), call: (id, tool, args, signal) => mcp.call(id, tool, args, signal), on: () => mcp.webOn() };
       // The base tools every chat gets (browser, simulators, skills, checkpoints, images).
-      const baseTools = (scope: ToolScope): Tool[] => [...(devices.available() ? browserTools(devices, scope) : []), ...(sims?.hasDevices() ? [iosTool(sims, scope)] : []), ...skillFinderTools(skillFinder, scope), checkpointTool(ledger, scope), imageTool(imageGen), askTool()];
+      const baseTools = (scope: ToolScope): Tool[] => [...(devices.available() ? browserTools(devices, scope) : []), ...(sims?.hasDevices() ? [iosTool(sims, scope)] : []), ...skillFinderTools(skillFinder, scope), checkpointTool(ledger, scope), imageTool(imageGen), askTool(), historyTool((id) => chats.transcript(id), scope), ...codeTools(scope), ...webTools(scope, webHost)];
       // The person's own MCP servers (Firecrawl, TinyFish, GitHub, ...) as Opscode tools: one definition for every model. Approvals follow the
       // chat's permission mode, the same for the built-in agent (any provider) and for Claude Code and Codex.
       const userMcpTools = (short: boolean): Tool[] => mcp.agentTools(short).map(({ name, server, tool }) => ({
@@ -271,17 +281,24 @@ async function main(): Promise<void> {
         return [...own, ...baseTools(scope), ...userMcpTools(false)];
       };
       const memoryOn = (): boolean => settings.get().memory_enabled;
-      turns = new TurnManager({ ledger, noAsk: (c) => (voiceAgent?.isWorkerChat(c.id) ? "Nobody can answer now: the person is talking with the voice agent, which reads your reply. Put the open question at the end of your reply." : undefined), accounts: { resolve: (e, c) => accounts.resolve(e, c), touch: (e, id) => accounts.touch(e, id), authFailed: (e, id) => void accounts.invalidate(e, id) }, autoSwitch: new AutoSwitch({ enabled: () => engines.settings().auto_switch, installed: (e) => !!(e === "claude-code" ? engines.claudePath() : engines.codexPath()), limits: () => limits.all(), limitsFor: (e, id) => limits.forAccount(e, id ?? "default"), accountOf: (e, c) => accounts.resolve(e, c) }), branches: branchRules, turnEnded: (chatId) => { skillFinder.touch(chatId); }, chatDeleted: (chatId) => { skillFinder.chatGone(chatId); }, agents: { catalog: (wid) => agentSet.list(wid).map((x) => ({ name: x.name, description: x.description })), get: (wid, name) => { const a = agentSet.get(wid, name); return a ? { name: a.def.name, access: a.def.access, body: a.def.body } : undefined; } }, skills: { catalog: (wid) => skillset.list(wid).map((x) => ({ name: x.name, description: x.description })), read: (wid, name) => skillset.get(wid, name)?.body, files: (wid) => skillset.files(wid) }, chats, defaultMode: () => settings.get().default_mode, extraTools: mcpTools, devices: { tools: deviceTools, grants: deviceGrants, url: () => `http://127.0.0.1:${boot.port}${DEVICES_MCP_PATH}` }, memory: {
-        prompt: (wid) => (memoryOn() ? memory.promptFor(wid) : ""),
+      turns = new TurnManager({ ledger, secondReview: () => settings.get().second_review, autoModel: { codexModelIds: () => engines.codexModelIds(), codexInstalled: () => !!engines.codexPath(), opusBlocked: () => opusBlocked(limits.all().find((l) => l.engine === "claude-code")) }, freshSessionTokens: () => settings.get().fresh_session_tokens, toolOutputTokens: () => settings.get().tool_output_tokens, autoContinue: () => settings.get().auto_continue, doneCheckOn: () => settings.get().done_check, brainSource: (root) => compileBrain(root, { tasteFile: join(boot.stateDir, "taste.md") }), noAsk: (c) => (voiceAgent?.isWorkerChat(c.id) ? "Nobody can answer now: the person is talking with the voice agent, which reads your reply. Put the open question at the end of your reply." : undefined), accounts: { resolve: (e, c) => accounts.resolve(e, c), touch: (e, id) => accounts.touch(e, id), authFailed: (e, id) => void accounts.invalidate(e, id) }, autoSwitch: new AutoSwitch({ enabled: () => engines.settings().auto_switch, installed: (e) => !!(e === "claude-code" ? engines.claudePath() : engines.codexPath()), limits: () => limits.all(), limitsFor: (e, id) => limits.forAccount(e, id ?? "default"), accountOf: (e, c) => accounts.resolve(e, c) }), branches: branchRules, turnEnded: (chatId) => { skillFinder.touch(chatId); }, chatDeleted: (chatId) => { skillFinder.chatGone(chatId); }, agents: { catalog: (wid) => agentSet.list(wid).map((x) => ({ name: x.name, description: x.description })), get: (wid, name) => { const a = agentSet.get(wid, name); return a ? { name: a.def.name, access: a.def.access, body: a.def.body } : undefined; } }, skills: { catalog: (wid) => skillset.list(wid).map((x) => ({ name: x.name, description: x.description })), read: (wid, name) => skillset.get(wid, name)?.body, files: (wid) => skillset.files(wid) }, chats, defaultMode: () => settings.get().default_mode, extraTools: mcpTools, devices: { tools: deviceTools, grants: deviceGrants, url: () => `http://127.0.0.1:${boot.port}${DEVICES_MCP_PATH}` }, memory: {
+        prompt: (wid, query) => (memoryOn() ? (query === undefined ? memory.promptFor(wid) : memory.recall(wid, query).text) : ""),
         saveDraft: (wid, title, body) => {
           if (!memoryOn()) throw new Error("memory is turned off in Settings");
-          memory.add({ scope: wid, title, body, state: "draft" });
+          memory.add({ scope: wid, title, body, state: "draft", source: { by: "chat" } });
           hub.broadcast({ method: "memory.changed", params: { notes: memory.list() } });
+        },
+        learn: (wid, chatId, text) => {
+          if (!memoryOn()) return;
+          let added = false;
+          for (const c of correctionsIn(text)) if (memory.learnDraft(wid, c, chatId)) added = true;
+          if (added) hub.broadcast({ method: "memory.changed", params: { notes: memory.list() } });
         },
       }, engine: (chat) => (chat.engine === "claude-code" ? claudeEngine : chat.engine === "codex" ? codexEngine : chat.engine === "antigravity" || chat.engine === "qoder" ? acpEngines[chat.engine] : providers.active() || chat.chief?.role === "home" || chat.voice ? agent : echo), workspace: (id) => workspaces.get(id) ?? chief?.homeWorkspace(id), rootOf, broadcast: hub.broadcast, log,
         observe: (ev) => { chief?.observe(ev); voiceAgent?.observe(ev); }, chiefBrain: (chat, turnId) => voiceAgent?.brain(chat, turnId) ?? chief?.brain(chat, turnId) });
       const t = terminals;
       const tm = turns;
+      for (const id of chats.reviewChatIds()) { try { tm.deleteChat(id); } catch { /* gone */ } } // a review that was cut short by a stop or a crash leaves its hidden chat
       // Voice mode: a front agent you talk to that briefs the worker chat (src/runtime/voiceagent, docs/voice-mode-plan.md).
       broadcastAct = (params) => hub.broadcast({ method: "computer.act", params });
       voiceAgent = new VoiceAgentService({
@@ -397,7 +414,7 @@ async function main(): Promise<void> {
       cm.startTicker(Number(process.env.OPSCODE_CHIEF_TICK_MS) || undefined);
       hub.onHttp(CHIEF_MCP_PATH, chiefMcpHandler((token) => cm.toolsFor(token) ?? voiceAgent?.toolsFor(token), boot.appVersion));
       hub.onSessionClosed((sessionId) => t.sessionClosed(sessionId));
-      return buildMethods({ branches: branchRules, version: boot.appVersion, settings, workspaces, terminals: t, turns, providers, memory, chats, plugins, skillset, agents: agentSet, actions: new ActionStore(boot.stateDir), engines: { store: engines, codex: codexEngine, acp: acpEngines, refresher: engineRefresher, limits, accounts }, imageGen, usage, library, leads, automations: () => automations as AutomationRunner, chief: () => chief as ChiefManager, mcp, computer, hands: { hands, replays, ready: handsReady, askAccess, known: (ok: boolean) => { axKnown = { ok, at: Date.now() }; }, steps: chatSteps, act: (p: Record<string, unknown>) => broadcastAct(p) }, voice, tts, voiceAgent: () => voiceAgent as VoiceAgentService, devices: () => devicesRef as DeviceBridge, ios: () => simsRef, broadcast: hub.broadcast });
+      return buildMethods({ brain: { compile: (root) => compileBrain(root, { tasteFile: join(boot.stateDir, "taste.md") }), tasteGet: () => { try { return readFileSync(join(boot.stateDir, "taste.md"), "utf8"); } catch { return ""; } }, tasteSet: (text) => writeFileSync(join(boot.stateDir, "taste.md"), text, { mode: 0o600 }) }, branches: branchRules, version: boot.appVersion, settings, workspaces, terminals: t, turns, providers, memory, chats, plugins, skillset, agents: agentSet, actions: new ActionStore(boot.stateDir), engines: { store: engines, codex: codexEngine, acp: acpEngines, refresher: engineRefresher, limits, accounts }, imageGen, usage, library, leads, automations: () => automations as AutomationRunner, chief: () => chief as ChiefManager, mcp, computer, hands: { hands, replays, ready: handsReady, askAccess, known: (ok: boolean) => { axKnown = { ok, at: Date.now() }; }, steps: chatSteps, act: (p: Record<string, unknown>) => broadcastAct(p) }, voice, tts, voiceAgent: () => voiceAgent as VoiceAgentService, devices: () => devicesRef as DeviceBridge, ios: () => simsRef, broadcast: hub.broadcast });
     },
     log,
   );

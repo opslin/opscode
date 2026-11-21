@@ -316,6 +316,10 @@ export function createPluginsPage() {
       s.tools.length ? h("ul", { class: "pl-tool-list" }, ...s.tools.map((t) => h("li", {}, h("code", {}, t.name), t.description ? h("span", {}, t.description.split("\n")[0].slice(0, 160)) : null)))
         : h("p", { class: "field-help" }, s.state === "ready" ? "This server offers no tools." : s.needs_signin ? "Sign in first. Listing starts the server and shows what each tool does." : "Not listed yet. Listing starts the server once and shows what each tool does."));
     paintTools();
+    // Which tools models may use (Firecrawl, TinyFish: only a few; the rest cost tokens, and some can spend money).
+    const sees = typeof s.models_see === "number" ? h("p", { class: "field-help", dataset: { slot: "models-see" } },
+      `Models can use ${s.models_see} of ${s.tools.length} tools${s.models_mode === "research" ? ": the research ones. Search and page reading come through Opscode's own web_search and web_read. Tools that spend money are never given." : s.models_mode === "all" ? " (all except tools that spend money)." : "."} `,
+      s.models_mode ? h("button", { class: "link", type: "button", onclick: () => state.client.call("mcp.set_exposure", { id: s.id, mode: s.models_mode === "all" ? "research" : "all" }).catch((err) => toast(err.message)) }, s.models_mode === "all" ? "Back to the research ones" : "Give models all of them") : null) : null;
     const listBtn = h("button", { class: "link", type: "button", onclick: async () => { listBtn.textContent = "Listing…"; try { await state.client.call("mcp.refresh", { id: s.id }); } catch (err) { toast(err.message); } listBtn.textContent = "List its tools"; } }, "List its tools");
     const idle = s.tools.length ? `~${tokens(s.tools.reduce((n, t) => n + t.name.length + t.description.length + 40, 0)).toLocaleString("en-US")} tokens` : "Once listed";
 
@@ -323,7 +327,7 @@ export function createPluginsPage() {
       h("div", { class: "pl-detail-title" }, tile(e?.mark ?? "", "", e?.logo ?? "mcp.svg"), h("div", {}, h("h1", {}, s.name), target)),
       e?.description ? h("p", { class: "pl-lead" }, e.description) : null,
       signin, keys,
-      h("section", { class: "pl-block", dataset: { block: "tools" } }, h("div", { class: "pl-block-head" }, h("h3", {}, "Tools"), h("span", { class: "grow" }), listBtn), toolsEl));
+      h("section", { class: "pl-block", dataset: { block: "tools" } }, h("div", { class: "pl-block-head" }, h("h3", {}, "Tools"), h("span", { class: "grow" }), listBtn), sees, toolsEl));
     const facts = factsPanel(
       h("div", { class: "pl-facts-h" }, "Status"),
       fact("Status", h("span", { class: st.warn ? "pl-warn-text" : "" }, st.text)),

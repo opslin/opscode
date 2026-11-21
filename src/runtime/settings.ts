@@ -41,6 +41,30 @@ export function validateSettingsPatch(input: unknown): Result<Partial<Settings>>
         if (typeof value !== "boolean") return err("memory_enabled must be a boolean");
         out.memory_enabled = value;
         break;
+      case "fresh_session_tokens":
+        if (typeof value !== "number" || !Number.isInteger(value) || (value !== 0 && (value < 50_000 || value > 400_000))) return err("fresh_session_tokens must be 0 (off) or between 50000 and 400000");
+        out.fresh_session_tokens = value;
+        break;
+      case "tool_output_tokens":
+        if (typeof value !== "number" || !Number.isInteger(value) || (value !== 0 && (value < 2_000 || value > 40_000))) return err("tool_output_tokens must be 0 (Codex's own default) or between 2000 and 40000");
+        out.tool_output_tokens = value;
+        break;
+      case "auto_continue":
+        if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 3) return err("auto_continue must be 0 (off), 1, 2 or 3");
+        out.auto_continue = value;
+        break;
+      case "web_research":
+        if (typeof value !== "boolean") return err("web_research must be a boolean");
+        out.web_research = value;
+        break;
+      case "second_review":
+        if (value !== "off" && value !== "auto" && value !== "always") return err("second_review must be off, auto or always");
+        out.second_review = value;
+        break;
+      case "done_check":
+        if (typeof value !== "boolean") return err("done_check must be a boolean");
+        out.done_check = value;
+        break;
       case "voice_locale":
         if (typeof value !== "string" || !/^(auto|[a-z]{2,3}(-[A-Za-z0-9]{2,8})*)$/.test(value)) return err('voice_locale must be "auto" or a language like en-IN');
         out.voice_locale = value;

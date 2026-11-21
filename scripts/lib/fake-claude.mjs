@@ -95,8 +95,9 @@ process.stdin.on("data", (d) => {
   }
 });
 const text = (t) => { out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: t } }, parent_tool_use_id: null, session_id: session }); out({ type: "assistant", message: { content: [{ type: "text", text: t }] }, parent_tool_use_id: null, session_id: session }); };
+let midCtx = false; // FAKE_MID_CTX: this chat reports 90k tokens (close to the 100k limit, over 80%)
 let bigCtx = false; // FAKE_BIG_CTX in a prompt: this chat reports 160k tokens of history from now on
-const result = (extra = {}) => out({ type: "result", subtype: "success", is_error: false, result: "ok", session_id: session, usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: bigCtx ? 160000 : 100, cache_creation_input_tokens: 20, iterations: [{ input_tokens: 3, output_tokens: 5, cache_read_input_tokens: bigCtx ? 160000 : 100, cache_creation_input_tokens: 20 }] }, modelUsage: { "claude-sonnet-5-5": { inputTokens: 10, outputTokens: 5, contextWindow: 1000000 } }, ...extra });
+const result = (extra = {}) => out({ type: "result", subtype: "success", is_error: false, result: "ok", session_id: session, usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: bigCtx ? 160000 : midCtx ? 90000 : 100, cache_creation_input_tokens: 20, iterations: [{ input_tokens: 3, output_tokens: 5, cache_read_input_tokens: bigCtx ? 160000 : midCtx ? 90000 : 100, cache_creation_input_tokens: 20 }] }, modelUsage: { "claude-sonnet-5-5": { inputTokens: 10, outputTokens: 5, contextWindow: 1000000 } }, ...extra });
 const mcpAt = process.argv.indexOf("--mcp-config");
 // opscode_devices (the browser) is any chat's; any other server makes this a Chief.
 const mcpServers = mcpAt > 0 ? JSON.parse(process.argv[mcpAt + 1]).mcpServers : {};
@@ -144,11 +145,22 @@ async function chiefTurn(prompt) {
   result();
 }
 async function turn(prompt) {
-  if (prompt.includes("FAKE_BIG_CTX")) bigCtx = true;
+  if (prompt.replace(/<handoff[\s\S]*?<\/handoff>/g, "").includes("FAKE_MID_CTX")) midCtx = true;
+  if (prompt.replace(/<handoff[\s\S]*?<\/handoff>/g, "").includes("FAKE_BIG_CTX")) bigCtx = true; // a hand-off pack in the prompt may quote an older message
   out({ type: "system", subtype: "init", session_id: session, cwd: process.cwd(), tools: mcp ? [`mcp__${mcpName}__chat_start`] : ["Write"], mcp_servers: mcp ? [{ name: mcpName, status: "connected" }] : [{ name: "fake-docs", status: "connected" }] });
   if (log) appendFileSync(log, JSON.stringify({ bin: "claude", prompt }) + "\n");
   if (mcp) return chiefTurn(prompt);
   if (await deviceCalls(prompt)) return;
+  // A second-model review (Opscode's review prompt): FAKE_REVIEW_NONE / _BAD / _HANG in the diff pick the answer.
+  if (prompt.includes("You are a senior reviewer from a different model family")) {
+    if (log) appendFileSync(log, JSON.stringify({ bin: "claude", review: true }) + "\n");
+    if (prompt.includes("FAKE_REVIEW_HANG")) { text("thinking"); return; }
+    if (prompt.includes("FAKE_REVIEW_NONE")) text("NO FINDINGS");
+    else if (prompt.includes("FAKE_REVIEW_BAD")) text("Looks mostly fine to me, nothing to add.");
+    else text("FINDING | src/cart.ts:12 | high | The total ignores empty carts | Return 0 when there are no items\nFINDING | src/cart.ts:30 | medium | The API error is not handled | Show the error and keep the cart\nFINDING | src/cart.ts:40 | low | A variable could be renamed | rename it");
+    result();
+    return;
+  }
   const rep = /FAKE_REPORT=([a-z]+)/.exec(prompt);
   if (rep && !prompt.includes("FAKE_WRITE")) { text(`Status: ${rep[1]}\nFound: did the work for ${process.cwd().split("/").pop()}${rep[1] === "question" ? "\nQuestion: blue or green? I recommend blue." : ""}${prompt.includes("FAKE_CHECK") ? "\nCheck: ran npm test, green" : ""}\nBranch: work-1`); result(); return; }
   if (prompt.includes("FAKE_HANG")) { text("Working on it"); return; }
@@ -158,6 +170,14 @@ async function turn(prompt) {
     out({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "lim1", content: "The file has been updated." }] }, session_id: session });
     out({ type: "rate_limit_event", rate_limit_info: { rateLimitType: "five_hour", utilization: 1, resetsAt: Math.floor(Date.now() / 1000) + 3600, status: "rejected" }, session_id: session });
     out({ type: "result", subtype: "error_during_execution", is_error: true, result: `Claude AI usage limit reached|${Math.floor(Date.now() / 1000) + 3600}`, session_id: session, usage: {} });
+    return;
+  }
+  // FAKE_UI: edits a screen file (Write) and claims it was tested, with nothing run: the done check finds both.
+  if (prompt.split("\n").pop().includes("FAKE_UI")) {
+    out({ type: "assistant", message: { content: [{ type: "tool_use", id: "ui1", name: "Write", input: { file_path: `${process.cwd()}/lib/screens/home.dart`, content: "// banner" } }] }, parent_tool_use_id: null, session_id: session });
+    out({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "ui1", content: "File written" }] }, session_id: session });
+    text("Done. I tested it and it works correctly.");
+    result();
     return;
   }
   // FAKE_TODO: Claude Code's own to-do list (TodoWrite), when its build has one.

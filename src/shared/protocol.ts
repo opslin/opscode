@@ -89,6 +89,9 @@ export type TurnEventType =
   | "approval_resolved"
   | "question"
   | "question_answered"
+  | "plan"
+  | "check"
+  | "route"
   | "handoff";
 
 /** A turn that started on a different engine than the chat's last one: what the new engine was given. */
@@ -102,7 +105,9 @@ export interface HandoffInfo {
   /** inject = Codex history items; message = in the first message of the turn. */
   via: "inject" | "message";
   /** Set when Opscode moved the chat because the other engine ran out of its plan limit (H4). */
-  reason?: "limit";
+  reason?: "limit" | "context";
+  /** reason "context": how many tokens the old session had. */
+  context?: number;
 }
 
 /** A card with more than one way to say yes (for example where a skill is installed). */
@@ -162,6 +167,36 @@ export type MessagePart =
       questions?: AskQuestion[];
       answers?: AskAnswer[];
       skipped?: boolean;
+    }
+  | {
+      /** "Check before done": what Opscode found when the reply ended (a failing command, a screen never looked at, an APK without .env, "tested" with nothing run). */
+      kind: "check";
+      items: { level: "fail" | "warn"; text: string }[];
+      /** A second model (the other family) reviews the finished work: running, then done (count = findings shown) or failed. */
+      review?: { state: "running" | "done" | "failed"; by: string; count?: number; note?: string };
+    }
+  | {
+      /** Auto model: which model this reply ran on and why (a chip on the reply). */
+      kind: "route";
+      role: "plan" | "build" | "chore" | "fix";
+      tier: "fast" | "base" | "frontier" | "opus";
+      engine: string;
+      model?: string;
+      effort?: string;
+      reasons: string[];
+      /** The model or engine changed for this reply (what it was before). */
+      from?: { engine?: string; model?: string };
+      /** The switch went through a fresh session with the hand-off pack (the chat was big). */
+      fresh?: boolean;
+      note?: string;
+    }
+  | {
+      /** The engine's plan as a checklist (live, and kept in the chat). */
+      kind: "plan";
+      steps: { step: string; status: "pending" | "in_progress" | "done"; size?: "hard" | "normal" | "chore"; done_when?: string; risks?: string[] }[];
+      by?: string;
+      /** Asks of the person's message that look missing from the plan (a local guess). */
+      missing?: string[];
     };
 
 /** Broadcast as the `turn.event` notification. `seq` orders events within a turn. */
@@ -183,6 +218,12 @@ export interface TurnEvent {
   branch?: { names: string[]; current: string };
   /** approval_request: the card offers these ways to say yes. */
   choices?: ApprovalChoice[];
+  /** plan: the checklist so far. */
+  plan?: Extract<MessagePart, { kind: "plan" }>;
+  /** check: what the done check found. */
+  check?: Extract<MessagePart, { kind: "check" }>;
+  /** route: which model this reply runs on and why (Auto). */
+  route?: Extract<MessagePart, { kind: "route" }>;
   /** question / question_answered: */
   questions?: AskQuestion[];
   answers?: AskAnswer[];
@@ -285,6 +326,18 @@ export interface Settings {
   density: "comfortable" | "compact";
   /** When off, no notes are read into chats and agents cannot save notes. */
   memory_enabled: boolean;
+  /** Claude Code and Codex chats: past this many tokens of context, the next message starts a fresh engine session with a short hand-off. 0 = off. */
+  fresh_session_tokens: number;
+  /** Codex: the most tokens one tool output may add to the context (a huge output is cut). 0 = Codex's own default. */
+  tool_output_tokens: number;
+  /** After a reply that ended with plan steps still open, Opscode asks the engine to continue, at most this many times per message of the person (0 = off). */
+  auto_continue: number;
+  /** Models may search the web and read pages (web_search, web_read) through Firecrawl or TinyFish, when one is connected. */
+  web_research: boolean;
+  /** A second model from the other family reviews finished work: off, auto (chats with Auto model, changes of 40+ lines or a hard area) or always. */
+  second_review: "off" | "auto" | "always";
+  /** When a reply ends, Opscode checks for proof (failing commands, screens never looked at, APKs without .env) and shows a card if something is missing. */
+  done_check: boolean;
   /** Permission mode a new chat starts in. */
   default_mode: PermissionMode;
   /** Voice input language (BCP-47, e.g. "en-IN"), or "auto" = detect the spoken language. */
@@ -311,6 +364,12 @@ export const DEFAULT_SETTINGS: Settings = {
   text_size: "default",
   density: "comfortable",
   memory_enabled: true,
+  fresh_session_tokens: 100_000,
+  tool_output_tokens: 8_000,
+  auto_continue: 2,
+  done_check: true,
+  second_review: "auto",
+  web_research: true,
   default_mode: "auto",
   voice_locale: "auto",
   tts_locale: "auto",
@@ -371,8 +430,12 @@ export interface ChatMeta {
   engine?: "api" | AgentEngineId;
   model?: string;
   effort?: string;
+  /** Auto model: on when set. level = how much to spend (max / balanced / saver); the person's own model pick turns it off. */
+  auto?: { level: "max" | "balanced" | "saver"; codex_for_build?: boolean; last_tier?: "fast" | "base" | "frontier" | "opus" };
   /** The engine's own session/thread id, to resume its context. */
   engine_session?: string;
+  /** The version of the project brain this chat was last given (a changed rules file is sent once). */
+  brain?: string;
   /** Each engine's own session in this chat, kept when the chat moves to another engine, so coming back resumes it. */
   engine_sessions?: Partial<Record<AgentEngineId, string>>;
   /** The account each engine runs on in this chat ("default" = the Mac's own sign-in), set on the first message and kept. */
@@ -385,11 +448,16 @@ export interface ChatMeta {
   origin?: { automation: string; run_id: string; step: string };
   /** Set on a Chief's own chat (role "home") and on the worker chats it starts. */
   chief?: { id: string; role: "home" | "build" | "review" | "check"; item_id?: string };
+  /** Set on the hidden read-only chat a second-model review runs in (never listed; removed when the review ends). */
+  review?: { of: string };
   /** Set on the hidden chat a voice agent talks in (never listed; removed when the voice session ends). */
   voice?: { session: string };
 }
 
 export type NoteState = "kept" | "draft";
+/** rule: always followed; taste: the person's style; decision; howto: steps (a server login); fact. */
+export type NoteKind = "rule" | "taste" | "decision" | "howto" | "fact";
+export const NOTE_KINDS: NoteKind[] = ["rule", "taste", "decision", "howto", "fact"];
 /** A remembered fact. scope is "global" or a workspace id. */
 export interface Note {
   id: string;
@@ -400,6 +468,11 @@ export interface Note {
   pinned: boolean;
   created_at: string;
   updated_at: string;
+  kind?: NoteKind;
+  /** Who wrote it: the person, or learned from a chat (a draft until the person keeps it). */
+  source?: { by: "you" | "chat"; chat_id?: string };
+  /** When the person last confirmed it is still true (new notes: their creation). */
+  checked_at?: string;
 }
 
 export type SkillScope = "user" | "project" | "plugin";
@@ -462,6 +535,10 @@ export interface McpServerInfo {
   /** Where it came from: "Claude Code", "Codex", "Cursor" (imported) or a catalog id. */
   source?: string;
   catalog?: string;
+  /** How many of its tools models may use (the rest are hidden: dozens of tools cost tokens, and some spend money). */
+  models_see?: number;
+  /** research = the default list of its catalog entry; all = every tool (except money tools). */
+  models_mode?: "research" | "all";
   /** Its last error looks like a missing or wrong key. */
   needs_key?: boolean;
   /** The server sits behind a browser sign-in. */

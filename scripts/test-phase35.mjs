@@ -41,6 +41,7 @@ let rt = await startRuntime({ env, stateDir: join(base, "state"), keepState: tru
 t.check("runtime starts", rt.ready, rt.ready ? "" : rt.output().trim());
 try {
   const C = await session(rt);
+  await C.call("settings.set", { patch: { auto_continue: 0 } }); // this test checks other things: no extra turns in between (auto-continue has its own test, phase71)
   const wid = (await C.call("workspace.add", { path: base })).result.workspace.id;
   const say = async (chatId, text) => {
     const r = (await C.call("turn.submit", { workspace_id: wid, chat_id: chatId, text })).result;
@@ -118,6 +119,7 @@ try {
 rt = await startRuntime({ env: { ...env, OPSCODE_FAKE_INJECT_FAIL: "1" }, stateDir: join(base, "state2") });
 try {
   const C = await session(rt);
+  await C.call("settings.set", { patch: { auto_continue: 0 } }); // this test checks other things: no extra turns in between (auto-continue has its own test, phase71)
   const wid = (await C.call("workspace.add", { path: base })).result.workspace.id;
   const say = async (chatId, text) => { const r = (await C.call("turn.submit", { workspace_id: wid, chat_id: chatId, text })).result; await waitFor(() => C.find("turn.event", (p) => p.turn_id === r.turn_id && ["completed", "failed"].includes(p.type))[0]); return r.turn_id; };
   const c3 = (await C.call("chat.create", { workspace_id: wid, mode: "full", engine: "claude-code" })).result.chat;

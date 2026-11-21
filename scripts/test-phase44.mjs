@@ -75,7 +75,7 @@ if (!rt.ready) process.exit(1);
 const waitFor = async (fn, ms = 15000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(40)) { const v = await fn(); if (v) return v; } return null; };
 let C;
 let wid;
-const connect = async () => { C = await session(rt); wid = (await C.call("workspace.add", { path: proj })).result.workspace.id; };
+const connect = async () => { C = await session(rt); await C.call("settings.set", { patch: { auto_continue: 0 } }); wid = (await C.call("workspace.add", { path: proj })).result.workspace.id; };
 await connect();
 const events = (turnId) => C.find("turn.event", (p) => p.turn_id === turnId).map((n) => n.params);
 const finished = (turnId, ms) => waitFor(() => events(turnId).some((e) => ["completed", "failed", "interrupted"].includes(e.type)), ms);

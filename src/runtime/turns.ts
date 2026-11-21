@@ -19,8 +19,13 @@ import type { ChatStore } from "./chats";
 import type { LedgerStore, LedgerView } from "./ledger";
 import { buildPack, gitSummary, planHandoff, recentMessages, tokensOf, type HandoffPlan } from "./handoff";
 import { isLimitError, lastModelOn, type AutoSwitch } from "./autoswitch";
+import { chooseModel, decide, sizeTier, tierOfModel, type RouteTier } from "./router";
+import { findingItems, parseFindings, pickReviewer, reviewPrompt, workingDiff, worthReviewing, type ReviewSetting } from "./review";
 import { isAuthError } from "./engines/accounts";
 import { lowDiskCard } from "./disk";
+import { asksIn, missingAsks } from "./asks";
+import { doneCheck } from "./doneCheck";
+import { brainFor } from "./brain";
 import { answerMessage, answerText, checkAnswers, parseQuestionBlock, questionSummary, type AskResult } from "./ask";
 
 /** Nobody watches a Manager's worker or an automation's step: a question there is answered at once. */
@@ -28,6 +33,21 @@ function defaultNoAsk(chat: ChatMeta | undefined): string | undefined {
   if (chat?.origin) return "Nobody can answer now: this chat is a step of an automation.";
   if (chat?.chief && chat.chief.role !== "home") return "Nobody can answer now: this chat is a Manager's worker. Put the open question in your report.";
   return undefined;
+}
+
+/** Added to the message of the person when a Claude Code or Codex chat is close to the fresh-session limit. */
+const HANDOVER_ASK = "\n\n(Opscode note: this chat will start a fresh session soon, to keep it fast. Before you finish this reply, save a handover with task_checkpoint: notes = what we are doing and why, the current state, the exact open errors, the files and line ranges that matter, the decisions and the user's preferences, and the next step. Keep it under 3,000 characters.)";
+
+/** What a fresh session of the same engine gets besides the record: every message of the person, the last exchanges, the handover note. */
+function resetExtras(history: readonly ChatMessage[], handover?: string): { users: string[]; exchanges: { user: string; reply: string }[]; handover?: string } {
+  const users = history.filter((m) => m.role === "user" && !m.event).map((m) => m.text);
+  const exchanges: { user: string; reply: string }[] = [];
+  for (let i = history.length - 1; i >= 1 && exchanges.length < 2; i--) {
+    const a = history[i]!;
+    const u = history[i - 1]!;
+    if (a.role === "assistant" && u.role === "user" && !u.event && a.text.trim()) exchanges.unshift({ user: u.text, reply: a.text });
+  }
+  return { users, exchanges, ...(handover ? { handover } : {}) };
 }
 
 /** How often a running turn checks free disk space. */
@@ -54,6 +74,8 @@ export interface TurnHost {
   workspaceName: string;
   /** Notes to put in the system prompt ("" when none or memory is off). */
   memory: string;
+  /** The lines of `memory` this chat has not been given yet (for engines that keep a session: added to a later message). */
+  memoryNew?: string;
   /** The chat's permission mode right now (it can change mid-turn). */
   mode(): PermissionMode;
   /** Auto mode only: the person said "decide yourself" (voice mode), so only high-risk steps ask (engines/safety.ts autoAsks). */
@@ -82,8 +104,12 @@ export interface TurnHost {
   chat: import("../shared/protocol").ChatMeta;
   /** The account this turn runs on (Claude Code / Codex): "default" is the Mac's own sign-in. */
   account?: string;
+  /** Limits Opscode sets on the engine itself (Codex): the most one tool output may add, and the context size where it compacts itself. */
+  limits?: { toolOutputTokens: number; compactTokens: number };
+  /** The project brain for this engine: what it should know that it does not read by itself (rules, notes, taste). */
+  brain?: { text: string; version: string; tokens: number };
   /** Saves the engine's session id and token usage on the chat. */
-  setEngineState(patch: { engine_session?: string; usage?: import("../shared/protocol").ChatUsage; connectors?: import("../shared/protocol").ChatConnector[] }): void;
+  setEngineState(patch: { brain?: string; engine_session?: string; usage?: import("../shared/protocol").ChatUsage; connectors?: import("../shared/protocol").ChatConnector[] }): void;
   /** Resolves with the user's decision; false if denied or the turn is stopped. */
   approve(callId: string): Promise<boolean>;
   /** Turns the call's card into a question card and waits for the person's answer (skipped when nobody can answer or the turn stops). */
@@ -162,7 +188,13 @@ export interface TurnDeps {
   chats: ChatStore;
   defaultMode(): PermissionMode;
   /** Memory notes for the prompt, and a way for the agent to save a draft. */
-  memory?: { prompt(workspaceId: string): string; saveDraft(workspaceId: string, title: string, body: string): void };
+  memory?: {
+    /** The notes a chat is given; with a query, pinned notes, rules and taste plus the ones that match the message best. */
+    prompt(workspaceId: string, query?: string): string;
+    saveDraft(workspaceId: string, title: string, body: string): void;
+    /** A rule the person stated in their message ("from now on…") becomes a draft note to keep or forget. */
+    learn?(workspaceId: string, chatId: string, text: string): void;
+  };
   skills?: { catalog(workspaceId: string): { name: string; description: string }[]; read(workspaceId: string, name: string): string | undefined; files?(workspaceId: string): { name: string; description: string; path: string }[] };
   agents?: { catalog(workspaceId: string): { name: string; description: string }[]; get(workspaceId: string, name: string): { name: string; access: "read" | "edit" | "full"; body: string } | undefined };
   /** Extra tools (e.g. MCP, browser), resolved per turn for the built-in agent. */
@@ -181,12 +213,26 @@ export interface TurnDeps {
   turnEnded?(chatId: string): void;
   /** A chat was deleted. */
   chatDeleted?(chatId: string): void;
+  /** The project brain of a folder (rules files, notes, taste); built from the files each turn. */
+  brainSource?(root: string): import("./brain").Brain;
+  /** Tokens of context after which a Claude Code or Codex chat starts a fresh session (0 = off). */
+  freshSessionTokens?(): number;
+  /** The most tokens one tool output may add to a Codex context (0 = Codex's own default). */
+  toolOutputTokens?(): number;
+  /** How many times Opscode asks an engine to continue after a reply that left plan steps open (0 = never). */
+  autoContinue?(): number;
+  /** Whether the done check runs when a reply ends. */
+  doneCheckOn?(): boolean;
+  /** Whether a second model (the other family) reviews finished work: off, auto (Auto chats) or always. */
+  secondReview?(): ReviewSetting;
   /** Why nobody can answer a question card in this chat right now (a reason), or undefined when the person can. */
   noAsk?(chat: ChatMeta): string | undefined;
   /** The task ledger (what happened in each chat, kept by Opscode for hand-offs between engines). */
   ledger?: LedgerStore;
   /** H4: move a chat to the other engine when one runs out of its plan limit. */
   autoSwitch?: AutoSwitch;
+  /** Auto model (docs/routing-plan.md): the Codex models this Mac has, and whether the plan's Opus window is nearly full. */
+  autoModel?: { codexModelIds(): string[]; opusBlocked(): boolean; codexInstalled?(): boolean };
   /** Which account a chat runs on (Claude Code / Codex), and what to do when a failure says "sign in again". */
   accounts?: { resolve(engine: AgentEngineId, chat: ChatMeta): string; touch(engine: AgentEngineId, id: string): void; authFailed(engine: AgentEngineId, id: string): void };
   log(line: string): void;
@@ -197,7 +243,12 @@ export interface ToolScope {
   workspaceId: string;
   chatId: string;
   mode(): PermissionMode;
+  /** The message (turn) these tools belong to. */
+  turn?: string;
 }
+
+/** Added to a message Auto sends to the strongest model to make a plan (docs/routing-plan.md, R2): what the build steps need to know. */
+export const PLAN_NOTE = "\n\n(When you plan, save it with task_checkpoint and give every step: size = hard, normal or chore; done_when = how to check it; risks = what can go wrong (bad input, empty data, errors, no permission), only those that apply. Keep steps small.)";
 
 export class TurnManager {
   private readonly running = new Map<string, Running>(); // by chat
@@ -208,6 +259,12 @@ export class TurnManager {
   /** Voice mode's "allow it yourself": in auto mode, medium-risk steps of this chat stop asking. */
   setTrusted(chatId: string, on: boolean): void { if (on) this.trustedChats.add(chatId); else this.trustedChats.delete(chatId); }
   private readonly done = new Map<string, { status: string; text: string; error?: string }>();
+  /** Note lines each chat was already given (so a session-keeping engine never gets the same note twice). */
+  private readonly givenNotes = new Map<string, Set<string>>();
+  /** Auto-continues of a chat since the person's last message: how many, and the done steps at the last one. */
+  private readonly autoContinues = new Map<string, { n: number; done: number }>();
+  /** The running turn's way to show a plan update, by chat. */
+  private readonly planSinks = new Map<string, (plan: { steps: import("./ledger").PlanStep[]; by: string }) => void>();
   /** Question cards from ended turns, by call id. */
   private readonly late = new Map<string, LateCard>();
   private readonly waiters = new Map<string, ((r: { status: string; text: string; error?: string }) => void)[]>();
@@ -219,7 +276,10 @@ export class TurnManager {
     return new Promise((resolve) => this.waiters.set(turnId, [...(this.waiters.get(turnId) ?? []), resolve]));
   }
 
-  constructor(private readonly deps: TurnDeps) {}
+  constructor(private readonly deps: TurnDeps) {
+    // A plan set for a chat that is working now (by the engine itself or by task_checkpoint) reaches the screen.
+    if (deps.ledger) deps.ledger.onPlan = (chatId, plan) => this.planSinks.get(chatId)?.(plan);
+  }
 
   /** Ledger updates never break a turn. */
   private led(f: (l: LedgerStore) => void): void {
@@ -241,7 +301,7 @@ export class TurnManager {
    * Starts a turn. Without chat_id it continues the project's most recent chat
    * (creating one if there is none).
    */
-  submit(workspaceId: string, chatId: string | undefined, text: string, opts: { engineText?: string; event?: boolean; images?: string[]; attachments?: string[]; attachNote?: string; limitFrom?: string; requestId?: string } = {}): { turn_id: string; chat_id: string; engine: string } {
+  submit(workspaceId: string, chatId: string | undefined, text: string, opts: { engineText?: string; event?: boolean; images?: string[]; attachments?: string[]; attachNote?: string; limitFrom?: string; requestId?: string; routeSteps?: import("./ledger").PlanStep[] } = {}): { turn_id: string; chat_id: string; engine: string } {
     const workspace = this.deps.workspace(workspaceId);
     if (!workspace) throw fail.notFound("no such workspace");
     let chat: ChatMeta | undefined;
@@ -272,6 +332,13 @@ export class TurnManager {
         }
       } catch (e) { this.deps.log(`auto-switch check failed: ${String(e)}`); }
     }
+    // Auto model: pick the model for this message (a switch costs one uncached re-read, so it happens at most once, here).
+    let routePart: Extract<MessagePart, { kind: "route" }> | undefined;
+    let routeFresh = false;
+    let planNote = "";
+    if (chat.auto && (!opts.event || opts.routeSteps?.length) && !limitFrom && !chat.chief && !chat.origin && !chat.voice && (chat.engine === "claude-code" || chat.engine === "codex")) {
+      try { const r = this.routeAuto(chat, text, opts.routeSteps); chat = r.chat; routePart = r.part; routeFresh = r.fresh; planNote = r.part.role === "plan" ? PLAN_NOTE : ""; } catch (e) { this.deps.log(`auto model failed: ${String(e)}`); }
+    }
     // The account this chat runs on is pinned on its first message with an engine and kept: later switches of the
     // active account apply to new chats only.
     const eng = chat.engine;
@@ -290,17 +357,42 @@ export class TurnManager {
     const transcript = this.deps.chats.transcript(chat.id);
     const history = transcript.slice();
     transcript.push({ role: "user", text, turn_id: turnId, status: "complete", ...(opts.requestId ? { request_id: opts.requestId, request_hash: requestHash } : {}), ...(opts.event ? { event: true } : {}), ...(attached.length ? { attachments: attached.map((a) => ({ path: a.path, name: a.name, kind: a.kind, ...(a.files !== undefined ? { files: a.files } : {}), ...(a.ref ? { ref: true } : {}) })) } : {}) });
-    const reply: ChatMessage = { role: "assistant", text: "", turn_id: turnId, status: "streaming", parts: [] };
+    const reply: ChatMessage = { role: "assistant", text: "", turn_id: turnId, status: "streaming", parts: routePart ? [routePart] : [] };
     transcript.push(reply);
     if (transcript.length > LIMITS.TURN_HISTORY_MAX_MESSAGES) {
       transcript.splice(0, transcript.length - LIMITS.TURN_HISTORY_MAX_MESSAGES);
     }
     this.deps.chats.touch(chat.id, opts.event ? undefined : text);
+    if (!opts.event) this.autoContinues.delete(chat.id);
+    if (!opts.event && !chat.chief && !chat.origin && !chat.voice) {
+      try { this.deps.memory?.learn?.(workspaceId, chat.id, text); } catch (e) { this.deps.log(`memory learn failed: ${String(e)}`); }
+    }
     this.deps.chats.save(chat.id);
     const started = chat;
     // A hand-off: the chat's last turn was by another engine (decided before this turn is recorded).
     let handoff: HandoffPlan | null = null;
     try { handoff = this.deps.ledger ? planHandoff(this.deps.ledger.get(chat.id), engine.id, !!chat.engine_session) : null; } catch (e) { this.deps.log(`hand-off check failed: ${String(e)}`); }
+    let handoverAsk = false;
+    // A long session costs more with every step and gets less accurate: past the limit, the next message starts a fresh
+    // engine session with the hand-off pack (docs/master-plan.md, Phase 2). Only between messages, only Claude Code and
+    // Codex (they report their context), never after a turn that stopped half way, never for runtime-written messages, and not for
+    // a Chief, its workers (a Conductor already starts a fresh worker when one gets big), automation steps or the voice agent.
+    try {
+      const limit = this.deps.freshSessionTokens?.() ?? 0;
+      const used = chat.usage?.context_tokens ?? 0;
+      const l = this.deps.ledger?.get(chat.id);
+      const lastOk = l?.turns.filter((x) => x.status !== "running").at(-1)?.status === "complete";
+      // Close to the limit (from 80%): ask the engine, in this message, to save a handover note before the reset.
+      if (!handoff && !opts.event && !chat.chief && !chat.origin && !chat.voice && limit > 0 && used >= limit * 0.8 && used < limit && chat.engine_session && (engine.id === "claude-code" || engine.id === "codex")) handoverAsk = true;
+      if (!handoff && !opts.event && !chat.chief && !chat.origin && !chat.voice && limit > 0 && (used >= limit || routeFresh) && chat.engine_session && (engine.id === "claude-code" || engine.id === "codex") && lastOk && this.deps.ledger) {
+        const plan = planHandoff(l, engine.id, true, { context: used });
+        if (plan) {
+          handoff = plan;
+          chat = this.deps.chats.forgetSession(chat.id) ?? chat;
+          this.deps.log(`fresh session for chat ${chat.id}: context was ${used} tokens (limit ${limit})`);
+        }
+      }
+    } catch (e) { this.deps.log(`fresh-session check failed: ${String(e)}`); }
     this.led((l) => l.turnStart(started.id, { turn_id: turnId, engine: engine.id, ...(started.model ? { model: started.model } : {}), ...(started.effort ? { effort: started.effort } : {}), text, root, ...(opts.event ? { event: true } : {}) }));
     this.chatsChanged();
 
@@ -318,9 +410,9 @@ export class TurnManager {
     this.known.set(turnId, chat.id);
     const chatIdFinal = chat.id;
     // Start after this call's response is sent, so clients learn the turn_id first.
-    const engineText = (opts.engineText ?? text) + (attached.length ? (opts.attachNote ?? attachedNote(attached)) : "");
+    const engineText = (opts.engineText ?? text) + planNote + (handoverAsk ? HANDOVER_ASK : "") + (attached.length ? (opts.attachNote ?? attachedNote(attached)) : "");
     const images = [...new Set([...(opts.images ?? []).filter((x) => x.startsWith(root + "/")), ...attached.filter((a) => a.kind === "image").map((a) => a.abs)])].slice(0, 12);
-    setImmediate(() => void this.run({ engine, workspace, chatId: chatIdFinal, root, running, turnId, text: engineText, history, reply, images, handoff, event: !!opts.event, ...(limitFrom ? { limitFrom } : {}) }));
+    setImmediate(() => void this.run({ engine, workspace, chatId: chatIdFinal, root, running, turnId, text: engineText, rawText: text, history, reply, images, handoff, event: !!opts.event, ...(limitFrom ? { limitFrom } : {}) }));
     return { turn_id: turnId, chat_id: chat.id, engine: engine.id };
   }
 
@@ -441,10 +533,14 @@ export class TurnManager {
     images?: string[];
     handoff?: HandoffPlan | null;
     event?: boolean;
+    /** The person's own words (without notes added for the engine): the asks in it are checked against the plan. */
+    rawText?: string;
     /** H4: this turn runs here because that engine ran out of its limit. */
     limitFrom?: string;
   }): Promise<void> {
     const { engine, workspace, chatId, root, running, turnId, text, history, reply, images } = o;
+    const asks = o.event || !o.rawText ? [] : asksIn(o.rawText);
+    const turnStartedAt = new Date().toISOString();
     const signal = running.controller.signal;
     const parts = (reply.parts ??= []);
     let seq = 0;
@@ -453,13 +549,24 @@ export class TurnManager {
       this.deps.broadcast({ method: "turn.event", params });
       try { this.deps.observe?.(params); } catch (e) { this.deps.log(`turn observer failed: ${e instanceof Error ? e.message : String(e)}`); }
     };
+    // The engine's plan, as a live checklist in this reply (every engine's plan ends in the task record).
+    this.planSinks.set(chatId, (plan) => {
+      const steps = plan.steps.map((s) => ({ step: s.step, status: (s.status === "done" || s.status === "in_progress" ? s.status : "pending") as "pending" | "in_progress" | "done", ...(s.size ? { size: s.size } : {}), ...(s.done_when ? { done_when: s.done_when } : {}), ...(s.risks?.length ? { risks: s.risks } : {}) }));
+      if (steps.length < 2) return;
+      const missing = missingAsks(asks, steps);
+      const next: Extract<MessagePart, { kind: "plan" }> = { kind: "plan", steps, by: plan.by, ...(missing.length ? { missing } : {}) };
+      const at = parts.findIndex((p) => p.kind === "plan");
+      if (at >= 0) parts[at] = next; else parts.push(next);
+      this.deps.chats.save(chatId);
+      emit("plan", { plan: next });
+    });
     const toolPart = (callId: string): Extract<MessagePart, { kind: "tool" }> | undefined =>
       parts.find((p): p is Extract<MessagePart, { kind: "tool" }> => p.kind === "tool" && p.call_id === callId);
     const clip = (s: string): string => (s.length > 8000 ? `${s.slice(0, 8000)}\n… (output shortened)` : s);
 
     const meta = this.deps.chats.get(chatId);
     const chief = meta?.chief?.role === "home" || meta?.voice ? this.deps.chiefBrain?.(meta, turnId) : undefined;
-    const scope: ToolScope = { workspaceId: workspace.id, chatId, mode: () => this.deps.chats.get(chatId)?.mode ?? "supervised" };
+    const scope: ToolScope = { workspaceId: workspace.id, chatId, turn: turnId, mode: () => this.deps.chats.get(chatId)?.mode ?? "supervised" };
     let extraTools: Tool[] = [];
     // A Chief has only its own tools, so it starts no MCP servers.
     if (!chief) {
@@ -474,7 +581,15 @@ export class TurnManager {
       workspaceName: workspace.name,
       mode: () => this.deps.chats.get(chatId)?.mode ?? "supervised",
       trusted: () => this.trustedChats.has(chatId),
-      memory: this.deps.memory?.prompt(workspace.id) ?? "",
+      ...(() => {
+        const memory = this.deps.memory?.prompt(workspace.id, text) ?? "";
+        const given = this.givenNotes.get(chatId) ?? new Set<string>();
+        const fresh = memory.split("\n").filter((l) => l.trim() && !given.has(l));
+        for (const l of fresh) given.add(l);
+        this.givenNotes.set(chatId, given);
+        if (this.givenNotes.size > 500) this.givenNotes.delete(this.givenNotes.keys().next().value as string);
+        return { memory, ...(fresh.length ? { memoryNew: fresh.join("\n") } : {}) };
+      })(),
       extraTools,
       skills: this.deps.skills?.catalog(workspace.id) ?? [],
       skillFiles: this.deps.skills?.files?.(workspace.id) ?? [],
@@ -494,6 +609,21 @@ export class TurnManager {
         if (needsApproval) emit("approval_request", { call_id: c.call_id, tool: c.tool, summary: c.summary, detail: c.detail, ...(choices ? { choices } : {}) });
       },
       chat: { ...(this.deps.chats.get(chatId) as ChatMeta) },
+      ...(() => {
+        // One message can run dozens of steps and grow the context far past the fresh-session limit; the engine compacts itself
+        // at 1.5 times the limit, and one huge tool output cannot flood the context (docs/master-plan.md, Phase 2 step 2).
+        const fresh = this.deps.freshSessionTokens?.() ?? 0;
+        const out = this.deps.toolOutputTokens?.() ?? 0;
+        return fresh > 0 || out > 0 ? { limits: { toolOutputTokens: out, compactTokens: fresh > 0 ? Math.max(100_000, Math.round(fresh * 1.5)) : 0 } } : {};
+      })(),
+      ...(() => {
+        // The brain is for work chats only: a Chief and the voice agent have their own prompts.
+        if (chief || meta?.voice || !this.deps.brainSource) return {};
+        try {
+          const b = brainFor(this.deps.brainSource(root), engine.id);
+          return b.text ? { brain: { text: b.text, version: b.version, tokens: b.tokens } } : {};
+        } catch (e) { this.deps.log(`brain failed: ${e instanceof Error ? e.message : String(e)}`); return {}; }
+      })(),
       ...(this.deps.accounts && isAgentEngine(engine.id) ? { account: this.deps.accounts.resolve(engine.id, this.deps.chats.get(chatId) as ChatMeta) } : {}),
       ...(chief ? { chief } : {}),
       setEngineState: (patch) => {
@@ -570,7 +700,7 @@ export class TurnManager {
       log: (line) => this.deps.log(line),
       handoffSent: (via, chars) => {
         if (!o.handoff) return;
-        const info = { kind: o.handoff.kind, from: o.handoff.from, to: o.handoff.to, tokens: Math.ceil(chars / 4), via, ...(o.limitFrom ? { reason: "limit" as const } : {}) };
+        const info = { kind: o.handoff.kind, from: o.handoff.from, to: o.handoff.to, tokens: Math.ceil(chars / 4), via, ...(o.limitFrom ? { reason: "limit" as const } : {}), ...(o.handoff.reset ? { reason: "context" as const, context: o.handoff.reset.context } : {}) };
         reply.handoff = info;
         emit("handoff", { handoff: info });
       },
@@ -627,7 +757,7 @@ export class TurnManager {
           const git = await gitSummary(root);
           handoffInput = {
             kind: o.handoff.kind,
-            text: buildPack(l, chatId, o.handoff, { git, withMessages: true }),
+            text: buildPack(l, chatId, o.handoff, { git, withMessages: true, ...(o.handoff.reset ? { reset: resetExtras(history, l.notes?.text) } : {}) }),
             bare: buildPack(l, chatId, o.handoff, { git, withMessages: false }),
             messages: o.handoff.kind === "full" ? recentMessages(history) : [],
           };
@@ -637,6 +767,7 @@ export class TurnManager {
     }
 
     emit("started", { engine: engine.id });
+    { const rp = parts.find((p): p is Extract<MessagePart, { kind: "route" }> => p.kind === "route"); if (rp) emit("route", { route: rp }); }
     // Moved for a limit with nothing to hand over (a new chat): still say why it runs here.
     if (o.limitFrom && !handoffInput) {
       const info = { kind: "full" as const, from: o.limitFrom, to: engine.id, tokens: 0, via: "message" as const, reason: "limit" as const };
@@ -688,6 +819,7 @@ export class TurnManager {
         emit("failed", { error: message });
       }
     } finally {
+      this.planSinks.delete(chatId);
       clearInterval(diskTimer);
       if (deviceToken) this.deps.devices?.grants.revoke(deviceToken);
       this.led((l) => l.turnEnd(chatId, { turn_id: turnId, status: reply.status ?? "failed", reply: reply.text, ...(reply.error ? { error: reply.error } : {}) }));
@@ -720,9 +852,34 @@ export class TurnManager {
       if (this.done.size > 200) this.done.delete(this.done.keys().next().value as string);
       for (const w of this.waiters.get(turnId) ?? []) w(result);
       this.waiters.delete(turnId);
+      // Proof before done: look at what this reply did, locally (no model), and show a card when something is missing.
+      if (reply.status === "complete" && !chief && !meta?.voice && !meta?.origin && !meta?.review && (this.deps.doneCheckOn?.() ?? true)) {
+        try {
+          const l = this.deps.ledger?.get(chatId);
+          if (l) {
+            const items = await doneCheck({
+              since: turnStartedAt, root, commands: l.commands, openErrors: l.open_errors, changed: l.files_changed,
+              tools: parts.filter((p): p is Extract<MessagePart, { kind: "tool" }> => p.kind === "tool").map((p) => ({ tool: p.tool, summary: p.summary })),
+              reply: reply.text, ...(l.plan?.steps?.length ? { plan: l.plan.steps } : {}),
+            });
+            if (items.length) {
+              const part: Extract<MessagePart, { kind: "check" }> = { kind: "check", items };
+              const at = parts.findIndex((p) => p.kind === "check");
+              if (at >= 0) parts[at] = part; else parts.push(part);
+              emit("check", { check: part });
+            }
+          }
+        } catch (e) { this.deps.log(`done check failed: ${e instanceof Error ? e.message : String(e)}`); }
+      }
+      // A second model from the other family reviews finished work (in the background; the reply is already complete).
+      if (reply.status === "complete" && !chief && !meta?.voice && !meta?.origin && !meta?.review) {
+        const checks = (parts.find((p): p is Extract<MessagePart, { kind: "check" }> => p.kind === "check")?.items ?? []).map((x) => x.text);
+        void this.maybeReview({ workspaceId: workspace.id, chatId, root, engineId: engine.id, parts, emit, checks });
+      }
       this.deps.chats.touch(chatId);
       this.deps.chats.save(chatId);
       this.chatsChanged();
+      if (reply.status === "complete") this.maybeContinue(workspace.id, chatId, engine.id, reply.text, parts);
       // H4: the turn failed on a plan limit: move the chat to the other engine and carry on there.
       if (reply.status === "failed") {
         try {
@@ -740,6 +897,143 @@ export class TurnManager {
         } catch (e) { this.deps.log(`auto-switch failed: ${String(e)}`); }
       }
     }
+  }
+
+  /**
+   * Slice D, finish the whole job: a reply ended normally but its plan (2+ steps) still has open steps, and the engine did not
+   * ask anything: send one short note to carry on, at most `auto_continue` times per message of the person, and only while
+   * the done steps keep going up (docs/master-plan.md).
+   */
+  private maybeContinue(workspaceId: string, chatId: string, engineId: string, replyText: string, parts: readonly MessagePart[]): void {
+    try {
+      const max = this.deps.autoContinue?.() ?? 0;
+      const meta = this.deps.chats.get(chatId);
+      if (max <= 0 || !meta || meta.chief || meta.origin || meta.voice || meta.review || !isAgentEngine(engineId)) return;
+      const plan = this.deps.ledger?.get(chatId)?.plan;
+      if (!plan || plan.steps.length < 2) return;
+      const open = plan.steps.filter((s) => s.status !== "done");
+      if (!open.length) return;
+      // The engine is asking, or waiting for the person: not our place to push on.
+      if (/\?\s*$/.test(replyText.trim()) || parts.some((p) => p.kind === "tool" && !!p.questions?.length) || [...this.late.values()].some((c) => c.chatId === chatId)) return;
+      const done = plan.steps.length - open.length;
+      // Auto model with a sized plan: one step (or the next steps of the same size) per message, each on the model its size needs.
+      const stepwise = !!meta.auto && open.some((s) => s.size);
+      const so = this.autoContinues.get(chatId) ?? { n: 0, done: -1 };
+      if (so.n >= (stepwise ? Math.max(max, Math.min(plan.steps.length + 2, 14)) : max)) return;
+      if (so.n > 0 && done <= so.done) { this.deps.log(`auto-continue stopped in chat ${chatId}: no progress since the last one (${done} done)`); return; }
+      this.autoContinues.set(chatId, { n: so.n + 1, done });
+      const list = open.slice(0, 5).map((s) => `"${s.step.slice(0, 100)}"`).join(", ");
+      if (stepwise) {
+        const tier = sizeTier(open[0]!.size);
+        const group: import("./ledger").PlanStep[] = [];
+        for (const st of open) { if (sizeTier(st.size) !== tier || group.length >= 3) break; group.push(st); }
+        const many = group.length > 1;
+        const bits = group.map((st) => `"${st.step.slice(0, 120)}"${st.done_when ? ` (done when: ${st.done_when.slice(0, 120)})` : ""}${st.risks?.length ? ` (handle and test: ${st.risks.slice(0, 4).join("; ").slice(0, 200)})` : ""}`).join("; ");
+        const stepNote = `Next ${many ? "steps" : "step"} of your plan: ${bits}. Do only ${many ? "these" : "this one"}, mark ${many ? "them" : "it"} done with task_checkpoint, then stop and say what you did. The rest of the plan follows. If you are blocked or need a decision, ask with ask_user or say exactly what blocks you.`;
+        this.deps.log(`auto-continue (by step) ${so.n + 1} in chat ${chatId}: ${group.length} of ${open.length} open steps, tier ${tier}`);
+        setImmediate(() => {
+          try { this.submit(workspaceId, chatId, stepNote, { event: true, routeSteps: group }); }
+          catch (e) { this.deps.log(`auto-continue failed: ${String(e)}`); }
+        });
+        return;
+      }
+      const note = `Your plan still has ${open.length} open step${open.length === 1 ? "" : "s"}: ${list}${open.length > 5 ? ", ..." : ""}. Continue with them now and finish all of them. If you are blocked or need a decision from the user, ask with ask_user, or say exactly what blocks you, instead of stopping silently.`;
+      this.deps.log(`auto-continue ${so.n + 1}/${max} in chat ${chatId}: ${open.length} open steps`);
+      setImmediate(() => {
+        try { this.submit(workspaceId, chatId, note, { event: true }); }
+        catch (e) { this.deps.log(`auto-continue failed: ${String(e)}`); }
+      });
+    } catch (e) { this.deps.log(`auto-continue check failed: ${String(e)}`); }
+  }
+
+  private readonly reviewed = new Map<string, string>();
+  private readonly reviewing = new Set<string>();
+  private static readonly REVIEW_TIMEOUT_MS = Number(process.env.OPSCODE_REVIEW_TIMEOUT_MS) || 5 * 60_000;
+
+  /**
+   * Second-model review of finished work (docs/routing-plan.md, R4). Only when the plan has no open steps, the change is not tiny (or touches a hard
+   * area), and this exact diff was not reviewed before. The reviewer is from the other family, in a hidden read-only chat that is deleted after.
+   */
+  private async maybeReview(o: { workspaceId: string; chatId: string; root: string; engineId: string; parts: MessagePart[]; emit: (type: TurnEventType, extra?: Partial<TurnEvent>) => void; checks: string[] }): Promise<void> {
+    let reviewChat: string | undefined;
+    const setCard = (review: NonNullable<Extract<MessagePart, { kind: "check" }>["review"]>, add: { level: "fail" | "warn"; text: string }[] = []): void => {
+      const at = o.parts.findIndex((p) => p.kind === "check");
+      const prev = at >= 0 ? (o.parts[at] as Extract<MessagePart, { kind: "check" }>) : undefined;
+      const part: Extract<MessagePart, { kind: "check" }> = { kind: "check", items: [...(prev?.items ?? []), ...add], review };
+      if (at >= 0) o.parts[at] = part; else o.parts.push(part);
+      this.deps.chats.save(o.chatId);
+      o.emit("check", { check: part });
+    };
+    try {
+      const mode = this.deps.secondReview?.() ?? "off";
+      const meta = this.deps.chats.get(o.chatId);
+      if (mode === "off" || !meta || (o.engineId !== "claude-code" && o.engineId !== "codex")) return;
+      if (mode === "auto" && !meta.auto) return;
+      if (this.reviewing.has(o.chatId)) return;
+      const l = this.deps.ledger?.get(o.chatId);
+      if (l?.plan?.steps.some((s) => s.status !== "done")) return; // the work is not finished
+      const diff = await workingDiff(o.root);
+      if (!worthReviewing(diff) || !diff) return;
+      if (this.reviewed.get(o.chatId) === diff.sig) return;
+      this.reviewed.set(o.chatId, diff.sig);
+      this.reviewing.add(o.chatId);
+      const level = meta.auto?.level ?? "balanced";
+      const who = pickReviewer(level, { engine: o.engineId, ...(meta.model ? { model: meta.model } : {}) }, { codexModelIds: this.deps.autoModel?.codexModelIds() ?? [], opusBlocked: this.deps.autoModel?.opusBlocked() ?? false, codexInstalled: this.deps.autoModel?.codexInstalled?.() ?? false });
+      setCard({ state: "running", by: who.label });
+      const rc = this.deps.chats.create(o.workspaceId, "read", { engine: who.engine, ...(who.model ? { model: who.model } : {}), ...(who.effort ? { effort: who.effort } : {}) });
+      reviewChat = rc.id;
+      this.deps.chats.setReview(rc.id, { of: o.chatId });
+      const step = l?.plan?.steps.find((s) => s.status === "in_progress") ?? [...(l?.plan?.steps ?? [])].reverse().find((s) => s.status === "done");
+      const prompt = reviewPrompt({ goal: l?.goal ?? "", ...(step ? { step } : {}), checks: o.checks, diff });
+      const sub = this.submit(o.workspaceId, rc.id, prompt, { event: true });
+      const timer = new Promise<{ status: string; text: string; error?: string }>((resolve) => setTimeout(() => { try { this.interrupt(sub.turn_id); } catch { /* ended */ } resolve({ status: "failed", text: "", error: "the review took too long" }); }, TurnManager.REVIEW_TIMEOUT_MS).unref());
+      const res = await Promise.race([this.whenDone(sub.turn_id), timer]);
+      if (res.status !== "complete") { setCard({ state: "failed", by: who.label, note: res.error ?? "the reviewer did not finish" }); return; }
+      const r = parseFindings(res.text);
+      if (r.unreadable) { this.deps.log(`review of chat ${o.chatId}: unreadable answer: ${res.text.slice(0, 200).replace(/\n/g, " ")}`); setCard({ state: "failed", by: who.label, note: "the reviewer did not answer in the expected form" }); return; }
+      const items = findingItems(who.label, r.findings);
+      setCard({ state: "done", by: who.label, count: items.length }, items);
+    } catch (e) {
+      this.deps.log(`review failed: ${e instanceof Error ? e.message : String(e)}`);
+      try { if (reviewChat) setCard({ state: "failed", by: "the reviewer", note: "it could not run" }); } catch { /* best effort */ }
+    } finally {
+      this.reviewing.delete(o.chatId);
+      if (reviewChat) { try { this.deleteChat(reviewChat); } catch { /* gone */ } }
+    }
+  }
+
+  /** A chat that was on a model big enough that a model change should not re-read all of it (tokens). */
+  private static readonly SWITCH_FRESH_TOKENS = 40_000;
+
+  /** Auto model for one message: decides, applies the engine/model/effort to the chat, and says why (the chip on the reply). */
+  private routeAuto(chat: ChatMeta, text: string, steps?: import("./ledger").PlanStep[]): { chat: ChatMeta; part: Extract<MessagePart, { kind: "route" }>; fresh: boolean } {
+    const auto = chat.auto!;
+    const l = this.deps.ledger?.get(chat.id);
+    const transcript = this.deps.chats.transcript(chat.id);
+    const lastReply = [...transcript].reverse().find((m) => m.role === "assistant" && m.status !== "streaming");
+    const lastCheckRed = !!lastReply?.parts?.some((p) => p.kind === "check" && p.items.some((x) => x.level === "fail"));
+    const lastTier: RouteTier = auto.last_tier ?? tierOfModel(chat.engine, chat.model, chat.effort, auto.level);
+    const d = decide({
+      text, ...(steps?.length ? { forceStep: steps[0]! } : {}), ...(l?.plan?.steps?.length ? { plan: l.plan.steps } : {}), openErrors: l?.open_errors.length ?? 0, lastCheckRed, lastTier,
+      hasHistory: transcript.some((m) => m.role === "assistant" && m.status === "complete"),
+    });
+    const from = { engine: chat.engine, ...(chat.model ? { model: chat.model } : {}) };
+    const base = { kind: "route" as const, role: d.role, tier: d.tier, reasons: d.reasons };
+    if (d.stay) return { chat, part: { ...base, engine: chat.engine ?? "claude-code", ...(chat.model ? { model: chat.model } : {}), ...(chat.effort ? { effort: chat.effort } : {}) }, fresh: false };
+    const c = chooseModel(auto.level, d, { codexForBuild: !!auto.codex_for_build, codexModelIds: this.deps.autoModel?.codexModelIds() ?? [], opusBlocked: this.deps.autoModel?.opusBlocked() ?? false });
+    const sameModel = c.engine === chat.engine && (c.model ?? "") === (chat.model ?? "");
+    const sameAll = sameModel && (c.effort ?? "") === (chat.effort ?? "");
+    let next = chat;
+    let fresh = false;
+    if (!sameAll) {
+      next = this.deps.chats.setEngine(chat.id, { engine: c.engine, ...(c.model ? { model: c.model } : {}), ...(c.effort ? { effort: c.effort } : {}) }) ?? chat;
+      // A different model of the same engine would re-read the whole chat uncached: a big chat starts a fresh session with the pack instead.
+      if (!sameModel && c.engine === chat.engine && (chat.usage?.context_tokens ?? 0) > TurnManager.SWITCH_FRESH_TOKENS && chat.engine_session) fresh = true;
+    }
+    next = this.deps.chats.setAuto(chat.id, { ...auto, last_tier: d.tier }) ?? next;
+    if (!sameAll) this.chatsChanged();
+    const part: Extract<MessagePart, { kind: "route" }> = { ...base, engine: c.engine, ...(c.model ? { model: c.model } : {}), ...(c.effort ? { effort: c.effort } : {}), ...(!sameModel ? { from } : {}), ...(fresh ? { fresh: true } : {}), ...(c.note ? { note: c.note } : {}) };
+    return { chat: next, part, fresh };
   }
 
   /** Moves a chat to another engine (keeping the model it last used there) and tells the clients. */

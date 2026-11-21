@@ -101,7 +101,7 @@ export class AgentEngine implements Engine {
     const all: Tool[] = [...TOOLS, ...host.extraTools];
     let subRuns = 0;
     if (host.agents.length) all.push(this.subagentTool(cfg, host, () => subRuns++ < SUB_MAX_RUNS));
-    const system = SYSTEM(host.workspaceName, host.memory, host.skills, invoked, host.extraTools.some((t) => t.kind === "computer"), host.agents) + `\n\n${FILE_LINK_NOTE}\n\n${STEP_NOTE}${repoNote(host.root) ? `\n\n${repoNote(host.root)}` : ""}` + (() => { const n = devicesNote(host.extraTools.map((t) => t.def.name)); return n ? `\n\n${n}` : ""; })();
+    const system = (host.brain?.text ? `${host.brain.text}\n\n` : "") + SYSTEM(host.workspaceName, host.memory, host.skills, invoked, host.extraTools.some((t) => t.kind === "computer"), host.agents) + `\n\n${FILE_LINK_NOTE}\n\n${STEP_NOTE}${repoNote(host.root) ? `\n\n${repoNote(host.root)}` : ""}` + (() => { const n = devicesNote(host.extraTools.map((t) => t.def.name)); return n ? `\n\n${n}` : ""; })();
     await this.loop({ cfg, system, messages, all, signal: input.signal, host, emit, maxSteps: MAX_STEPS, emptyIsError: true });
   }
 

@@ -63,6 +63,10 @@ export function createChat(workspace, opts = {}) {
   const settingsBtn = h("button", { class: "cmp-icon", type: "button", "aria-label": "Chat settings", title: "Chat settings" }, icon("sliders"));
   const modeBadge = h("button", { class: "cmp-mode", type: "button", hidden: true, title: "Permissions" });
   const engineChip = h("button", { class: "cmp-model", type: "button", "aria-label": "Model", title: "Choose the engine and model" }, icon("mark"), h("span", {}), icon("chevron-down", "icon chip-caret"));
+  // Auto model: the runtime picks the model for each message (plan on the strongest, easy changes on the fastest). Off = the model chosen by hand.
+  const autoChip = h("button", { class: "cmp-auto", type: "button", "aria-label": "Auto model", title: "Let Opscode pick the model for each message" }, h("span", {}));
+  let auto = opts.meta?.auto ?? null;
+  let pendingAuto = null; // chosen before the chat exists: applied when it is created
   // Which Claude Code / Codex account this chat runs on (hidden for an API key).
   const accountChip = h("button", { class: "cmp-account", type: "button", hidden: true, "aria-label": "Account" });
   const effortChip = h("button", { class: "cmp-effort", type: "button", "aria-label": "Effort", title: "How hard it thinks", hidden: true }, h("span", {}), icon("chevron-down", "icon chip-caret"));
@@ -117,7 +121,7 @@ export function createChat(workspace, opts = {}) {
     askCard.el, askReopen,
     h("div", { class: "composer-top" }, crewSwitch, h("span", { class: "pane-grow" }), talkBtn),
     h("div", { class: "composer" }, attach.el, textarea,
-      h("div", { class: "composer-controls" }, plusBtn, settingsBtn, modeBadge, h("span", { class: "pane-grow" }), accountChip, engineChip, effortChip, mic.timer, mic.el, send)),
+      h("div", { class: "composer-controls" }, plusBtn, settingsBtn, modeBadge, h("span", { class: "pane-grow" }), accountChip, autoChip, engineChip, effortChip, mic.timer, mic.el, send)),
     h("div", { class: "composer-under" }, projectChip, branchChip, machineChip, h("span", { class: "pane-grow" }), ring),
   );
 
@@ -183,7 +187,7 @@ export function createChat(workspace, opts = {}) {
   }
 
   if (opts.chief) {
-    for (const el of [settingsBtn, modeBadge, engineChip, effortChip, accountChip]) el.style.display = "none";
+    for (const el of [settingsBtn, modeBadge, engineChip, effortChip, accountChip, autoChip]) el.style.display = "none";
     const ctl = composer.querySelector(".composer-controls");
     for (const el of opts.chief.left ?? []) ctl.insertBefore(el, ctl.firstChild);
     for (const el of opts.chief.right ?? []) ctl.insertBefore(el, send);
@@ -347,6 +351,40 @@ export function createChat(workspace, opts = {}) {
     const cur = (pick.account ?? pins[eng]) ?? accountForChat(eng, pins)?.id;
     openMenu(accountChip, [...accountMenuItems(eng, cur, (a) => void chooseAccount(eng, a)), { separator: true }, { label: "Manage accounts…", icon: "sliders", onSelect: () => nav.openSettings("models") }], { width: 320 });
   });
+  const AUTO_LEVELS = [
+    { id: "max", label: "Max", description: "Opus for plans and hard steps. Best quality, most tokens." },
+    { id: "balanced", label: "Balanced", description: "Opus plans, Sonnet builds, Haiku for small things." },
+    { id: "saver", label: "Saver", description: "Sonnet for almost everything, Haiku for small things." },
+  ];
+  const autoLevelName = (l) => AUTO_LEVELS.find((x) => x.id === l)?.label ?? "Auto";
+  function paintAuto() {
+    const eng = currentEngine();
+    const can = !opts.chief && (eng === "claude-code" || eng === "codex");
+    autoChip.hidden = !can;
+    const a = auto ?? pendingAuto;
+    autoChip.classList.toggle("off", !a);
+    autoChip.firstChild.textContent = a ? `Auto · ${autoLevelName(a.level)}${a.codex_for_build ? " + Codex" : ""}` : "Auto: off";
+    autoChip.title = a ? "Opscode picks the model for each message. Click to change. Picking a model by hand turns this off." : "Let Opscode pick the model for each message (plan on the strongest, easy changes on the fastest)";
+  }
+  async function setAuto(patch) {
+    const next = patch.off ? null : { level: patch.level ?? (auto ?? pendingAuto)?.level ?? "balanced", codex_for_build: patch.codex_for_build ?? (auto ?? pendingAuto)?.codex_for_build ?? false };
+    if (!chatId) { pendingAuto = next; paintAuto(); return; }
+    try {
+      const r = await state.client.call("chat.set_auto", patch.off ? { chat_id: chatId, off: true } : { chat_id: chatId, level: next.level, codex_for_build: next.codex_for_build });
+      auto = r.chat?.auto ?? null;
+    } catch (e) { toast(e.message); return; }
+    paintAuto();
+  }
+  autoChip.addEventListener("click", () => {
+    const a = auto ?? pendingAuto;
+    openMenu(autoChip, [
+      { heading: "Model for each message" },
+      { label: "Off (the model I picked)", description: "Nothing changes by itself", checked: !a, onSelect: () => void setAuto({ off: true }) },
+      ...AUTO_LEVELS.map((l) => ({ label: `Auto · ${l.label}`, description: l.description, checked: a?.level === l.id, onSelect: () => void setAuto({ level: l.id }) })),
+      { separator: true },
+      { label: "Use Codex for building", description: "Plans and fixes stay on Claude; easy and normal steps may go to Codex", checked: !!a?.codex_for_build, onSelect: () => void setAuto({ level: a?.level ?? "balanced", codex_for_build: !a?.codex_for_build }) },
+    ], { width: 340 });
+  });
   engineChip.addEventListener("click", () => openModelPicker(engineChip, {
     value: { engine: currentEngine(), model: pick.model ?? undefined, effort: pick.effort ?? undefined },
     defaults: state.engineSettings ? { engine: state.engineSettings.default_engine, model: state.engineSettings.default_model } : undefined,
@@ -365,7 +403,10 @@ export function createChat(workspace, opts = {}) {
   const nearBottom = () => conversation.scrollHeight - conversation.scrollTop - conversation.clientHeight < 80;
   const scrollDown = () => { conversation.scrollTop = conversation.scrollHeight; jump.hidden = true; };
   // Scroll anchor: new output never pulls you down while you read above; a pill takes you back.
-  conversation.addEventListener("scroll", () => { if (nearBottom()) jump.hidden = true; }, { passive: true });
+  // `stuck`: you were at the bottom the last time the view scrolled. Content that grows later (a plan card, the final reply) does not
+  // change it, so a card drawn a moment after its event is still followed.
+  let stuck = true;
+  conversation.addEventListener("scroll", () => { stuck = nearBottom(); if (stuck) jump.hidden = true; }, { passive: true });
 
   const syncControls = () => {
     const running = runningTurn !== null;
@@ -410,6 +451,8 @@ export function createChat(workspace, opts = {}) {
     t.island = mountMessage(body, {
       approve: (callId, allow, remember, choice) => { const part = toolPart(t, callId); if (part) void decide(t, part, allow, remember, choice); },
       openQuestion: (callId) => showAsk(t.turnId, toolPart(t, callId)),
+      ...(opts.chief ? {} : { fixChecks: (items) => resend(`Before I accept this as done, please fix these:\n${items.map((x, i) => `${i + 1}. ${x.text}`).join("\n")}\nThen prove it (run it, check it on screen) and tell me what you checked.`) }),
+      ...(opts.chief ? {} : { continuePlan: () => resend("Some steps of your plan are not done yet. Continue with the remaining steps, and finish all of them.") }),
       markdown: (text) => renderMarkdown(opts.chief ? text.replace(/\[\[(\d+)\]\]/g, "#$1").replace(/\[\[chat:[^\]]+\]\]/g, "a chat") : text, { root: workspace.path }),
       ...(opts.chief ? {} : { continue: () => resend("Continue from where you stopped."), retry: () => resend(userTexts.at(-1) ?? "") }),
     });
@@ -424,7 +467,9 @@ export function createChat(workspace, opts = {}) {
     if (!info || !t.handoffEl) return;
     const engine = (id) => (String(id).startsWith("claude-code") ? "Claude Code" : String(id).startsWith("codex") ? "Codex" : String(id).startsWith("antigravity") ? "Antigravity" : String(id).startsWith("qoder") ? "Qoder" : "the built-in agent");
     const size = info.tokens >= 1000 ? `${(info.tokens / 1000).toFixed(1)}k` : String(info.tokens);
-    t.handoffEl.textContent = info.reason === "limit"
+    t.handoffEl.textContent = info.reason === "context"
+      ? `Fresh session · the context was ${Math.round((info.context ?? 0) / 1000)}k tokens · short hand-off ~${size} tokens · the chat stays the same`
+      : info.reason === "limit"
       ? `${engine(info.from)} hit its limit · continued in ${engine(info.to)}${info.tokens ? ` · ~${size} tokens` : ""}`
       : `${info.kind === "update" ? "Caught up on" : "Took over from"} ${engine(info.from)}${info.kind === "update" ? "'s work" : ""} · ~${size} tokens${info.via === "inject" ? " · as history" : ""}`;
     t.handoffEl.dataset.reason = info.reason ?? "";
@@ -516,6 +561,27 @@ export function createChat(workspace, opts = {}) {
         schedule(t);
         break;
       }
+      case "route": {
+        // Auto model: the chip with the model and why, first in the reply.
+        const at = t.parts.findIndex((p) => p.kind === "route");
+        if (at >= 0) t.parts[at] = ev.route; else t.parts.unshift(ev.route);
+        schedule(t);
+        break;
+      }
+      case "check": {
+        // What the done check found when the reply ended: one card per reply.
+        const at = t.parts.findIndex((p) => p.kind === "check");
+        if (at >= 0) t.parts[at] = ev.check; else t.parts.push(ev.check);
+        schedule(t);
+        break;
+      }
+      case "plan": {
+        // The engine's checklist: one card per reply, updated in place.
+        const at = t.parts.findIndex((p) => p.kind === "plan");
+        if (at >= 0) t.parts[at] = ev.plan; else t.parts.push(ev.plan);
+        schedule(t);
+        break;
+      }
       case "question": {
         let p = toolPart(t, ev.call_id);
         if (!p) { p = { kind: "tool", call_id: ev.call_id, tool: ev.tool ?? "ask_user", summary: ev.summary ?? "Question", status: "awaiting_answer" }; t.parts.push(p); }
@@ -549,6 +615,8 @@ export function createChat(workspace, opts = {}) {
     // Only an approval or a question pulls you down (it needs you); other output waits behind the Latest pill.
     if (ev.type === "approval_request" || ev.type === "question") scrollDown();
     else if (ev.type === "tool_start") { if (nearBottom()) scrollDown(); else jump.hidden = false; }
+    // The plan card and the final reply grow after this event (the island draws a moment later): follow them if you were at the bottom.
+    else if (ev.type === "plan" || ev.type === "check" || ev.type === "completed") { const stick = stuck; for (const ms of [160, 600]) setTimeout(() => { if (stick) scrollDown(); else if (ms === 160 && (ev.type === "plan" || ev.type === "check")) jump.hidden = false; }, ms); }
     syncControls();
     if (ev.type === "completed" || ev.type === "failed" || ev.type === "interrupted") { syncRing(); void refreshBranch(); }
     opts.onActivity?.(ev);
@@ -599,6 +667,7 @@ export function createChat(workspace, opts = {}) {
         const { chat } = await state.client.call("chat.create", { workspace_id: workspace.id, mode, ...(pick.engine ? { engine: pick.engine } : {}), ...(pick.model ? { model: pick.model } : {}), ...(pick.effort ? { effort: pick.effort } : {}), ...(pick.account && (pick.engine === "claude-code" || pick.engine === "codex") ? { account_id: pick.account } : {}) });
         chatId = chat.id;
         if (pick.account) pins = { ...pins, [pick.engine]: pick.account };
+        if (pendingAuto) { try { const r = await state.client.call("chat.set_auto", { chat_id: chatId, level: pendingAuto.level, codex_for_build: pendingAuto.codex_for_build }); auto = r.chat?.auto ?? null; } catch (e) { toast(e.message); } pendingAuto = null; paintAuto(); }
         opts.onBind?.(chatId);
       }
       const { turn_id } = await state.client.call("turn.submit", { workspace_id: workspace.id, chat_id: chatId, text, ...(paths.length ? { attachments: paths } : {}) });
@@ -737,6 +806,7 @@ export function createChat(workspace, opts = {}) {
     engineChip.dataset.engine = eng;
     vox?.repaintChip();
     paintAccountChip();
+    paintAuto();
     effortChip.hidden = true;
     const missing = eng !== "api" && engineInfo(eng) && !engineInfo(eng).found;
     put(emptyNote,
@@ -752,6 +822,7 @@ export function createChat(workspace, opts = {}) {
     if (meta.mode !== mode) { mode = meta.mode; syncChips(); }
     usage = meta.usage ?? null;
     connectors = meta.connectors ?? null;
+    if (JSON.stringify(auto) !== JSON.stringify(meta.auto ?? null)) { auto = meta.auto ?? null; paintAuto(); }
     const next = { engine: meta.engine ?? "api", model: meta.model ?? null, effort: meta.effort ?? null };
     const accountsChanged = JSON.stringify(pins) !== JSON.stringify(meta.accounts ?? {});
     pins = meta.accounts ?? {};

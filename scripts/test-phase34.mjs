@@ -26,6 +26,7 @@ const rt = await startRuntime({ env, stateDir: join(base, "state"), keepState: t
 t.check("runtime starts", rt.ready, rt.ready ? "" : rt.output().trim());
 try {
   const C = await session(rt);
+  await C.call("settings.set", { patch: { auto_continue: 0 } }); // this test checks the task record: no extra turns in between (auto-continue has its own test, phase71)
   const wid = (await C.call("workspace.add", { path: base })).result.workspace.id;
   const waitFor = async (fn, ms = 10000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(60)) { const v = await fn(); if (v) return v; } return null; };
   const ended = (tid) => waitFor(() => C.find("turn.event", (p) => p.turn_id === tid && ["completed", "failed", "interrupted"].includes(p.type))[0]);

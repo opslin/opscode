@@ -46,6 +46,33 @@ interface Config {
   oauth?: boolean;
   /** Scopes to ask for instead of the ones the server advertises. */
   oauth_scope?: string;
+  /** Which of the server's tools models may use: names, or ["*"] for all. Absent = the default for its catalog entry (research tools for Firecrawl and TinyFish), else all. */
+  expose?: string[];
+}
+
+/**
+ * Web connectors give models only a few tools by default: the other dozens cost tokens in every chat, and some can spend money.
+ * What web_search and web_read already do (search, scrape) is left out while those two tools are on (COVERED_BY_WEB), so no tool is offered twice.
+ */
+export const DEFAULT_EXPOSE: Record<string, readonly string[]> = {
+  tinyfish: ["run_deep_research", "run_deep_research_async", "get_deep_research", "list_deep_research"],
+  firecrawl: ["firecrawl_map", "firecrawl_developer_search", "firecrawl_gov_search"],
+  "firecrawl-signin": ["firecrawl_map", "firecrawl_developer_search", "firecrawl_gov_search"],
+};
+export const COVERED_BY_WEB: Record<string, readonly string[]> = {
+  tinyfish: ["search", "fetch_content"],
+  firecrawl: ["firecrawl_search", "firecrawl_scrape"],
+  "firecrawl-signin": ["firecrawl_search", "firecrawl_scrape"],
+};
+/** The web connectors in the order web_search and web_read try them: the signed-in Firecrawl, the Firecrawl key (or no key), then TinyFish. */
+export const WEB_ORDER = ["firecrawl-signin", "firecrawl", "tinyfish"] as const;
+/** A tool that moves money (top up, wallet, buy credits) is never given to a model, whatever a server's list says. */
+export const MONEY_TOOL = /(^|[^a-z])(top_?up|wallet|add_?funds|buy_?credits|purchase)([^a-z]|$)/i;
+/** The tools of `c` that models may use. `ownWeb`: Opscode's own web_search and web_read are on, so the search and scrape tools of a web connector are not offered a second time. */
+export function exposedTools(c: { catalog?: string; expose?: string[] }, tools: McpTool[], ownWeb = false): McpTool[] {
+  const base = c.catalog ? DEFAULT_EXPOSE[c.catalog] : undefined;
+  const allow = c.expose ?? (base ? [...base, ...(ownWeb ? [] : COVERED_BY_WEB[c.catalog!] ?? [])] : undefined);
+  return tools.filter((t) => !MONEY_TOOL.test(t.name) && (!allow || allow.includes("*") || allow.includes(t.name)));
 }
 
 const strMap = (v: unknown): Record<string, string> | undefined =>
@@ -367,13 +394,15 @@ export class McpManager {
   private readonly live = new Map<string, Live>();
 
   readonly oauth: McpOAuth;
+  /** Set by the runtime: whether Opscode's own web_search and web_read are turned on (Settings). */
+  ownWeb: () => boolean = () => false;
 
-  constructor(stateDir: string, private readonly cwd: string, private readonly onChange: () => void, onSignIn: (id: string, ok: boolean, error?: string) => void = () => {}, log: (line: string) => void = () => {}) {
+  constructor(stateDir: string, private readonly cwd: string, private readonly onChange: () => void, onSignIn: (id: string, ok: boolean, error?: string) => void = () => {}, private readonly log: (line: string) => void = () => {}) {
     ensurePrivateDir(stateDir);
     this.file = join(stateDir, "mcp.json");
     this.configs = this.load();
     this.oauth = new McpOAuth(stateDir, {
-      log,
+      log: this.log,
       done: (id, ok, error) => {
         onSignIn(id, ok, error);
         if (ok && this.has(id)) void this.connect(id);
@@ -388,7 +417,7 @@ export class McpManager {
     const out: Config[] = [];
     for (const c of raw) {
       if (!isRecord(c) || typeof c.id !== "string" || typeof c.name !== "string" || typeof c.enabled !== "boolean") continue;
-      const extra = { ...(strMap(c.env) ? { env: strMap(c.env) } : {}), ...(strMap(c.headers) ? { headers: strMap(c.headers) } : {}), ...(typeof c.source === "string" ? { source: c.source } : {}), ...(typeof c.catalog === "string" ? { catalog: c.catalog } : {}), ...(c.secret_url === true ? { secret_url: true } : {}), ...(c.oauth === true ? { oauth: true } : {}), ...(typeof c.oauth_scope === "string" ? { oauth_scope: c.oauth_scope } : {}) };
+      const extra = { ...(strMap(c.env) ? { env: strMap(c.env) } : {}), ...(strMap(c.headers) ? { headers: strMap(c.headers) } : {}), ...(typeof c.source === "string" ? { source: c.source } : {}), ...(typeof c.catalog === "string" ? { catalog: c.catalog } : {}), ...(Array.isArray(c.expose) && c.expose.every((x) => typeof x === "string") ? { expose: c.expose as string[] } : {}), ...(c.secret_url === true ? { secret_url: true } : {}), ...(c.oauth === true ? { oauth: true } : {}), ...(typeof c.oauth_scope === "string" ? { oauth_scope: c.oauth_scope } : {}) };
       if (c.transport === "stdio" && typeof c.command === "string" && Array.isArray(c.args) && c.args.every((a) => typeof a === "string")) {
         out.push({ id: c.id, name: c.name, transport: "stdio", command: c.command, args: c.args as string[], enabled: c.enabled, ...extra });
       } else if (c.transport === "http" && typeof c.url === "string") out.push({ id: c.id, name: c.name, transport: "http", url: c.url, enabled: c.enabled, ...extra });
@@ -436,6 +465,8 @@ export class McpManager {
         ...(c.source ? { source: c.source } : {}),
         ...(c.catalog ? { catalog: c.catalog } : {}),
         tools: (l?.tools ?? []).map((t) => ({ name: t.name, description: t.description })),
+        ...(l?.tools.length ? { models_see: exposedTools(c, l.tools, this.webOn()).length } : {}),
+        ...(c.expose?.includes("*") ? { models_mode: "all" as const } : c.catalog && DEFAULT_EXPOSE[c.catalog] ? { models_mode: "research" as const } : {}),
       };
     });
   }
@@ -504,6 +535,31 @@ export class McpManager {
     return true;
   }
 
+  /** The enabled web connectors (Firecrawl, TinyFish) in the order web_search and web_read try them. */
+  webProviders(): { id: string; name: string; catalog: string; state: McpState; error?: string; tools: McpTool[] }[] {
+    const out: { id: string; name: string; catalog: string; state: McpState; error?: string; tools: McpTool[] }[] = [];
+    for (const cat of WEB_ORDER) {
+      for (const c of this.all()) {
+        if (c.catalog !== cat || !c.enabled) continue;
+        const l = this.live.get(c.id);
+        out.push({ id: c.id, name: c.name, catalog: cat, state: l?.state ?? "off", ...(l?.error ? { error: l.error } : {}), tools: l?.tools ?? [] });
+      }
+    }
+    return out;
+  }
+  /** web_search and web_read are on and there is a connector for them. */
+  webOn(): boolean { return this.ownWeb() && this.webProviders().length > 0; }
+
+  /** "all": models may use every tool of the server (except money tools). "research": the default list of its catalog entry. */
+  setExposure(id: string, mode: "research" | "all"): boolean {
+    const c = this.configs.find((x) => x.id === id);
+    if (!c) return false;
+    if (mode === "all") c.expose = ["*"]; else delete c.expose;
+    this.save();
+    this.onChange();
+    return true;
+  }
+
   setEnabled(id: string, enabled: boolean): boolean {
     if (this.external.some((c) => c.id === id)) throw new Error("this server comes from a plugin; disable the plugin instead");
     const c = this.configs.find((x) => x.id === id);
@@ -550,6 +606,7 @@ export class McpManager {
       } catch (e) {
         l.state = "error";
         l.error = e instanceof Error ? e.message : String(e);
+        if (!(e instanceof SignInRequired)) this.log(`mcp: ${c.name} did not connect: ${l.error.slice(0, 300)}`);
         if (e instanceof SignInRequired && c.transport === "http") {
           // Sign-in settings in the 401 (or the catalog) mean a browser sign-in; otherwise it is a missing key.
           const knows = c.oauth || /resource_metadata\s*=/i.test(e.www ?? "");
@@ -620,7 +677,7 @@ export class McpManager {
     for (const c of this.all()) {
       const l = this.live.get(c.id);
       if (!c.enabled || l?.state !== "ready") continue;
-      for (const t of l.tools) {
+      for (const t of exposedTools(c, l.tools, this.webOn())) {
         const clean = t.name.replace(/[^a-zA-Z0-9_-]/g, "_");
         let name = (short ? `${slug(c.name)}__${clean}` : `mcp__${slug(c.name)}__${clean}`).slice(0, room);
         for (let n = 2; used.has(name); n++) name = `${name.slice(0, room - 4)}_${n}`;

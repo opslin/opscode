@@ -1117,6 +1117,34 @@ async function runSmoke(win: BrowserWindow, sup: RuntimeSupervisor): Promise<voi
       await until("!!document.querySelector('.chat:not([hidden]) .ask-line[data-state=answered]') && document.querySelector('.chat:not([hidden]) .ask-line[data-state=answered]').textContent.includes('You chose: Yes, deploy now')", "show what you chose in the chat");
       await shot("21e-question-answered");
       console.log("OPSCODE_SMOKE: renderer question card: above the message box, Recommended, 1 of 2 -> several picks, typed answer, You chose, Needs you in the sidebar");
+      // Plan checklist (Slice C): Claude Code's to-do list shows as a card with ticks and what is left.
+      await ev(`(() => { const t = document.querySelector('.chat:not([hidden]) textarea'); t.value = 'plan it FAKE_TODO'; t.dispatchEvent(new Event('input', { bubbles: true })); t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); })()`);
+      await until("(() => { const c = document.querySelector('.chat:not([hidden]) .plan-card'); return !!c && c.querySelectorAll('.plan-steps li').length >= 2 && /\\d+\\/\\d+/.test(c.querySelector('.plan-count')?.textContent ?? '') && !!c.querySelector('li[data-status=done]'); })()", "show the plan as a checklist with ticks");
+      await shot("21f-plan-card");
+      console.log("OPSCODE_SMOKE: renderer plan card: steps with ticks and a count");
+      // Check before done (Slice E): a screen file changed, "tested" said, nothing run -> a card with both, and a Fix button.
+      await ev(`(() => { const t = document.querySelector('.chat:not([hidden]) textarea'); t.value = 'update the home screen FAKE_UI'; t.dispatchEvent(new Event('input', { bubbles: true })); t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); })()`);
+      await until("(() => { const c = document.querySelector('.chat:not([hidden]) .check-card'); return !!c && c.querySelectorAll('.check-items li').length === 2 && /Screen files changed/.test(c.textContent) && /no test, build or run command/.test(c.textContent) && !!c.querySelector('.check-foot button'); })()", "show the check-before-done card");
+      await shot("21g-check-card");
+      console.log("OPSCODE_SMOKE: renderer check before done: screen files changed + 'tested' with nothing run, with a Fix button");
+      const latestChat = async () => ((await c.call("chat.list", {})) as { chats: { id: string; engine?: string; model?: string; effort?: string; updated_at: string }[] }).chats.filter((x) => x.engine === "claude-code").sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0]!;
+      const autoBefore = await latestChat();
+      // Auto model (slice R1): the Auto chip opens a menu; Balanced turns it on; a big plan request runs on Opus and the reply has a chip saying so.
+      await until("(() => { const b = document.querySelector('.chat:not([hidden]) .cmp-auto'); return !!b && !b.hidden && /Auto: off/.test(b.textContent); })()", "show the Auto chip (off)");
+      await ev("document.querySelector('.chat:not([hidden]) .cmp-auto').click()");
+      await until("[...document.querySelectorAll('.menu .menu-item')].some((i) => i.textContent.startsWith('Auto · Balanced'))", "open the Auto menu");
+      await ev("[...document.querySelectorAll('.menu .menu-item')].find((i) => i.textContent.startsWith('Auto · Balanced')).click()");
+      await until("/Auto · Balanced/.test(document.querySelector('.chat:not([hidden]) .cmp-auto').textContent)", "turn Auto Balanced on");
+      await ev(`(() => { const t = document.querySelector('.chat:not([hidden]) textarea'); t.value = 'Please plan how to add payments with Stripe: the checkout page, the webhooks and the refund flow. Also add tests for it.'; t.dispatchEvent(new Event('input', { bubbles: true })); t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); })()`);
+      await until("(() => { const c = [...document.querySelectorAll('.chat:not([hidden]) .route-chip')].at(-1); return !!c && /Opus/.test(c.textContent) && /Plan/.test(c.textContent) && /plan/i.test(c.title); })()", "show the model chip (Opus, Plan) with the reason");
+      await shot("21h-auto-model");
+      await until("[...document.querySelectorAll('.chat:not([hidden]) [data-slot=opscode-message]')].at(-1)?.dataset.status === 'complete'", "let the reply finish");
+      await ev("document.querySelector('.chat:not([hidden]) .cmp-auto').click()");
+      await until("[...document.querySelectorAll('.menu .menu-item')].some((i) => i.textContent.startsWith('Off'))", "open the Auto menu again");
+      await ev("[...document.querySelectorAll('.menu .menu-item')].find((i) => i.textContent.startsWith('Off')).click()");
+      await until("/Auto: off/.test(document.querySelector('.chat:not([hidden]) .cmp-auto').textContent)", "turn Auto off");
+      await c.call("chat.set_engine", { chat_id: autoBefore.id, engine: "claude-code", ...(autoBefore.model ? { model: autoBefore.model } : {}), ...(autoBefore.effort ? { effort: autoBefore.effort } : {}) }); // the later steps expect the model chosen by hand
+      console.log("OPSCODE_SMOKE: renderer Auto model: chip and menu, Balanced runs a big plan request on Opus with a chip that says why, Off");
       // The context ring opens Overview with Context unfolded: tokens in the window and the cache estimate.
       await ev("document.querySelector('.chat:not([hidden]) .cmp-ring').click()");
       await until("(() => { const o = document.querySelector('.sp:not([hidden]) [data-surface=overview]'); const c = o?.querySelector('[data-section=context] .ov-head'); return o && c?.getAttribute('aria-expanded') === 'true' && o.textContent.includes('Environment') && o.textContent.includes('Remote') && o.textContent.includes('Cache expiry') && o.textContent.includes('Claude Sonnet 5.5') && o.querySelector('[data-section=connectors]'); })()", "open Overview from the context ring");

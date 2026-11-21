@@ -139,3 +139,5 @@ run("ditto", [app, dest]);
 try { run("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", ["-f", dest]); } catch { /* optional */ }
 run("touch", [dest]);
 console.log(`installed ${dest}`);
+// Only one Opscode.app should exist on this Mac (Spotlight and Launchpad also list the copy in out/): the build copy is removed once it is installed.
+rmSync(app, { recursive: true, force: true });
