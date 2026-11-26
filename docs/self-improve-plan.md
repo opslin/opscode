@@ -1,6 +1,6 @@
 # Opscode improves Opscode: plan
 
-Status: proposal, 2026-11-26. Nothing built yet.
+Status: parts 1 and 2 built 2026-11-26 (not installed); parts 3-6 not started.
 
 ## What you asked for
 
@@ -53,6 +53,15 @@ The log file also gets proper rotation (one file per day) instead of one mixed f
 ### Part 2. The daily report: "What Opscode missed today"
 
 Built from the journal, the ledger and the chats.
+
+**Status: BUILT 2026-11-26, not installed.** `src/runtime/report.ts`, read only (plain file reads, never the stores, which create folders). `buildReport(stateDir, { date? })` covers a local day plus the 7 days before. For each kind and day the journal is used when it has events of that kind; otherwise the numbers are rebuilt: turns from the ledgers (a "running" turn older than 2 h = interrupted; "Stopped after N steps" = step limit), proof from the check card saved in each reply (`doneCheck` re-run, at most 10 turns / 8 s, on finished turns with no card, keeping only the checks that do not depend on today's files), failing commands and loops from the ledgers, repeats and "I told you before" with the journal's own `repeatOf` / `recallComplaint` (skipping worker briefs, hand-off packs and Chief/automation chats), and workers left with open plan steps. Voice errors and crashes come only from the journal (null = no data, not 0). Hidden review and voice-brain chats never count.
+
+- **Quality score** 0-100 = 50 × finished share + 20 × proven share + 15 × (1 − repeats / turns) + 15 × (1 − failing commands / commands run) − 5 per crash (max 20) − 1 per voice error (max 10). null on a day with no turns; the 7-day average uses only days with turns.
+- **Problems** are grouped (same error text, same command, same proof finding, same kind) and ranked by count. Each group has an id, the files seen, and 2 real examples (chat id, chat title, project, time, the exact short line).
+- **Optional AI step** `aiSummary`: at most 5 items (problem, cause, fix), prompt clipped to 6,000 characters, examples marked as data. Uses the configured API provider (`makeComplete`), else a hidden one-off chat on the default engine (like the second-model review). Any failure gives `items: []` with a reason.
+- **RPC:** `report.today { ai? }` and `report.day { date?: "YYYY-MM-DD", ai? }` return `{ report, markdown }` (about 7-10 KB). Types in `src/shared/protocol.ts`.
+- **Tests:** `scripts/test-report.mjs` (49 checks, plus a read-only run on the real data).
+- **Limit:** the ledger keeps the last 20 turns and 12 commands per chat, so until the journal has a week of data the 7-day baseline is low for busy chats (the report says so in its notes).
 
 - **Numbers first, no AI:** turns finished vs failed, times you repeated yourself, workers stopped before finishing, unproven "done" claims, voice errors, crashes, average wait. Each compared with the last 7 days.
 - **Then a short AI summary:** the top 5 problems ranked by how often they happened. Each comes with the real example (chat name and the exact line), a likely cause (file and function), and a suggested fix.

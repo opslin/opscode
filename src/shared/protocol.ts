@@ -571,3 +571,54 @@ export interface McpServerInfo {
   /** The server said "sign in first" and there is no sign-in yet. */
   needs_signin?: boolean;
 }
+
+// ---- daily report "What Opscode missed today" (docs/self-improve-plan.md part 2; built in src/runtime/report.ts) ----
+
+/** One day's numbers. null = no data for it (voice errors and crashes come from the journal only). */
+export interface ReportDayMetrics {
+  date: string;
+  turns: { total: number; complete: number; failed: number; interrupted: number; step_limit: number };
+  repeats: number;
+  recall_complaints: number;
+  /** Finished turns whose proof check found something; unproven_red: with at least one red item. */
+  unproven: number;
+  unproven_red: number;
+  failing_commands: number;
+  command_loops: number;
+  commands_run: number;
+  workers_stopped: number;
+  voice_errors: number | null;
+  crashes: number | null;
+  avg_wait_ms: number | null;
+  /** 0-100 (formula in report.ts qualityScore); null on a day with no turns. */
+  score: number | null;
+}
+export type ReportProblemKind = "turn" | "proof" | "proof_review" | "command" | "repeat" | "recall" | "voice" | "worker" | "crash" | "upgrade";
+/** A real example of a problem: where it happened and the exact short line. chat_id links to the chat (absent when unknown). */
+export interface ReportExample { chat_id?: string; chat_title: string; project: string; at: string; line: string }
+export interface ReportProblemGroup {
+  id: string;
+  kind: ReportProblemKind;
+  title: string;
+  count: number;
+  /** In how many chats it happened. */
+  chats: number;
+  level: "high" | "medium" | "low";
+  files?: string[];
+  examples: ReportExample[];
+}
+export interface ReportAiItem { problem: string; cause: string; fix: string; group?: string }
+export interface ReportAiSummary { items: ReportAiItem[]; by?: string; error?: string }
+export interface DailyReport {
+  date: string;
+  generated_at: string;
+  today: ReportDayMetrics;
+  /** Averages over the previous 7 days that had turns (days = how many). */
+  prev7: { days: number; avg: Omit<ReportDayMetrics, "date"> };
+  /** Ranked by count, at most 10. */
+  groups: ReportProblemGroup[];
+  sources: { journal_days: number; used: Partial<Record<string, "journal" | "rebuilt" | "none">>; rechecked: number; undated: number; notes: string[] };
+  ai?: ReportAiSummary;
+}
+/** report.today { ai? } and report.day { date?: "YYYY-MM-DD", ai? } return this: the JSON and a short markdown version for a chat. */
+export interface ReportResult { report: DailyReport; markdown: string }

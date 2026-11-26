@@ -68,6 +68,7 @@ import { TEMPLATES } from "./automations/templates";
 import { NAME as AUTO_NAME } from "./automations/spec";
 import type { TurnManager } from "./turns";
 import type { WorkspaceStore } from "./workspaces";
+import { aiSummary, buildReport, reportMarkdown, DATE_RE, type Complete as ReportComplete } from "./report";
 import { jotWindowError } from "./journal";
 
 export { RpcFailure };
@@ -75,6 +76,8 @@ export type { AnyMethod, CallContext } from "./rpc";
 
 export interface MethodDeps {
   version: string;
+  /** The runtime state folder (the daily report reads the journal, ledgers and chats there). */
+  stateDir?: string;
   settings: SettingsStore;
   workspaces: WorkspaceStore;
   terminals: TerminalManager;
@@ -383,11 +386,11 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
     "turn.interrupt",
     method(true, object({ turn_id: id }), (p) => deps.turns.interrupt(p.turn_id)),
   );
+  // A window error, for the journal (self-improve part 1). Throttled in the runtime too; nothing is shown.
+  def("journal.window_error", method(true, object({ message: str({ min: 1, max: 1000 }), stack: optional(str({ max: 4000 })) }), (p) => ({ recorded: jotWindowError(p.message, p.stack) })));
   // Local microphone transcription. Events come as `voice.event` { session, ev, ... }.
   def("voice.status", method(true, object({}), () => deps.voice.status()));
   def("voice.install", method(true, object({}), () => {
-  // A window error, for the journal (self-improve part 1). Throttled in the runtime too; nothing is shown.
-  def("journal.window_error", method(true, object({ message: str({ min: 1, max: 1000 }), stack: optional(str({ max: 4000 })) }), (p) => ({ recorded: jotWindowError(p.message, p.stack) })));
     try { return deps.voice.install(); } catch (e) { throw fail.conflict(e instanceof Error ? e.message : String(e)); }
   }));
   def("voice.remove", method(true, object({}), () => {
@@ -459,6 +462,43 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
   );
   def("tts.progress", method(true, object({ session: id, played: int(0, 100000) }), (p) => { deps.tts.progress(p.session, p.played); return { ok: true }; }));
   def("tts.stop", method(true, object({ session: optional(id) }), (p) => deps.tts.stop(p.session)));
+  // The daily report "What Opscode missed today" (docs/self-improve-plan.md part 2): numbers and ranked problems with no model;
+  // ai: true adds at most 5 short fix suggestions from a small model call (the configured API provider, else a hidden one-off
+  // chat on the default engine, like the second-model review). The report never fails because the model step did.
+  const reportModel = (): { complete: ReportComplete; by: string } | undefined => {
+    const cfg = deps.providers.active();
+    if (cfg) return { complete: makeComplete(cfg, 900), by: `${cfg.kind}${cfg.model ? `/${cfg.model}` : ""}` };
+    const e = deps.engines.store.settings().default_engine;
+    const engine = e === "antigravity" || e === "qoder" ? "claude-code" : e;
+    const ws = deps.workspaces.list().find((w) => /\/opscode\/?$/i.test(w.path)) ?? deps.workspaces.list()[0];
+    if ((engine !== "claude-code" && engine !== "codex") || !ws) return undefined;
+    return {
+      by: engine,
+      complete: async (system, user, signal) => {
+        const rc = deps.chats.create(ws.id, "read", { engine });
+        deps.chats.setReview(rc.id, { of: "daily-report" }); // hidden, never listed, swept at start if left behind
+        try {
+          const sub = deps.turns.submit(ws.id, rc.id, `${system}\n\n${user}`, { event: true });
+          signal.addEventListener("abort", () => { try { deps.turns.interrupt(sub.turn_id); } catch { /* already ended */ } }, { once: true });
+          const res = await deps.turns.whenDone(sub.turn_id);
+          if (res.status !== "complete") throw new Error(res.error ?? "the engine did not finish");
+          return res.text;
+        } finally { try { deps.turns.deleteChat(rc.id); } catch { /* gone */ } }
+      },
+    };
+  };
+  const report = async (date: string | undefined, ai: boolean | undefined): Promise<{ report: import("../shared/protocol").DailyReport; markdown: string }> => {
+    if (!deps.stateDir) throw fail.conflict("the report is not available in this runtime");
+    if (date !== undefined && (!DATE_RE.test(date) || Number.isNaN(Date.parse(`${date}T12:00:00`)))) throw fail.invalid("date must be YYYY-MM-DD");
+    const r = await buildReport(deps.stateDir, date ? { date } : {});
+    if (ai) {
+      const model = reportModel();
+      r.ai = model ? await aiSummary(r, model.complete, { by: model.by, timeoutMs: 120_000 }) : { items: [], error: "no model is set up (no API provider, and the default engine is not Claude Code or Codex)" };
+    }
+    return { report: r, markdown: reportMarkdown(r) };
+  };
+  def("report.today", method(true, object({ ai: optional(bool) }), (p) => report(undefined, p.ai)));
+  def("report.day", method(true, object({ date: optional(str({ min: 10, max: 10 })), ai: optional(bool) }), (p) => report(p.date, p.ai)));
   // What happened in a chat (files changed and read, commands and results, what was running at a stop),
   // kept by Opscode for hand-offs between engines. null when nothing has happened yet.
   def(
