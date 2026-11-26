@@ -2,6 +2,7 @@
 // reads it, opens the settings store, starts the session server on loopback,
 // prints READY_LINE, and exits cleanly on SIGTERM or if its parent disappears.
 
+import { upgradeTools, type UpgradeToolDeps } from "./upgrade";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { execFile } from "node:child_process";
@@ -257,8 +258,10 @@ async function main(): Promise<void> {
       // Web research for every engine: web_search and web_read over the first web connector that works (Firecrawl, then TinyFish).
       mcp.ownWeb = () => settings.get().web_research;
       const webHost: WebHost = { providers: () => mcp.webProviders(), call: (id, tool, args, signal) => mcp.call(id, tool, args, signal), on: () => mcp.webOn() };
+      // The Upgrade chat's own read-only tools (upgrade.ts): the report, the journal, other chats and their ledgers.
+      const upgradeToolDeps: UpgradeToolDeps = { stateDir: boot.stateDir, chats, ledger: (id) => ledger.get(id), workspaceName: (id) => workspaces.get(id)?.name ?? "?" };
       // The base tools every chat gets (browser, simulators, skills, checkpoints, images).
-      const baseTools = (scope: ToolScope): Tool[] => [...(devices.available() ? browserTools(devices, scope) : []), ...(sims?.hasDevices() ? [iosTool(sims, scope)] : []), ...skillFinderTools(skillFinder, scope), checkpointTool(ledger, scope), imageTool(imageGen), askTool(), historyTool((id) => chats.transcript(id), scope), ...codeTools(scope), ...webTools(scope, webHost)];
+      const baseTools = (scope: ToolScope): Tool[] => [...(devices.available() ? browserTools(devices, scope) : []), ...(sims?.hasDevices() ? [iosTool(sims, scope)] : []), ...skillFinderTools(skillFinder, scope), checkpointTool(ledger, scope), imageTool(imageGen), askTool(), historyTool((id) => chats.transcript(id), scope), ...codeTools(scope), ...webTools(scope, webHost), ...(chats.get(scope.chatId)?.upgrade ? upgradeTools(upgradeToolDeps, scope) : [])];
       // The person's own MCP servers (Firecrawl, TinyFish, GitHub, ...) as Opscode tools: one definition for every model. Approvals follow the
       // chat's permission mode, the same for the built-in agent (any provider) and for Claude Code and Codex.
       const userMcpTools = (short: boolean): Tool[] => mcp.agentTools(short).map(({ name, server, tool }) => ({

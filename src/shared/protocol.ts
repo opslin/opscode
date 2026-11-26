@@ -370,6 +370,10 @@ export interface Settings {
   voice_tts_voice: string;
   voice_tts_speed: number;
   voice_tts_pitch: number;
+  /** The Upgrade chat's engine, model and effort ("" engine = auto: Claude Code with Opus when installed, else the default engine). */
+  upgrade_engine: string;
+  upgrade_model: string;
+  upgrade_effort: string;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -400,6 +404,9 @@ export const DEFAULT_SETTINGS: Settings = {
   voice_tts_voice: "",
   voice_tts_speed: 1,
   voice_tts_pitch: 0,
+  upgrade_engine: "",
+  upgrade_model: "",
+  upgrade_effort: "",
 };
 
 /**
@@ -472,6 +479,8 @@ export interface ChatMeta {
   voice?: { session: string };
   /** Set on a chat that holds a saved voice conversation (listed like any chat, with a voice icon; voice mode can continue in it). */
   voice_record?: { sessions: number };
+  /** Set on the Upgrade chat (one per day, in Opscode's own project): it opened with that day's report (docs/self-improve-plan.md, part 3). */
+  upgrade?: { day: string };
 }
 
 export type NoteState = "kept" | "draft";

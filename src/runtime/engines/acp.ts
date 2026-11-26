@@ -13,7 +13,7 @@ import type { Engine, EngineInput, TurnHost } from "../turns";
 import { cleanEnv, ENGINE_NAMES, type EngineModel, type EngineStore } from "./detect";
 import type { AccountStore } from "./accounts";
 import { startAppServer } from "./codex";
-import { branchCreations, guardBranch } from "./branchGuard";
+import { guardBranch, guarded } from "./branchGuard";
 import { autoAsks, classifyCommand, riskOf } from "./safety";
 import { skillsNote } from "./skillsNote";
 import { CHIEF_MCP, FILE_LINK_NOTE, STEP_NOTE, priorContext, repoNote } from "./claude";
@@ -242,7 +242,7 @@ export class AcpEngine implements Engine {
             return o ? { outcome: { outcome: "selected", optionId: String(o.optionId) } } : { outcome: { outcome: "cancelled" } };
           };
           card({ ...tc, toolCallId: id, kind, title: tc.title ?? kind });
-          if (command && branchCreations(command).length) { const b = await guardBranch(host, id, command); if (b) return answer(b.allow); }
+          if (command && guarded(host, command)) { const b = await guardBranch(host, id, command); if (b) return answer(b.allow); }
           const policy = permissionPolicy(host.mode(), kind, command, host.root, host.trusted?.() ?? false);
           if (policy === "allow") return answer(true);
           if (policy === "deny") { host.toolEnd(id, { output: "Not allowed in read-only mode.", is_error: true, denied: true }); ended.add(id); return answer(false); }

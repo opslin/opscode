@@ -59,7 +59,8 @@ import { MODES, MODE_IDS } from "./chief/modes";
 import { STAGE_IDS } from "./chief/pipeline";
 import { measureStart } from "./engines/startcost";
 import { ActionStore, ACTION_ICONS, changes as gitChanges, envInfo, remoteCheck, localServers, readProjectActions, searchFiles, suggestActions } from "./project";
-import { EFFORTS, type EngineStore } from "./engines/detect";
+import { CLAUDE_MODELS, EFFORTS, type EngineStore } from "./engines/detect";
+import { existsSync } from "node:fs";
 import type { CodexEngine } from "./engines/codex";
 import { MCP_CATALOG, catalogSecrets } from "./mcpCatalog";
 import type { ChiefManager } from "./chief/manager";
@@ -69,6 +70,7 @@ import { NAME as AUTO_NAME } from "./automations/spec";
 import type { TurnManager } from "./turns";
 import type { WorkspaceStore } from "./workspaces";
 import { aiSummary, buildReport, reportMarkdown, DATE_RE, type Complete as ReportComplete } from "./report";
+import { openUpgrade, upgradePick, UpgradeLed } from "./upgrade";
 import { jotWindowError } from "./journal";
 
 export { RpcFailure };
@@ -499,6 +501,28 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
   };
   def("report.today", method(true, object({ ai: optional(bool) }), (p) => report(undefined, p.ai)));
   def("report.day", method(true, object({ date: optional(str({ min: 10, max: 10 })), ai: optional(bool) }), (p) => report(p.date, p.ai)));
+  // The Upgrade button (self-improve part 3, upgrade.ts): its LED, and today's Upgrade chat in Opscode's own project.
+  const upgradeLed = deps.stateDir ? new UpgradeLed(deps.stateDir) : undefined;
+  def("upgrade.status", method(true, object({ fresh: optional(bool) }), async (p) => {
+    if (!upgradeLed) throw fail.conflict("the Upgrade chat is not available in this runtime");
+    return { status: await upgradeLed.status(deps.chats.list(), p.fresh) };
+  }));
+  def("upgrade.open", method(true, object({}), async () => {
+    if (!upgradeLed || !deps.stateDir) throw fail.conflict("the Upgrade chat is not available in this runtime");
+    const es = deps.engines.store;
+    const d = es.settings();
+    const res = await openUpgrade({
+      stateDir: deps.stateDir,
+      workspaces: deps.workspaces,
+      chats: deps.chats,
+      report: () => upgradeLed.report(true),
+      mode: deps.settings.get().default_mode,
+      pick: () => upgradePick(deps.settings.get(), { claudeInstalled: (() => { const c = es.claudePath(); return !!c && existsSync(c); })(), claudeModels: CLAUDE_MODELS, def: { engine: d.default_engine, ...(d.default_model ? { model: d.default_model } : {}), ...(d.default_effort ? { effort: d.default_effort } : {}) } }),
+    }).catch((e: unknown) => { throw fail.conflict(e instanceof Error ? e.message : String(e)); });
+    if (res.workspace_created) changed();
+    chatsChanged();
+    return res;
+  }));
   // What happened in a chat (files changed and read, commands and results, what was running at a stop),
   // kept by Opscode for hand-offs between engines. null when nothing has happened yet.
   def(

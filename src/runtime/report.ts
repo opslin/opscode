@@ -119,7 +119,7 @@ class State {
     const cs = readJsonSafe(join(dir, "chats.json"));
     if (Array.isArray(cs)) for (const c of cs) {
       if (!isRec(c) || typeof c.id !== "string") continue;
-      this.chats.set(c.id, { id: c.id, workspace_id: str(c.workspace_id), title: str(c.title), hidden: !!c.review || !!c.voice, skipCheck: !!c.review || !!c.voice || !!c.chief || !!c.origin, voiceRecord: !!c.voice_record, byOpscode: !!c.chief || !!c.origin });
+      this.chats.set(c.id, { id: c.id, workspace_id: str(c.workspace_id), title: str(c.title), hidden: !!c.review || !!c.voice || !!c.upgrade, skipCheck: !!c.review || !!c.voice || !!c.chief || !!c.origin, voiceRecord: !!c.voice_record, byOpscode: !!c.chief || !!c.origin });
     }
     let names: string[] = [];
     try { names = readdirSync(join(dir, "ledger")); } catch { /* no ledgers yet */ }
@@ -570,7 +570,11 @@ const vs = (now: number | null, avg: number | null, unit = ""): string => (now =
 const hhmm = (iso: string): string => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? "" : `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
 const secs = (ms: number | null): number | null => (ms === null ? null : Math.round(ms / 100) / 10);
 
-export function reportMarkdown(r: DailyReport): string {
+/** A chat title as a link label (no brackets or line breaks, which would break the link). */
+const linkLabel = (s: string): string => s.replace(/[[\]\n\r]/g, " ").replace(/\s+/g, " ").trim() || "chat";
+
+/** o.chatLinks: each example's chat as a link opscode://chat/<id> (the Upgrade chat opens it on a click; the agent reads the id). */
+export function reportMarkdown(r: DailyReport, o: { chatLinks?: boolean } = {}): string {
   const t = r.today; const a = r.prev7.avg;
   const out: string[] = [`## What Opscode missed on ${r.date}`, ""];
   out.push(`**Score ${t.score ?? "n/a"}**${a.score !== null && r.prev7.days ? ` (7-day avg ${a.score} over ${r.prev7.days} days)` : ""}`);
@@ -585,8 +589,14 @@ export function reportMarkdown(r: DailyReport): string {
   if (r.groups.length) {
     out.push("", "### Top problems");
     r.groups.slice(0, 5).forEach((g, i) => {
-      out.push(`${i + 1}. **${g.title}** ×${g.count}${g.chats > 1 ? ` in ${g.chats} chats` : ""}`);
-      for (const e of g.examples) out.push(`   - ${e.project ? `${e.project} / ` : ""}${clip(e.chat_title, 40)}, ${hhmm(e.at)}: ${clip(e.line, 140)}`);
+      const head = `**${g.title}** ×${g.count}${g.chats > 1 ? ` in ${g.chats} chats` : ""}`;
+      // In a chat (chatLinks) each problem is its own line with its examples under it: Opscode's chat renders flat lists only.
+      if (o.chatLinks) out.push("", `**${i + 1}.** ${head}`); else out.push(`${i + 1}. ${head}`);
+      for (const e of g.examples) {
+        const title = clip(e.chat_title, 40);
+        const chat = o.chatLinks && e.chat_id ? `[${linkLabel(title)}](opscode://chat/${e.chat_id})` : title;
+        out.push(`${o.chatLinks ? "" : "   "}- ${e.project ? `${e.project} / ` : ""}${chat}, ${hhmm(e.at)}: ${clip(e.line, 140)}`);
+      }
     });
   } else out.push("", "No problems found for this day.");
   if (r.ai?.items.length) {

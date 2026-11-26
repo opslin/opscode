@@ -8,6 +8,7 @@ import { MODES } from "./modes.js";
 import { confirmDialog, showDialog, closeDialog } from "./dialogs.js";
 import { checking, engineCard, reloadAccounts } from "./accounts.js";
 import { startCapture, micMessage } from "./voicecapture.js";
+import { engineMark, modelName, openModelPicker } from "./modelpicker.js";
 
 export const SECTIONS = [
   { id: "general", label: "General", icon: "sliders", keywords: "name awake sleep app version runtime voice microphone dictation speech language" },
@@ -57,7 +58,8 @@ function general() {
           const next = e.target.value;
           if (next === "full" && !(await confirmDialog({ title: "Start new chats with full access?", body: "Agents will edit files and run commands without asking, in every new chat. They still cannot leave a project's folder.", confirm: "Use full access", danger: true }))) { e.target.value = state.settings.default_mode; return; }
           void patch({ default_mode: next });
-        } }, ...MODES.map((m) => h("option", { value: m.id, selected: m.id === s.default_mode }, m.label))))),
+        } }, ...MODES.map((m) => h("option", { value: m.id, selected: m.id === s.default_mode }, m.label)))),
+      row("Upgrade chat model", "The Upgrade button (⌘U) opens a chat that works on Opscode itself. Auto = Claude Code with its strongest model (Opus) when it is installed, else your default model.", upgradeModel(s))),
     group("Voice", ...voiceRows(s)),
     group("This app",
       row("Keep this computer awake", "While agents are working.", toggle(s.keep_awake, (on) => patch({ keep_awake: on }), "Keep awake")),
@@ -65,6 +67,23 @@ function general() {
       row("Runtime", state.conn === "ready" ? "Connected." : `Status: ${state.conn}.`, h("code", {}, hello ? `${hello.version} · protocol ${hello.protocol_revision}` : "—")),
       row("Electron / Chromium / Node", null, h("code", {}, `${v.electron ?? "—"} / ${v.chrome ?? "—"} / ${v.node ?? "—"}`))),
   ];
+}
+
+/** What the Upgrade chat runs on (runtime upgrade.ts upgradePick): the setting, or Auto. */
+function upgradeAuto() {
+  const cc = (state.engines ?? []).find((e) => e.id === "claude-code" && e.found);
+  if (cc) return { engine: "claude-code", model: cc.models.find((m) => /opus/i.test(m.id))?.id };
+  const es = state.engineSettings ?? {};
+  return { engine: es.default_engine ?? "api", model: es.default_model || undefined };
+}
+function upgradeModel(s) {
+  const auto = !s.upgrade_engine;
+  const value = auto ? upgradeAuto() : { engine: s.upgrade_engine, model: s.upgrade_model || undefined, effort: s.upgrade_effort || undefined };
+  const btn = h("button", { class: "btn btn-sm", type: "button", "aria-label": "Upgrade chat model", onclick: () => openModelPicker(btn, {
+    value,
+    onChange: (v) => void patch({ upgrade_engine: v.engine, upgrade_model: v.engine === "api" ? "" : v.model ?? "", upgrade_effort: v.effort ?? "" }).then(() => { if (v.engine === "api" && v.provider) void state.client.call("provider.select", { id: v.provider }).catch((e) => toast(e.message)); }),
+  }) }, engineMark(value.engine), `${auto ? "Auto · " : ""}${modelName(value)}`, icon("chevron-down", "icon chip-caret"));
+  return h("div", { class: "set-inline" }, btn, auto ? null : h("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => void patch({ upgrade_engine: "", upgrade_model: "", upgrade_effort: "" }) }, "Use Auto"));
 }
 
 function appearance() {

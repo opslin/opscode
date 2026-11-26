@@ -13,6 +13,7 @@ import { fail } from "./rpc";
 import type { Tool } from "./agent/tools";
 import { attachedNote, resolveAttached } from "./attachments";
 import { currentBranch, type BranchHost, type BranchRule } from "./engines/branchGuard";
+import { upgradeBrain } from "./upgrade";
 import type { DeviceGrants } from "./devices/mcp";
 import { devicesNote } from "./engines/claude";
 import type { ChatStore } from "./chats";
@@ -99,6 +100,8 @@ export interface TurnHost {
   choiceOf?(callId: string): string | undefined;
   /** The project's branch rule, for engines that guard branch creation (engines/branchGuard.ts). */
   branch?: BranchHost;
+  /** The Upgrade chat: commands that install, package, restart Opscode or write under /Applications are refused (upgrade.ts shipBlocked). */
+  noShip?: boolean;
   /** Asks about creating a new git branch with the branch card; the answer may ask to remember it. */
   askBranch?(callId: string, info: { names: string[]; current: string }): Promise<{ allow: boolean; remember?: "allow" | "current" }>;
   /** The chat this turn belongs to (engine, model, effort, the engine's session). */
@@ -641,7 +644,14 @@ export class TurnManager {
       })(),
       ...(() => {
         // The brain is for work chats only: a Chief and the voice agent have their own prompts.
-        if (chief || meta?.voice || !this.deps.brainSource) return {};
+        // The Upgrade chat's rules (upgrade.ts) go first in its brain, so every engine reads them, with or without a project brain.
+        if (chief || meta?.voice) return {};
+        if (meta?.upgrade) {
+          let b: { text: string; version: string; tokens: number } | undefined;
+          try { if (this.deps.brainSource) { const x = brainFor(this.deps.brainSource(root), engine.id); if (x.text) b = x; } } catch (e) { this.deps.log(`brain failed: ${e instanceof Error ? e.message : String(e)}`); }
+          return { brain: upgradeBrain(b), noShip: true };
+        }
+        if (!this.deps.brainSource) return {};
         try {
           const b = brainFor(this.deps.brainSource(root), engine.id);
           return b.text ? { brain: { text: b.text, version: b.version, tokens: b.tokens } } : {};

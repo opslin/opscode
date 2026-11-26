@@ -16,6 +16,7 @@ const SET = {
   "arrow-up-right": [p("M7 17 17 7"), p("M7 7h10v10")],
   "chevron-right": [p("m9 18 6-6-6-6")],
   "arrow-up": [p("m5 12 7-7 7 7"), p("M12 19V5")],
+  upgrade: [p("m17 11-5-5-5 5"), p("m17 18-5-5-5 5")],
   "arrow-down": [p("M12 5v14"), p("m19 12-7 7-7-7")],
   stop: [["rect", { x: 6, y: 6, width: 12, height: 12, rx: 2 }]],
   folder: [p("M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z")],

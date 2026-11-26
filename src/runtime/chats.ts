@@ -88,6 +88,15 @@ export class ChatStore {
     return { ...c };
   }
 
+  /** Marks a chat as the day's Upgrade chat (listed like any chat, with its own icon). */
+  setUpgrade(id: string, upgrade: { day: string }): ChatMeta | undefined {
+    const c = this.get(id);
+    if (!c) return undefined;
+    c.upgrade = { day: upgrade.day };
+    this.saveMeta();
+    return { ...c };
+  }
+
   /** How many messages a chat keeps: a saved voice conversation keeps far more (every spoken line counts). */
   historyMax(id: string): number { return this.get(id)?.voice_record ? LIMITS.VOICE_RECORD_MAX_MESSAGES : LIMITS.TURN_HISTORY_MAX_MESSAGES; }
 

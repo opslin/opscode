@@ -1,6 +1,7 @@
 // The agent loop: stream a model reply, run any tool calls it makes (asking
 // the user first for writes and commands), feed results back, repeat.
 
+import { shipBlocked, shipRefusal } from "../upgrade";
 import type { ChatMessage } from "../../shared/protocol";
 import type { Engine, EngineInput, TurnHost } from "../turns";
 import { streamLlm, type Block, type LlmConfig, type Msg } from "./llm";
@@ -46,7 +47,7 @@ export const SYSTEM = (workspaceName: string, memory: string, skills: { name: st
     ...(invoked ? ["", `The user invoked the skill "${invoked.name}". Follow these steps for their request:`, invoked.body] : []),
   ].join("\n");
 
-function toMessages(history: readonly ChatMessage[], text: string): Msg[] {
+export function toMessages(history: readonly ChatMessage[], text: string): Msg[] {
   const out: Msg[] = [];
   for (const m of history) {
     if (!m.text.trim()) continue;
@@ -57,8 +58,11 @@ function toMessages(history: readonly ChatMessage[], text: string): Msg[] {
   const last = out[out.length - 1];
   if (last?.role === "user") last.blocks.push({ type: "text", text: `\n${text}` });
   else out.push({ role: "user", blocks: [{ type: "text", text }] });
-  // Providers require the first message to be from the user.
-  while (out[0] && out[0].role !== "user") out.shift();
+  // Providers require the first message to be from the user. A chat that Opscode opened with a message of its own (the Upgrade
+  // chat's report) keeps that text: it goes into the first user message as context instead of being dropped.
+  const lead: string[] = [];
+  while (out[0] && out[0].role !== "user") lead.push(...out.shift()!.blocks.flatMap((b) => (b.type === "text" ? [b.text] : [])));
+  if (lead.length && out[0]) out[0].blocks.unshift({ type: "text", text: `(This chat opened with this message from Opscode:)\n${lead.join("\n").trim()}\n\n` });
   return out;
 }
 
@@ -208,6 +212,14 @@ export class AgentEngine implements Engine {
       return { content: msg, is_error: true };
     }
     let { summary, detail } = tool.describe(input);
+    // The Upgrade chat never ships (installing, restarting Opscode, writing under /Applications): refused before anything asks.
+    const shipWhy = host.noShip && tool.kind === "command" ? shipBlocked(String(input.command ?? "")) : undefined;
+    if (shipWhy) {
+      const msg = shipRefusal(shipWhy);
+      host.toolStart({ call_id: id, tool: name, summary, detail }, false);
+      host.toolEnd(id, { output: msg, is_error: true, denied: true });
+      return { content: msg, is_error: true };
+    }
     let approvedApp: string | undefined;
     let choices: ToolChoice[] | undefined;
     if (tool.gate) {

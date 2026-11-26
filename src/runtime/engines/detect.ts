@@ -58,7 +58,7 @@ export interface EngineSettings {
 const DEFAULTS: EngineSettings = { claude_path: "", codex_path: "", antigravity_path: "", qoder_path: "", claude_lean: true, worker_start: "lean", default_engine: "api", default_model: "", default_effort: "", auto_switch: false };
 
 /** Claude models offered for Claude Code. The renderer adds bars and price from public benchmark facts; "more" ones sit under More models. */
-const CLAUDE_MODELS: EngineModel[] = [
+export const CLAUDE_MODELS: EngineModel[] = [
   { id: "claude-opus-5-5", label: "Opus 5.5", description: "The most capable; for plans, reviews and hard problems." },
   { id: "claude-sonnet-5-5", label: "Sonnet 5.5", description: "Strong and quicker; good for most coding." },
   { id: "claude-fable-5-2", label: "Fable 5.2", description: "Newest Fable." },

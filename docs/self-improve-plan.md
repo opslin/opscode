@@ -1,6 +1,6 @@
 # Opscode improves Opscode: plan
 
-Status: parts 1 and 2 built 2026-11-26 (not installed); parts 3-6 not started.
+Status: parts 1, 2 and 3 built 2026-11-26 (1 and 2 installed, 3 not installed); parts 4-6 not started.
 
 ## What you asked for
 
@@ -74,6 +74,42 @@ Built from the journal, the ledger and the chats.
 - **The chat:** a special chat that always works in the Opscode project folder. It opens with today's report.
 - **Its tools:** read the journal, search chats and ledgers, run the proof check, read the Opscode code (the step 7 research tools), web search with Firecrawl, and REA when it needs to look inside a built app or another product you want to learn from (as was done for Caveman Code).
 - **The conversation:** you talk ("fix the voice repeating", "add a marketing agent"). It proposes the change in plain words, with which tests will prove it, and waits for your OK.
+
+**Status: BUILT 2026-11-26, not installed.**
+- **Runtime** `src/runtime/upgrade.ts`. RPC `upgrade.status { fresh? }` returns the LED state (report cached 5 min). RPC `upgrade.open` makes or reuses today's chat and returns `{ chat, workspace, created, workspace_created, report_added, status }`.
+- **The Opscode project.** An existing project whose folder is this repository (package name `opscode` plus `src/runtime/turns.ts`) is reused. Otherwise `OPSCODE_SOURCE_DIR` or `~/Documents/opscode` is added as a project, with no question. Anything else is refused with the reason.
+- **One chat per day.** `ChatMeta.upgrade = { day }`, titled `Upgrade · YYYY-MM-DD`, in the person's default permission mode. Its first message is the report (`reportMarkdown(r, { chatLinks: true })`). Each example chat is a link `opscode://chat/<id>`; clicking it opens the chat, and the agent reads the id from it. A second press the same day reuses the chat. If new problems came up since the last look, it first adds a "New since you last looked" message.
+- **LED.** It lights when today's report has a problem group that is new or whose count went up since the person last opened the chat. The "seen" state is stored in `runtime/upgrade.json`. The renderer asks 4 s after connecting, on window focus (at most every 2 min) and every 10 min.
+- **Button.** `src/renderer/upgrade.js`, styles `.sb-upgrade` in `styles.css`. It is neutral at rest. On hover it uses the notch pixel wave (a port of the gallery's `pxBurst`): pure black with white inside in light mode, the surface step in dark mode. The LED is a 7px ember square on the corner that blinks 3 times in steps, then holds. It respects reduced motion. Also ⌘U, a command palette entry, an icon on the chat's sidebar row and an "Upgrade" tag in its header.
+- **Agent.** `UPGRADE_PROMPT` goes first in the chat's brain, which every engine reads (Claude Code, Codex, ACP, API agent). The version carries `+upgrade-1`. The prompt tells the agent to:
+  - explain each problem with the real example and read the chat first;
+  - find the cause in the code;
+  - propose a short plan with the exact tests;
+  - **wait for the OK**;
+  - then check `git status`, work on a branch `upgrade/<date>-<name>` and never stash or reset;
+  - add a test per bug that fails before the fix;
+  - run `npm run typecheck` and the affected scripts (not `npm test`);
+  - commit on the branch and report real results.
+- **Ship guard.** `shipBlocked`, run through `guardBranch` / `guarded` in Claude Code, Codex and ACP and in the API agent's `runTool`, refuses:
+  - `install-app`, `package` and `package-mac/win.mjs`;
+  - `npm start`, `npm run dev` and `electron .`;
+  - `killall`, `pkill`, `kill $(pgrep)` and `osascript quit` aimed at Opscode or Electron;
+  - opening `/Applications/Opscode.app`;
+  - writes under `/Applications`.
+
+  Limit: Claude Code in Full access (bypassPermissions) never asks Opscode, so there the prompt is the only guard.
+- **Tools only in Upgrade chats** (all `read`): `opscode_report` (any day), `opscode_journal` (filter by days, kind, chat and words), `opscode_chat` (list, search or read other chats) and `opscode_ledger`. They come on top of the code tools, `web_search` / `web_read` and the person's MCP servers (REA included when enabled).
+- **Model.** Settings → General → Chats has "Upgrade chat model" (`upgrade_engine` / `upgrade_model` / `upgrade_effort`). Auto means Claude Code with its first Opus model at high effort when Claude Code is installed, else the default engine.
+- **Report.** Upgrade chats are left out of the daily report, like review and voice-brain chats: they run failing tests on purpose.
+- **API agent fix.** The built-in agent used to drop a chat's opening message when Opscode wrote it. That text now goes into the first user message as context, so the report reaches every engine.
+- **Tests.** `scripts/test-upgrade.mjs` (103 checks, esbuild-bundled, no build). An end-to-end run against the built runtime with a mock model confirmed that:
+  - the chat is made, then reused;
+  - the report is its first message;
+  - the rules are in the system prompt;
+  - the four tools are offered and the report tool runs;
+  - `npm run install-app` is refused;
+  - a normal chat gets neither the rules nor the tools.
+- **Not verified.** Inside the installed app (by hand), and with a real Claude Code / Codex session.
 
 ### Part 4. Safe self-change: build and test away from the running app
 

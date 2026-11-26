@@ -70,6 +70,7 @@ export function createProjects(ctx) {
       onclick: () => ctx.selectChat(c.id), onkeydown: (e) => key(e, () => ctx.selectChat(c.id)) },
       st === "running" ? h("span", { class: "spin", title: "Working…" }) : st ? h("span", { class: "sb-state", dataset: { s: st }, title: WORKER[st] }) : null,
       c.voice_record ? h("span", { class: "sb-voice", title: "Voice chat", "aria-label": "Voice chat" }, icon("mic")) : null,
+      c.upgrade ? h("span", { class: "sb-voice sb-upg", title: "Upgrade chat", "aria-label": "Upgrade chat" }, icon("upgrade")) : null,
       h("span", { class: "sidebar-label" }, label),
       c.mode === "full" ? h("span", { class: "mode-dot", title: "Full access" }) : null,
       moreBtn(`More for ${label}`, () => [{ label: "Delete chat…", icon: "trash", danger: true, onSelect: () => void ctx.deleteChat(c) }]));

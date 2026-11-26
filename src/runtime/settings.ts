@@ -99,6 +99,15 @@ export function validateSettingsPatch(input: unknown): Result<Partial<Settings>>
         if (typeof value !== "string" || value.length > 120 || /[\u0000-\u001f]/.test(value)) return err(`${key} must be a short text`);
         out[key] = value;
         break;
+      case "upgrade_engine":
+        if (typeof value !== "string" || !/^(|api|claude-code|codex|antigravity|qoder)$/.test(value)) return err("upgrade_engine must be an engine id or empty");
+        out.upgrade_engine = value;
+        break;
+      case "upgrade_model":
+      case "upgrade_effort":
+        if (typeof value !== "string" || value.length > 120 || /[\u0000-\u001f]/.test(value)) return err(`${key} must be a short text`);
+        out[key] = value;
+        break;
       case "voice_tts_voice":
         if (typeof value !== "string" || !/^([a-z0-9_-]{1,40})?$/i.test(value)) return err("voice_tts_voice must be a voice name");
         out.voice_tts_voice = value;

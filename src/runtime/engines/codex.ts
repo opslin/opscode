@@ -3,7 +3,7 @@
 // is kept on the chat so the next message resumes it. Commands and file
 // changes Codex wants to make show as cards; approvals come back to you.
 
-import { branchCreations, guardBranch } from "./branchGuard";
+import { guardBranch, guarded } from "./branchGuard";
 import { autoAsks, classifyCommand, riskOf } from "./safety";
 import { skillsNote } from "./skillsNote";
 import { spawnProgram } from "../proc";
@@ -231,7 +231,7 @@ export class CodexEngine implements Engine {
           const cmd = Array.isArray(p.command) ? (p.command as string[]).join(" ") : String(p.command ?? "");
           const id = String(p.itemId ?? p.callId ?? "");
           if (id) {
-            if (!cards.has(id) && branchCreations(cmd).length) { cards.add(id); host.toolStart({ call_id: id, tool: "codex", summary: `Run ${clip(cmd, 80)}`, detail: cmd }, false); }
+            if (!cards.has(id) && guarded(host, cmd)) { cards.add(id); host.toolStart({ call_id: id, tool: "codex", summary: `Run ${clip(cmd, 80)}`, detail: cmd }, false); }
             const b = await guardBranch(host, id, cmd);
             if (b) return method === "execCommandApproval" ? { decision: b.allow ? "approved" : "denied" } : { decision: b.allow ? "accept" : "decline" };
           }

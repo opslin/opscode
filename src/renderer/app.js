@@ -20,6 +20,7 @@ import { CHIEF_NAME, chiefLabel } from "./names.js";
 import { chiefViews, createProjects, noteActive, revealMode, setAllOpen, setProjectOpen } from "./sidebar.js";
 import { openPalette, closeDialog, confirmDialog } from "./dialogs.js";
 import { openMenu } from "./popover.js";
+import { installPixelWave, upgradeButton, upgradeTag } from "./upgrade.js";
 import { installFileLinks } from "./filelinks.js";
 import * as accountsUi from "./accounts.js";
 
@@ -235,6 +236,42 @@ function syncPanelButton() {
   panelBtn.setAttribute("aria-pressed", String(open));
   panelBtn.title = open ? "Hide side panel (⌘\\)" : "Show side panel (⌘\\)";
 }
+// ---- the Upgrade chat (self-improve part 3) -----------------------------------------------------------------
+/** The button's LED: asked after connecting, on focus (at most every 2 minutes) and every 10 minutes. */
+let upgradeAsked = 0;
+async function refreshUpgrade(fresh = false) {
+  if (!state.client || state.conn !== "ready") return;
+  upgradeAsked = Date.now();
+  try {
+    const { status } = await state.client.call("upgrade.status", fresh ? { fresh: true } : {});
+    const was = state.upgrade;
+    state.upgrade = status;
+    if (was?.led !== status.led || was?.new_count !== status.new_count) renderSidebar();
+  } catch { /* the runtime has no report yet: the button stays plain */ }
+}
+setInterval(() => void refreshUpgrade(), 10 * 60_000);
+window.addEventListener("focus", () => { if (Date.now() - upgradeAsked > 2 * 60_000) void refreshUpgrade(); });
+let upgradeOpening = false;
+/** Opens today's Upgrade chat in the Opscode project (made with the report as its first message when there is none yet). */
+async function openUpgrade() {
+  if (!state.client || state.conn !== "ready") return toast("Opscode is still starting. Try again in a moment.");
+  if (upgradeOpening) return;
+  upgradeOpening = true;
+  try {
+    const res = await state.client.call("upgrade.open", {});
+    if (!state.workspaces.some((w) => w.id === res.workspace.id)) setWorkspaces([...state.workspaces, res.workspace]);
+    if (!state.chats.some((c) => c.id === res.chat.id)) state.chats = [res.chat, ...state.chats];
+    state.upgrade = res.status;
+    setProjectOpen(res.workspace.id, true);
+    // An open chat that just got a report update reloads its messages.
+    const cv = views.get(res.workspace.id)?.chats.get(res.chat.id);
+    if (cv && res.report_added) cv.loadedOnce = false;
+    selectChat(res.chat.id);
+  } catch (err) {
+    toast(`Couldn't open the Upgrade chat: ${err.message}`);
+  } finally { upgradeOpening = false; }
+}
+
 function selectChat(id) {
   const c = state.chats.find((x) => x.id === id);
   if (!c) return;
@@ -325,6 +362,15 @@ nav.selectChat = (id) => selectChat(id);
 // Voice mode's mini screen: the WebContents id of the project's Browser tab the agent works in (null if none is open).
 nav.browserWcId = async (workspaceId) => { const v = views.get(workspaceId); return v?.panel?.browserWcId ? v.panel.browserWcId() : null; };
 installFileLinks();
+installPixelWave();
+// Links to other chats (the Upgrade chat's report: opscode://chat/<id>) open that chat.
+document.addEventListener("click", (e) => {
+  const a = e.target.closest?.("a.op-chat");
+  if (!a) return;
+  e.preventDefault();
+  if (state.chats.some((c) => c.id === a.dataset.chat)) selectChat(a.dataset.chat);
+  else toast("That chat is not here any more (deleted, or a hidden review chat).");
+});
 
 function toggleSidebar() {
   state.collapsed = !state.collapsed;
@@ -417,6 +463,7 @@ function renderSidebar() {
       h("div", { class: "sidebar-foot sb-foot" },
         h("span", { class: "sb-avatar", "aria-hidden": "true" }, name.slice(0, 1).toUpperCase()),
         h("span", { class: "sidebar-label grow", title: state.conn === "ready" ? "Runtime ready" : `Runtime ${state.conn}` }, name, state.conn === "ready" ? null : h("span", { class: "dot", dataset: { state: state.conn } })),
+        upgradeButton(state.upgrade, () => void openUpgrade()),
         h("button", { class: "sb-head-btn", type: "button", title: "Settings (⌘,)", "aria-label": "Settings", onclick: () => openSettingsPage("general") }, icon("sliders")))),
   );
 }
@@ -467,7 +514,7 @@ function renderPane() {
         state.running.has(meta.id) ? h("span", { class: "spin" }) : icon("mark"), h("span", { class: "pane-title-text" }, meta.title || "New chat"), icon("chevron-down", "icon chip-caret"))
     : h("div", { class: "pane-crumbs" }, icon("folder"), h("span", {}, ws.name), h("span", { class: "crumb-sep" }, "/"), h("span", { class: "pane-crumb-here" }, "New chat"));
   panelBtn = ws ? h("button", { class: "pane-panel-btn no-drag", type: "button", "aria-label": "Side panel", onclick: togglePanel }, icon("panel-right")) : null;
-  paneHeader.replaceChildren(toggle, title, h("span", { class: "pane-grow" }), panelBtn);
+  paneHeader.replaceChildren(toggle, title, meta?.upgrade ? upgradeTag() : null, h("span", { class: "pane-grow" }), panelBtn);
   syncPanelButton();
 
   hideAllViews();
@@ -556,6 +603,7 @@ function commands() {
   out.push({ group: "Actions", label: "Review changes", icon: "diff", run: () => openPage("review") });
   out.push({ group: "Actions", label: "Add project…", icon: "plus", run: addProject });
   out.push({ group: "Actions", label: state.collapsed ? "Show sidebar" : "Hide sidebar", icon: "panel-left", hint: "⌘B", run: toggleSidebar });
+  out.push({ group: "Actions", label: state.upgrade?.led ? `Upgrade Opscode: ${state.upgrade.new_count} new in today's report` : "Upgrade Opscode: today's report and fixes", icon: "upgrade", hint: "⌘U", run: () => void openUpgrade() });
   out.push({ group: "Actions", label: "Settings", icon: "sliders", hint: "⌘,", run: () => openSettingsPage("general") });
   for (const x of SECTIONS.filter((y) => y.id !== "general")) out.push({ group: "Settings", label: x.label, icon: x.icon, run: () => openSettingsPage(x.id) });
   for (const [id, ic, label] of [["system", "monitor", "System"], ["light", "sun", "Light"], ["dark", "moon", "Dark"]]) out.push({ group: "Theme", label: `${label} theme`, icon: ic, run: () => setTheme(id) });
@@ -576,6 +624,7 @@ document.addEventListener("keydown", (e) => {
   if (key === "k") { e.preventDefault(); openPalette(commands()); }
   else if (key === "b") { e.preventDefault(); toggleSidebar(); }
   else if (key === ",") { e.preventDefault(); openSettingsPage("general"); }
+  else if (key === "u" && !e.shiftKey) { e.preventDefault(); void openUpgrade(); }
   else if (key === "n" && activeWorkspace()) { e.preventDefault(); newChat(); }
 });
 
@@ -711,6 +760,8 @@ if (endpoint) {
           // Plan limits for the sidebar badge, a little after start (the check runs no model).
           setTimeout(() => void client.call("limits.get", {}).then((r) => { state.limits = r.limits; renderSidebar(); }).catch(() => {}), 8000);
           void loadChiefs();
+          // The Upgrade button's LED, a little after start (building the report reads every chat).
+          setTimeout(() => void refreshUpgrade(), 4000);
         } catch (err) {
           toast(`Runtime error: ${err.message}`);
         }
