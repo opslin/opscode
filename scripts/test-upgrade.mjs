@@ -138,6 +138,11 @@ t.check("a new day: a new chat", o4.created && o4.chat.id !== c1.id && chats.get
 t.check("yesterday's chat stays as it was", chats.transcript(c1.id).length === 2);
 t.check("todaysChat finds only that day's chat in that project", U.todaysChat(chats.list(), o4.workspace.id, "2026-11-27")?.id === o4.chat.id && !U.todaysChat(chats.list(), "other", "2026-11-27"));
 
+t.check("never made in Full access (the guard needs Opscode to be asked)", U.upgradeMode("full") === "auto" && U.upgradeMode("supervised") === "supervised" && U.upgradeMode("read") === "read");
+const stFull = mkdtempSync(join(out, "full-"));
+const oFull = await U.openUpgrade({ ...deps(), stateDir: stFull, workspaces: new WorkspaceStore(stFull), chats: new ChatStore(stFull), mode: "full" }, NOW);
+t.check("a person whose default is Full access gets an Auto Upgrade chat", oFull.chat.mode === "auto");
+
 const stBad = mkdtempSync(join(out, "bad-"));
 let badErr = "";
 try { await U.openUpgrade({ ...deps(), stateDir: stBad, workspaces: new WorkspaceStore(stBad), chats: new ChatStore(stBad), candidates: [other] }); } catch (e) { badErr = e.message; }
@@ -284,6 +289,7 @@ t.check("turns: an Upgrade chat gets the rules as its brain, with the guard on",
 t.check("turns: the rules come before the 'no brain source' exit", turns.indexOf("if (meta?.upgrade) {") < turns.indexOf("if (!this.deps.brainSource) return {};"));
 t.check("every engine reads the brain (Claude Code, Codex, ACP, API)", /host\.brain\?\.text/.test(src("src/runtime/engines/claude.ts")) && /host\.brain/.test(src("src/runtime/engines/codex.ts")) && /host\.brain\?\.text/.test(src("src/runtime/engines/acp.ts")) && /host\.brain\?\.text/.test(src("src/runtime/agent/agent.ts")));
 t.check("every engine runs the guard (Claude Code, Codex, ACP, API)", /guardBranch\(host, id, String/.test(src("src/runtime/engines/claude.ts")) && /guarded\(host, cmd\)/.test(src("src/runtime/engines/codex.ts")) && /guarded\(host, command\)/.test(src("src/runtime/engines/acp.ts")) && /host\.noShip && tool\.kind === "command" \? shipBlocked/.test(src("src/runtime/agent/agent.ts")));
+t.check("turns: an Upgrade chat is never auto-continued (it waits for the OK)", /meta\.review \|\| meta\.upgrade \|\| !isAgentEngine\(engineId\)\) return;/.test(turns) && turns.indexOf("meta.upgrade || !isAgentEngine") > turns.indexOf("private maybeContinue("));
 t.check("index: the four tools only in an Upgrade chat", /\.\.\.\(chats\.get\(scope\.chatId\)\?\.upgrade \? upgradeTools\(upgradeToolDeps, scope\) : \[\]\)/.test(src("src/runtime/index.ts")));
 t.check("methods: upgrade.status and upgrade.open", /def\("upgrade\.status"/.test(src("src/runtime/methods.ts")) && /def\("upgrade\.open"/.test(src("src/runtime/methods.ts")));
 

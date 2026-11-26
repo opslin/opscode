@@ -122,6 +122,10 @@ export function upgradePick(
   return { ...o.def };
 }
 
+/** The Upgrade chat's permission mode: the person's default, but never Full access (Claude Code would then never ask Opscode,
+ *  so the ship guard could not refuse anything). */
+export const upgradeMode = (def: PermissionMode): PermissionMode => (def === "full" ? "auto" : def);
+
 export interface UpgradeChats {
   list(workspaceId?: string): ChatMeta[];
   create(workspaceId: string, mode: PermissionMode): ChatMeta;
@@ -160,7 +164,7 @@ export async function openUpgrade(d: OpenDeps, now = new Date()): Promise<OpenRe
   let created = false;
   let added = false;
   if (!chat) {
-    const base = d.chats.create(workspace.id, d.mode);
+    const base = d.chats.create(workspace.id, upgradeMode(d.mode));
     const pick = d.pick();
     d.chats.setEngine(base.id, pick);
     d.chats.setUpgrade(base.id, { day });

@@ -967,7 +967,8 @@ export class TurnManager {
     try {
       const max = this.deps.autoContinue?.() ?? 0;
       const meta = this.deps.chats.get(chatId);
-      if (max <= 0 || !meta || meta.chief || meta.origin || meta.voice || meta.review || !isAgentEngine(engineId)) return;
+      // The Upgrade chat proposes a plan and waits for the person's OK: never pushed on by itself (upgrade.ts).
+      if (max <= 0 || !meta || meta.chief || meta.origin || meta.voice || meta.review || meta.upgrade || !isAgentEngine(engineId)) return;
       const plan = this.deps.ledger?.get(chatId)?.plan;
       if (!plan || plan.steps.length < 2) return;
       const open = plan.steps.filter((s) => s.status !== "done");
