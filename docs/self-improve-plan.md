@@ -60,7 +60,8 @@ Built from the journal, the ledger and the chats.
 - **Problems** are grouped (same error text, same command, same proof finding, same kind) and ranked by count. Each group has an id, the files seen, and 2 real examples (chat id, chat title, project, time, the exact short line).
 - **Optional AI step** `aiSummary`: at most 5 items (problem, cause, fix), prompt clipped to 6,000 characters, examples marked as data. Uses the configured API provider (`makeComplete`), else a hidden one-off chat on the default engine (like the second-model review). Any failure gives `items: []` with a reason.
 - **RPC:** `report.today { ai? }` and `report.day { date?: "YYYY-MM-DD", ai? }` return `{ report, markdown }` (about 7-10 KB). Types in `src/shared/protocol.ts`.
-- **Tests:** `scripts/test-report.mjs` (49 checks, plus a read-only run on the real data).
+- **Journal as written by part 1:** on a day with a journal file, rebuilt events count only before its first line (the install day is half and half, never double counted). The voice agent's own turns (`voice: true`) are not counted as turns; a failed one is a voice error. Journal proof lines hold check codes; the example shown is the saved card's text. Workers left with open plan steps always come from the ledger; the journal's worker `blocked` is its own group.
+- **Tests:** `scripts/test-report.mjs` (54 checks, plus a read-only run on the real data).
 - **Limit:** the ledger keeps the last 20 turns and 12 commands per chat, so until the journal has a week of data the 7-day baseline is low for busy chats (the report says so in its notes).
 
 - **Numbers first, no AI:** turns finished vs failed, times you repeated yourself, workers stopped before finishing, unproven "done" claims, voice errors, crashes, average wait. Each compared with the last 7 days.

@@ -24,7 +24,7 @@
 
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import type { JournalEvent, JournalKind, TurnEvent, ProofEvent, CommandEvent, RecallEvent, WorkerEvent, VoiceEvent, CrashEvent } from "./journalTypes";
+import type { JournalEvent, JournalKind, TurnEvent, ProofEvent, CommandEvent, RecallEvent, VoiceEvent, CrashEvent } from "./journalTypes";
 import { doneCheck, type CheckItem } from "./doneCheck";
 import { redact, unwrapCommand } from "./ledger";
 import { journalDir, readJournal, recallComplaint, repeatOf } from "./journal";
@@ -173,7 +173,8 @@ const PROOF_CODES: [RegExp, string][] = [
   [/^The reply says it was tested/, "claimed_untested"], [/tests did not run after the last edit/, "tests_not_run"], [/no test was added or run/, "no_tests"],
   [/^An error is swallowed/, "swallowed_error"], [/was removed or renamed/, "removed_export"], [/^The plan listed what can go wrong/, "plan_risk"],
 ];
-export const proofCode = (text: string, code?: string): string => code ?? PROOF_CODES.find(([re]) => re.test(text))?.[1] ?? "other";
+export const proofCode = (text: string, code?: string): string => code ?? (/^[a-z_]+$/.test(text) && text in PROOF_TITLE_KEYS ? text : PROOF_CODES.find(([re]) => re.test(text))?.[1] ?? "other");
+const PROOF_TITLE_KEYS = { still_failing: 1, ui_unseen: 1, apk_no_env: 1, claimed_untested: 1, tests_not_run: 1, no_tests: 1, swallowed_error: 1, removed_export: 1, plan_risk: 1 } as const;
 const PROOF_TITLE: Record<string, string> = {
   still_failing: "Said done while a command still failed", ui_unseen: "Screen changed but never looked at", apk_no_env: "APK built without its .env",
   claimed_untested: "Said \"tested\" with nothing run", tests_not_run: "Code changed, tests not run after the last edit", no_tests: "Code changed with no test",
@@ -318,7 +319,10 @@ export function qualityScore(m: Omit<DayMetrics, "score" | "date">): number | nu
 function metricsOf(date: string, ev: Ev[], commandsRun: number, journal: boolean): DayMetrics {
   const turns = { total: 0, complete: 0, failed: 0, interrupted: 0, step_limit: 0 };
   let waitSum = 0; let waitN = 0;
+  let voiceTurnFails = 0;
   for (const e of ev) if (e.kind === "turn") {
+    // The voice agent's own turns (its hidden brain chat) are not the person's turns; a failed one is a voice error.
+    if (e.voice) { if (e.status === "failed") voiceTurnFails++; continue; }
     turns.total++; turns[e.status]++;
     if ((e.status === "complete" || e.status === "step_limit") && e.ms > 0) { waitSum += e.ms; waitN++; }
   }
@@ -333,8 +337,8 @@ function metricsOf(date: string, ev: Ev[], commandsRun: number, journal: boolean
     failing_commands: cmds.filter((c) => !c.loop).length,
     command_loops: cmds.filter((c) => !!c.loop).length,
     commands_run: commandsRun,
-    workers_stopped: ev.filter((e) => e.kind === "worker" && (e as WorkerEvent).what === "blocked").length,
-    voice_errors: journal ? ev.filter((e) => e.kind === "voice").length : null,
+    workers_stopped: ev.filter((e) => e.kind === "worker" && e.src === "rebuilt").length,
+    voice_errors: journal ? ev.filter((e) => e.kind === "voice").length + voiceTurnFails : null,
     crashes: journal ? ev.filter((e) => e.kind === "crash").length : null,
     avg_wait_ms: waitN ? Math.round(waitSum / waitN) : null,
   };
@@ -370,6 +374,7 @@ function itemsOf(ev: Ev[]): Item[] {
   for (const e of ev) {
     switch (e.kind) {
       case "turn":
+        if (e.voice) { if (e.status === "failed") { const err = e.error ?? "unknown error"; add(`voice_turn|${normText(err)}`, "voice", `Voice agent turn failed: ${clip(err, 70)}`, 3, e, line(err), err); } break; }
         if (e.status === "failed") { const err = e.error ?? "unknown error"; add(`failed|${normText(err)}`, "turn", `Turn failed: ${clip(err, 80)}`, 4, e, e.ex || line(err), err); }
         else if (e.status === "step_limit") add("step_limit", "turn", "Stopped at the step limit before finishing", 3, e, e.ex ?? "");
         else if (e.status === "interrupted") add(`interrupted|${e.engine ?? ""}`, "turn", `Turn interrupted (${e.engine || "engine"})`, 1, e, e.ex ?? "");
@@ -389,7 +394,8 @@ function itemsOf(ev: Ev[]): Item[] {
       case "repeat": add("repeat", "repeat", "You had to say it again", 3, e, e.ex ?? `"${line(e.text, 120)}"`); break;
       case "recall": if (e.complaint) add("recall", "recall", "You said you had told it before (memory missed)", 3, e, e.ex ?? `"${line(e.complaint, 140)}"`); break;
       case "worker":
-        if (e.what === "blocked") add("worker|blocked", "worker", "Worker stopped before finishing", 2, e, e.ex ?? line(e.detail ?? "blocked"));
+        if (e.src === "rebuilt") add("worker|open_plan", "worker", "Worker stopped before finishing", 2, e, e.ex ?? line(e.detail ?? ""));
+        else if (e.what === "blocked") add("worker|blocked", "worker", "Worker blocked (missing tool or setup)", 3, e, line(e.detail ?? "blocked"));
         else if (e.what === "duplicate_blocked" || e.what === "approval_wait") add(`worker|${e.what}`, "worker", e.what === "approval_wait" ? "Approval waited long" : "Duplicate worker blocked", 1, e, line(e.detail ?? e.what));
         break;
       case "voice": { const v = e as VoiceEvent; add(`voice|${v.what}`, "voice", `Voice: ${v.what.replace(/_/g, " ")}`, v.what === "error" || v.what === "wrong_language" ? 2 : 1, e, line(v.detail ?? v.what)); break; }
@@ -438,6 +444,16 @@ function createId(key: string): string {
 const KINDS: JournalKind[] = ["turn", "proof", "command", "repeat", "recall", "voice", "worker", "crash", "upgrade"];
 const REBUILT_KINDS = new Set<JournalKind>(["turn", "proof", "command", "repeat", "recall", "worker"]);
 
+/** A journal line as a report event. Proof lines hold check codes ("still_failing"): the example shown is the card's own text
+ *  from the saved reply when it is there. */
+function journalEv(st: State, e: JournalEvent): Ev {
+  if (e.kind !== "proof" || !e.chat_id || !e.turn_id) return { ...e, src: "journal" };
+  const card = st.transcript(e.chat_id).find((m) => m.role === "assistant" && m.turn_id === e.turn_id)?.parts?.find((p) => p.kind === "check");
+  const texts = (card?.items ?? []).filter((x) => proofCode(x.text) !== "review");
+  const swap = (xs: string[], level: "fail" | "warn"): string[] => xs.map((x) => (PROOF_TITLE[x] ? texts.find((t) => t.level === level && proofCode(t.text) === x)?.text ?? x : x));
+  return { ...e, fails: swap(e.fails, "fail"), warns: swap(e.warns, "warn"), src: "journal" };
+}
+
 export async function buildReport(stateDir: string, o: ReportOptions = {}): Promise<DailyReport> {
   const now = o.now ?? new Date();
   const date = o.date ?? localDay(now);
@@ -468,17 +484,17 @@ export async function buildReport(stateDir: string, o: ReportOptions = {}): Prom
   for (const d of dates) {
     const j = readJournalDay(stateDir, d);
     if (j) journalDays++;
-    const fromJournal = new Set((j ?? []).map((e) => e.kind));
+    // The journal records every kind from the moment it starts, so on a day with a journal file the rebuilt events count only
+    // before its first line (the day it was installed is half and half). Workers left with open plan steps always come from the
+    // ledger (the journal's worker "blocked" is another thing: no Docker, wrong SDK; it shows as its own group).
+    const start = j?.length ? j.reduce((a, e) => (e.at < a ? e.at : a), j[0]!.at) : undefined;
+    const rebuiltDay = byDay.get(d) ?? [];
     const chosen: Ev[] = [];
     for (const k of KINDS) {
-      if (fromJournal.has(k)) {
-        // Journal events of hidden chats are Opscode talking to itself (reviews, the voice brain, the report's own AI call).
-        chosen.push(...j!.filter((e) => e.kind === k && !(e.chat_id && st.chats.get(e.chat_id)?.hidden)).map((e) => ({ ...e, src: "journal" as const })));
-        if (d === date) used[k] = "journal";
-      } else if (REBUILT_KINDS.has(k)) {
-        chosen.push(...(byDay.get(d) ?? []).filter((e) => e.kind === k));
-        if (d === date) used[k] = "rebuilt";
-      } else if (d === date) used[k] = "none";
+      const fromJ = j ? j.filter((e) => e.kind === k && !(e.chat_id && st.chats.get(e.chat_id)?.hidden)).map((e) => journalEv(st, e)) : [];
+      const before = REBUILT_KINDS.has(k) ? rebuiltDay.filter((e) => e.kind === k && (start === undefined || k === "worker" || e.at < start)) : [];
+      chosen.push(...fromJ, ...before);
+      if (d === date) used[k] = j && REBUILT_KINDS.has(k) && before.length && k !== "worker" ? "mixed" : j ? (k === "worker" ? "mixed" : "journal") : REBUILT_KINDS.has(k) ? "rebuilt" : "none";
     }
     // One event per turn for turns and proof, whatever the source.
     const seen = new Set<string>();

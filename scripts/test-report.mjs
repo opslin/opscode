@@ -174,13 +174,24 @@ writeFileSync(join(S2, "journal", `${D}.jsonl`), [
   j({ at: "2026-11-20T06:00:00Z", kind: "voice", what: "echo", detail: "heard itself" }),
   j({ at: "2026-11-20T06:01:00Z", kind: "voice", what: "echo", detail: "heard itself" }),
   j({ at: "2026-11-20T06:02:00Z", kind: "crash", where: "runtime", message: "ENOSPC: no space left on device, write" }),
+  j({ at: "2026-11-20T04:02:00Z", kind: "proof", chat_id: C1, turn_id: "t1", fails: ["still_failing", "still_failing"], warns: [] }), // codes, as part 1 writes them
+  j({ at: "2026-11-20T06:30:00Z", kind: "turn", chat_id: id(99), turn_id: "vb1", status: "failed", ms: 900, error: "Codex: model overloaded", voice: true }), // the voice brain
+  j({ at: "2026-11-20T06:40:00Z", kind: "worker", what: "blocked", chat_id: C4, worker: "wk1", detail: "Docker is not running" }),
   "{ a torn line",
 ].join("\n") + "\n");
 writeFileSync(join(S2, "journal", "2026-11-19.jsonl"), j({ at: "2026-11-19T05:00:00Z", kind: "turn", chat_id: C1, turn_id: "p1", status: "complete", ms: 500 }) + "\n");
 const r2 = await R.buildReport(S2, { date: D, now: NOW, recheck: false });
-t.check("journal used for turns/voice/crash, rebuilt for the rest", r2.sources.used.turn === "journal" && r2.sources.used.voice === "journal" && r2.sources.used.crash === "journal" && r2.sources.used.command === "rebuilt", JSON.stringify(r2.sources.used));
-t.check("journal turns: 2 (duplicate line and hidden chat dropped)", r2.today.turns.total === 2 && r2.today.turns.failed === 1, JSON.stringify(r2.today.turns));
-t.check("voice errors and crashes counted from the journal", r2.today.voice_errors === 2 && r2.today.crashes === 1);
+// The journal's first line that day is 04:00Z: before it the rebuilt events count (t0 at 20:00Z the evening before = 01:30 IST),
+// after it only the journal. The failing commands are all after 04:00Z and the journal has none: 0.
+t.check("install day: rebuilt before the journal's first line, journal after", r2.sources.used.turn === "mixed" && r2.sources.used.command === "journal" && r2.sources.used.voice === "journal" && r2.sources.used.crash === "journal", JSON.stringify(r2.sources.used));
+t.check("turns: journal t1 + t2 (duplicate line, hidden chat and voice brain dropped) + rebuilt t0", r2.today.turns.total === 3 && r2.today.turns.failed === 1 && r2.today.turns.complete === 2, JSON.stringify(r2.today.turns));
+t.check("commands after the journal started come from the journal only", r2.today.failing_commands === 0 && r2.today.command_loops === 0);
+t.check("voice errors: 2 voice events + 1 failed voice-brain turn; crashes 1", r2.today.voice_errors === 3 && r2.today.crashes === 1, `voice=${r2.today.voice_errors}`);
+t.check("a failed voice-brain turn is its own group", r2.groups.some((x) => x.title.startsWith("Voice agent turn failed") && /overloaded/.test(x.examples[0]?.line ?? "")));
+const jp = r2.groups.find((x) => x.kind === "proof" && x.title.startsWith("Said done while"));
+t.check("journal proof codes: titled by code, example is the saved card's text, one per reply", jp?.count === 1 && /^Still failing: `npm test`/.test(jp.examples[0]?.line ?? ""), JSON.stringify(jp));
+t.check("workers left with open plan steps still come from the ledger", r2.today.workers_stopped === 1 && r2.groups.some((x) => x.title === "Worker stopped before finishing"));
+t.check("journal 'blocked' worker is its own group", r2.groups.some((x) => x.title.startsWith("Worker blocked") && /Docker/.test(x.examples[0]?.line ?? "")));
 t.check("journal covers 2 days, noted", r2.sources.journal_days === 2 && r2.sources.notes.some((n) => /covers 2 of these 8 days/.test(n)));
 t.check("a crash ranks as a high group with its message", r2.groups.some((x) => x.kind === "crash" && x.level === "high" && /ENOSPC/.test(x.examples[0]?.line ?? "")));
 const r2y = await R.buildReport(S2, { date: "2026-11-19", now: NOW, recheck: false });

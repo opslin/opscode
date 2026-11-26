@@ -617,7 +617,7 @@ export interface DailyReport {
   prev7: { days: number; avg: Omit<ReportDayMetrics, "date"> };
   /** Ranked by count, at most 10. */
   groups: ReportProblemGroup[];
-  sources: { journal_days: number; used: Partial<Record<string, "journal" | "rebuilt" | "none">>; rechecked: number; undated: number; notes: string[] };
+  sources: { journal_days: number; used: Partial<Record<string, "journal" | "rebuilt" | "mixed" | "none">>; rechecked: number; undated: number; notes: string[] };
   ai?: ReportAiSummary;
 }
 /** report.today { ai? } and report.day { date?: "YYYY-MM-DD", ai? } return this: the JSON and a short markdown version for a chat. */
