@@ -13,6 +13,7 @@ import type { ChatStore } from "../chats";
 import { listDir } from "../files";
 import { KITTEN_LANGUAGES } from "../tts/kitten";
 import { sameWork } from "./similar";
+import { jot, repeatOf, type JournalInput } from "../journal";
 import { hindiAnswer, hindiTrust, replyGuide, spokenKind, voiceHint, type Spoken } from "./language";
 import { SentenceStream } from "../tts/speakable";
 import type { TtsService } from "../tts";
@@ -251,6 +252,8 @@ export const FRESH_CHAT_AT = 100_000;
 const ECHO_WINDOW_MS = 1500;
 /** A second piece of speech within this long of the first, before any answer, is joined to it. */
 const JOIN_WINDOW_MS = 30_000;
+/** A read of the words slower than this is a journal event (voice feels stuck). */
+const SLOW_DECODE_MS = 4000;
 const BOOST_WHILE_SPEAKING = 2.4;
 const clip = (t: string, n: number): string => (t.length > n ? `${t.slice(0, n)}…` : t);
 const tail = (t: string, n: number): string => (t.length > n ? `…${t.slice(-n)}` : t);
@@ -605,9 +608,22 @@ export class VoiceAgentService {
 
   // ---- the helper (microphone side) ---------------------------------------------------------------------------------------------
 
+  /** Journal: a voice event of this talk (counted by the daily report). Never changes what voice mode does. */
+  private jotVoice(s: Sess, what: Extract<JournalInput, { kind: "voice" }>["what"], extra: { ms?: number; detail?: string } = {}): void {
+    jot({ kind: "voice", what, workspace_id: s.workspaceId, chat_id: s.record, ...extra });
+  }
+
+  /** Journal: a worker event (auto-continue, auto-verify, blocked, duplicate). */
+  private jotWorker(s: Sess, what: Extract<JournalInput, { kind: "worker" }>["what"], w: { id: string; chatId?: string; workspaceId?: string } | undefined, detail?: string): void {
+    jot({ kind: "worker", what, workspace_id: w?.workspaceId ?? s.workspaceId, chat_id: w?.chatId ?? s.record, ...(w ? { worker: w.id } : {}), ...(detail ? { detail } : {}) });
+  }
+
   private onHelper(s: Sess, e: Record<string, unknown>): void {
     if (s.ended) return;
     const ev = String(e.ev ?? "");
+    // Journal: a very slow read of the words (> 4 s), and a sentence held back because it sounded unfinished.
+    if (typeof e.decode_ms === "number" && e.decode_ms > SLOW_DECODE_MS) this.jotVoice(s, "slow_decode", { ms: e.decode_ms });
+    if (ev === "partial" && e.held === true) this.jotVoice(s, "held_unfinished");
     switch (ev) {
       case "ready": break;
       case "asset": this.emit(s, "asset", { progress: e.progress }); break;
@@ -631,11 +647,13 @@ export class VoiceAgentService {
         // Another voice (the TV, a person nearby): nothing was heard, nothing is said back.
         s.hearing = false;
         this.dropLive(s);
+        this.jotVoice(s, "ignored_voice", { ...(typeof e.ms === "number" ? { ms: e.ms } : {}), detail: String(e.why ?? "other_voice") });
         this.emit(s, "ignored", { why: e.why, score: e.score });
         this.setState(s, s.brainTurn ? "thinking" : s.playing ? "speaking" : "listening");
         break;
       case "voice_print": this.d.log(`voice: voiceprint ${String(e.state)}${e.message ? `: ${String(e.message)}` : ""}`); this.emit(s, "voice_print", { state: e.state }); break;
       case "noise":
+        this.jotVoice(s, "noise", typeof e.ms === "number" ? { ms: e.ms } : {});
         s.hearing = false;
         this.dropLive(s);
         this.setState(s, s.brainTurn ? "thinking" : s.playing ? "speaking" : "listening");
@@ -647,12 +665,13 @@ export class VoiceAgentService {
         if (!text) { this.dropLive(s); this.setState(s, "listening"); this.wake(s); break; }
         // The agent's own words coming back through the speakers: not the person.
         const audible = s.playing || Date.now() - s.lastAudioEnd < ECHO_WINDOW_MS;
-        if (audible && isEcho(text, s.spoken.map((x) => x.text))) { this.dropLive(s); this.emit(s, "ignored", { text, why: "echo" }); this.setState(s, s.playing ? "speaking" : "listening"); this.wake(s); break; }
+        if (audible && isEcho(text, s.spoken.map((x) => x.text))) { this.jotVoice(s, "echo"); this.dropLive(s); this.emit(s, "ignored", { text, why: "echo" }); this.setState(s, s.playing ? "speaking" : "listening"); this.wake(s); break; }
         // Said again while the agent was still thinking and has not said a word: one message in two pieces, answered once.
         const more = !!s.brainTurn && !s.playing && !s.ttsOpen && !s.saidNow.trim() && !!s.lastHeard && Date.now() - s.lastHeardAt < JOIN_WINDOW_MS;
         if (this.busyTalking(s)) this.bargeIn(s);
         if (this.trustByVoice(s, text)) break;
         if (this.answerByVoice(s, text)) break;
+        if (more) this.jotVoice(s, "joined_pieces");
         if (more) { const at = s.convo.length - 1; if (at >= 0 && s.convo[at]!.who === "person" && s.convo[at]!.text === clip(s.lastHeard, 600)) s.convo.splice(at, 1); text = joinPieces(s.lastHeard, text); }
         s.heardLanguage = spokenKind(text);
         this.heard(s, text, { join: more });
@@ -661,6 +680,7 @@ export class VoiceAgentService {
       case "done": case "cancelled": if (!s.ended) this.end(s, ev); break;
       case "error": {
         const code = String(e.code ?? "");
+        this.jotVoice(s, "error", { detail: `${code}: ${String(e.message ?? "")}` });
         this.emit(s, "error", { code, message: String(e.message ?? "The microphone helper failed.") });
         if (["mic_denied", "locale", "asset", "audio", "unavailable", "helper_exit"].includes(code)) this.end(s, code);
         break;
@@ -863,6 +883,11 @@ export class VoiceAgentService {
   // ---- the front agent ----------------------------------------------------------------------------------------------------------
 
   private heard(s: Sess, text: string, o: { join?: boolean; typed?: boolean } = {}): void {
+    // Journal: the person had to say it again (close to one of their last 5 lines in this talk, or "phir se", "नहीं"…).
+    try {
+      const rp = repeatOf(text, s.convo.filter((c) => c.who === "person").map((c) => c.text));
+      if (rp) jot({ kind: "repeat", workspace_id: s.workspaceId, chat_id: s.record, text, ...rp });
+    } catch { /* never breaks voice */ }
     this.emitHeard(s, text, o);
     s.lastHeard = text;
     s.lastHeardAt = Date.now();
@@ -1029,6 +1054,7 @@ export class VoiceAgentService {
   }
 
   private bargeIn(s: Sess): void {
+    this.jotVoice(s, "cut_off", { detail: s.playing || s.ttsOpen ? "while speaking" : "while thinking" });
     const snap = s.ttsId ? this.d.tts.snapshot(s.ttsId) : undefined;
     if (s.ttsId) { this.d.tts.stop(s.ttsId); s.ttsId = null; }
     s.ttsOpen = false;
@@ -1133,6 +1159,7 @@ export class VoiceAgentService {
         // An engine that stops after a fixed number of steps says so at the end of its turn. That is not news: carry on.
         if (ev.type === "completed" && /_\(Stopped after \d+ steps/.test(w.text.slice(-300)) && w.continues < 4) {
           w.continues++;
+          this.jotWorker(s, "auto_continue", w, `step limit, continue ${w.continues}`);
           const more = "You stopped at your step limit. Carry on with the same task from where you stopped. Do not repeat reading you already did. Work in small pieces and finish each before reading more.";
           setImmediate(() => { try { this.sendToWorker(s, w, more, true); } catch (e) { this.d.log(`voice: continue failed: ${e instanceof Error ? e.message : String(e)}`); } });
           break;
@@ -1150,6 +1177,7 @@ export class VoiceAgentService {
     let extra = "";
     try {
       const items = await this.checkWork(s, w);
+      jot({ kind: "proof", workspace_id: w.workspaceId, chat_id: w.chatId, ...(ev.turn_id ? { turn_id: ev.turn_id } : {}), fails: items.filter((x) => x.level === "fail").map((x) => x.code ?? x.text), warns: items.filter((x) => x.level === "warn").map((x) => x.code ?? x.text) });
       // The person (or a queued message) sent the worker on while the check ran: that turn will report by itself.
       if (s.ended || w.turnId !== ev.turn_id || this.running(w)) { w.checking = undefined; return; }
       const tails = (this.d.turns.ledger(w.chatId)?.open_errors ?? []).slice(0, 3).map((c) => c.tail);
@@ -1158,9 +1186,11 @@ export class VoiceAgentService {
         w.verifies++;
         w.checking = `round ${w.verifies} of ${VERIFY_ROUNDS}: ${clip(v.reasons[0] ?? "not proven", 140)}`;
         this.d.log(`voice: ${w.id} not proven (${v.reasons.join(" | ")}); round ${w.verifies}`);
+        this.jotWorker(s, "auto_verify", w, `round ${w.verifies}: ${v.reasons[0] ?? "not proven"}`);
         this.sendToWorker(s, w, v.message, true);
         return;
       }
+      if (v.kind === "report" && v.blocker) this.jotWorker(s, "blocked", w, v.blocker);
       if (v.kind === "report") extra = `Opscode's own check${w.verifies ? ` (after sending it back ${w.verifies} time${w.verifies === 1 ? "" : "s"} to fix and verify)` : ""} still finds this NOT proven: ${v.open.join("; ")}.${v.blocker ? ` The blocker, in its words: ${v.blocker}` : ""}\nThis is NOT done. Tell the person plainly what is not proven${v.blocker ? " and the exact blocker" : ""}, and what you suggest next. Do not say it works.`;
       else if (w.verifies) extra = `Opscode sent the worker back ${w.verifies} time${w.verifies === 1 ? "" : "s"} to fix and verify, and its local check now passes.`;
     } catch (e) { this.d.log(`voice: done check failed: ${e instanceof Error ? e.message : String(e)}`); }
@@ -1423,6 +1453,7 @@ export class VoiceAgentService {
         if (!spec.separate) {
           const named = (title || brief.split("\n")[0]).replace(/^Goal:\s*/i, "");
           const same = s.workers.find((w) => w.workspaceId === ws.id && w.status !== "none" && (this.running(w) || Date.now() - (w.endedAt ?? 0) < 3 * 3600_000) && sameWork(w.title, named));
+          if (same) this.jotWorker(s, "duplicate_blocked", same, named);
           if (same) throw new Error(`${same.id} "${same.title}" already has this work (${this.stateOf(same)}). Send the follow-up to it with work_tell worker "${same.id}" instead of starting another. Call work_start again with separate true only if the person clearly asked for a second, separate worker.`);
         }
         const pick = this.checkSpec(spec);

@@ -9,6 +9,7 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ensurePrivateDir, readJson, writeJsonAtomic } from "./jsonFile";
+import { commandPassed, jotFailedCommand } from "./journal";
 
 export interface LedgerCommand {
   cmd: string;
@@ -305,6 +306,8 @@ export class LedgerStore {
       const ok = !r.is_error && (exit === null || exit === 0);
       const out = r.output.replace(/\n?\(exit -?\d+\)\s*$/, "");
       l.commands.push({ cmd, ok, exit, tail: redact(ok ? lastLines(out, 3, 300) : lastLines(out, 20, 1500)), engine: call.engine, at });
+      // Journal: every failing command, and a loop once the same one fails 3 times in this chat.
+      if (ok) commandPassed(chatId, cmd); else jotFailedCommand({ chatId, cmd, exit, tail: lastLines(out, 3, 300), engine: call.engine });
       if (l.commands.length > CAP.commands) l.commands.splice(0, l.commands.length - CAP.commands);
     } else return;
     this.touch(chatId, l);

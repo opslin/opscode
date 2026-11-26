@@ -48,6 +48,8 @@ A daily file `runtime/journal/2026-11-26.jsonl`, one line per event, local only,
 
 The log file also gets proper rotation (one file per day) instead of one mixed file.
 
+**Status: BUILT 2026-11-26, not installed.** `src/runtime/journal.ts` (writer `jot()` that never throws and pauses 60 s after a failed write such as ENOSPC; `readJournal(stateDir, from, to)` for part 2; repeat / "I told you" cues in English, Hinglish and Devanagari). Hooks: turn end, recall, repeat and approvals waiting > 2 min in `turns.ts`; proof in `turns.ts` and the voice agent's verify; failing commands and loops (3rd failure of the same command in a chat) in `ledger.ts`; voice events and worker events in `voiceagent/index.ts` (the whisper helper only adds `decode_ms` / `held` to events it already sends); helper exits in `voice.ts` and `tts/index.ts`; runtime crashes via `uncaughtExceptionMonitor` (crash behaviour unchanged) and the runtime dying seen from `main/runtime.ts`; window errors over RPC `journal.window_error` (`renderer/errorreport.js`). App log: `src/main/logfile.ts`, `logs/opscode.log` is today's, earlier days `opscode-YYYY-MM-DD.log`, 14 days. Tests: `scripts/test-journal.mjs` (79 checks). A bare "nahi"/"नहीं" counts as a repeat cue only in messages of 6 words or fewer.
+
 ### Part 2. The daily report: "What Opscode missed today"
 
 Built from the journal, the ledger and the chats.

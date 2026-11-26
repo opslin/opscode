@@ -8,6 +8,7 @@ import { WHISPER_ENGINE, WHISPER_FILES, WHISPER_LANGUAGES } from "./voice/whispe
 import { MAX_OTHERS, SPEAKER_BYTES, SPEAKER_FILES, clearVoiceprint, loadVoiceprint, saveVoiceprint, speakerDir, speakerInstalled, thresholdFor, type Strictness } from "./voice/speaker";
 import { randomUUID } from "node:crypto";
 import type { RpcNotification } from "../shared/protocol";
+import { jot } from "./journal";
 
 export interface VoiceStatus {
   helper: boolean;
@@ -188,9 +189,11 @@ export class VoiceService {
     });
     p.stderr?.on("data", (d: Buffer) => this.log(`voice: ${String(d).trim().slice(0, 300)}`));
     p.stdin?.on("error", (e) => this.log(`voice: ${e.message}`));
-    p.on("close", (code) => {
+    p.on("close", (code, signal) => {
       if (this.proc !== p) return;
       this.proc = null;
+      // Not closed by Opscode (close() lets go of it first): the helper died.
+      jot({ kind: "crash", where: "helper", message: `voice helper exited (code ${code}${signal ? `, ${signal}` : ""})` });
       for (const w of this.waiters.splice(0)) w.resolve({ ev: "error", code: "helper_exit", message: `The voice helper stopped (${code}).` });
       this.onEvent({ ev: "error", code: "helper_exit", message: "The voice helper stopped." });
     });

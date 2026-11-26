@@ -252,6 +252,7 @@ async function decode(s: Session, a: Audio, final: boolean): Promise<void> {
     const audio = Buffer.concat(a.chunks);
     const length = final ? Math.min(audio.length, (a.size - Math.max(0, a.quiet - rate * 0.25)) * 2) : audio.length;
     // The end of a long turn can be nothing but the pause after the last part: no need to decode silence.
+    const t0 = Date.now();
     const result = a.voiced === 0 && final ? { text: "" } : await worker!.call({ cmd: "decode", pcm: audio.subarray(0, length).toString("base64"), language: s.language, languages: s.languages, prompt: s.prompt, partial: !final });
     if (session !== s) return;
     const text = String(result.text ?? "").replace(/\s+/g, " ").trim();
@@ -261,6 +262,8 @@ async function decode(s: Session, a: Audio, final: boolean): Promise<void> {
       if (s.active === a && usable && text !== a.text) { a.text = text; out({ ev: "partial", text: joinPieces(s.carry, text), language }); }
     } else if (s.mode === "converse") {
       const ms = Math.round((a.size - a.quiet) / rate * 1000);
+      // How long reading the words took (the journal counts slow ones); information only.
+      const decodeMs = Date.now() - t0;
       if (a.cont) {
         // Not the end of the turn: keep these words, show them, and wait for the rest.
         if (usable) { s.carry = joinPieces(s.carry, text); s.carryMs += ms; s.carryLanguage = language; out({ ev: "partial", text: s.carry, language }); }
@@ -273,14 +276,14 @@ async function decode(s: Session, a: Audio, final: boolean): Promise<void> {
       const wait = Math.max(MIN_HOLD_AFTER_MS, (a.endedAt ?? 0) + s.holdMs - Date.now());
       if (usable && !s.stopping && unfinished(text)) {
         s.carry = all; s.carryMs = total; s.carryLanguage = language;
-        out({ ev: "partial", text: all, language });
+        out({ ev: "partial", text: all, language, held: true, decode_ms: decodeMs });
         clearTimeout(s.holdTimer);
         // Already talking again: those words will carry these. Otherwise wait for the rest of the hold.
         if (!s.active && !s.pending.length) s.holdTimer = setTimeout(() => flush(s), wait);
         return;
       }
       s.carry = ""; s.carryMs = 0;
-      out(all ? { ev: "utterance", text: all, language, ms: total } : { ev: "noise", ms });
+      out(all ? { ev: "utterance", text: all, language, ms: total, decode_ms: decodeMs } : { ev: "noise", ms, decode_ms: decodeMs });
       // New speech can start while the previous decode is still in flight.
       if (s.active || s.pending.length) out({ ev: "speech" });
     } else if (usable) {

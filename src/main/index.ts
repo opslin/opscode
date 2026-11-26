@@ -2,7 +2,7 @@
 // window + IPC wiring, and orderly shutdown of the runtime on quit.
 
 import { app, BrowserWindow, ipcMain, Menu, MenuItem } from "electron";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -12,6 +12,8 @@ import { lockDownPermissions } from "./permissions";
 import { createMainWindow, focusWindow } from "./window";
 import { registerIpc } from "./ipc";
 import { RuntimeSupervisor } from "./runtime";
+import { dailyLog } from "./logfile";
+import { initJournal, jot } from "../runtime/journal";
 import { MainRpcClient } from "./rpcClient";
 import { BrowserHost } from "./browserHost";
 import { rendererBridge } from "./rendererBridge";
@@ -66,23 +68,18 @@ let shuttingDown = false;
 let quitting = false;
 let notch: Notch | null = null;
 
-// The app's own log file (a packaged Windows app has no console): <app data>/logs/opscode.log, 2 MB, one older copy kept.
-let logFile: string | null = null;
+// The app's own log file (a packaged Windows app has no console): <app data>/logs/opscode.log is today's; earlier days are
+// opscode-YYYY-MM-DD.log, kept 14 days (logfile.ts).
+let dayLog: ((line: string) => void) | null = null;
 const fileLog = (line: string): void => {
   if (SMOKE) return;
   try {
-    if (!logFile) {
-      const dir = join(app.getPath("userData"), "logs");
-      mkdirSync(dir, { recursive: true });
-      logFile = join(dir, "opscode.log");
-      try { if (statSync(logFile).size > 2_000_000) renameSync(logFile, `${logFile}.1`); } catch { /* new file */ }
-      appendFileSync(logFile, `\n---- ${new Date().toISOString()} Opscode ${app.getVersion()} ${process.platform} ${process.arch} Electron ${process.versions.electron} ----\n`);
-    }
-    appendFileSync(logFile, `${new Date().toISOString().slice(11, 23)} ${line}\n`);
+    dayLog ??= dailyLog(join(app.getPath("userData"), "logs"), () => `Opscode ${app.getVersion()} ${process.platform} ${process.arch} Electron ${process.versions.electron}`);
+    dayLog(line);
   } catch { /* logging must never break the app */ }
 };
 const log = (line: string): void => { console.log(line); fileLog(line); };
-process.on("uncaughtException", (e) => fileLog(`uncaught: ${e instanceof Error ? e.stack : String(e)}`));
+process.on("uncaughtException", (e) => { fileLog(`uncaught: ${e instanceof Error ? e.stack : String(e)}`); jot({ kind: "crash", where: "window", message: `main process: ${e instanceof Error ? e.message : String(e)}`, ...(e instanceof Error && e.stack ? { stack: e.stack } : {}) }); });
 process.on("unhandledRejection", (e) => fileLog(`unhandled rejection: ${e instanceof Error ? e.stack : String(e)}`));
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -1442,6 +1439,8 @@ if (!app.requestSingleInstanceLock()) {
 
     // Run the runtime with Electron's own binary in Node mode (dev). A packaged
     // build would flip the RunAsNode fuse off and ship a separate node instead.
+    // The journal (self-improve part 1) lives with the runtime's state; the app writes crashes it sees from outside (the runtime died).
+    if (!SMOKE) initJournal(join(app.getPath("userData"), "runtime"), log);
     supervisor = await RuntimeSupervisor.create({
       command: runtimeCommand(),
       args: [join(__dirname, "..", "runtime", "index.js")],

@@ -10,6 +10,7 @@ import { downloadModels } from "../voice/download";
 import { LOCAL_VOICE_ERROR, localVoiceAvailable } from "../voice/localRuntime";
 import { KITTEN_FILES, KITTEN_LANGUAGES, KITTEN_VOICES } from "./kitten";
 import { speakableSentences } from "./speakable";
+import { jot } from "../journal";
 
 const FOLDER = "kitten-tts-2-mini";
 const FIXTURE_FOLDER = "sherpa-onnx-pocket-tts-int8-2026-01-26";
@@ -272,10 +273,11 @@ export class TtsService {
         else this.onWorker(m);
       });
       w.on("error", (error) => { clearTimeout(timer); reject(error); if (this.worker === w) this.killWorker(); });
-      w.on("exit", () => {
+      w.on("exit", (code, signal) => {
         clearTimeout(timer);
         reject(new Error("the voice stopped"));
         if (this.worker !== w) return;
+        jot({ kind: "crash", where: "helper", message: `speech (TTS) helper exited (code ${code}${signal ? `, ${signal}` : ""})` });
         this.worker = null; this.ready = null; this.workerReady = false;
         const s = this.session;
         if (s && !s.stopped) { s.stopped = true; this.emit({ session: s.id, ev: "error", message: "The voice stopped unexpectedly." }); }

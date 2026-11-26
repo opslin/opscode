@@ -25,6 +25,7 @@ import { isAuthError } from "./engines/accounts";
 import { lowDiskCard } from "./disk";
 import { asksIn, missingAsks } from "./asks";
 import { doneCheck } from "./doneCheck";
+import { jot, recallComplaint, repeatOf } from "./journal";
 import { brainFor } from "./brain";
 import { answerMessage, answerText, checkAnswers, parseQuestionBlock, questionSummary, type AskResult } from "./ask";
 
@@ -250,6 +251,11 @@ export interface ToolScope {
 /** Added to a message Auto sends to the strongest model to make a plan (docs/routing-plan.md, R2): what the build steps need to know. */
 export const PLAN_NOTE = "\n\n(When you plan, save it with task_checkpoint and give every step: size = hard, normal or chore; done_when = how to check it; risks = what can go wrong (bad input, empty data, errors, no permission), only those that apply. Keep steps small.)";
 
+/** The built-in agent's last words when it stops at its step limit (agent.ts). */
+const STEP_LIMIT = /_\(Stopped after \d+ steps/;
+/** An approval that waited longer than this is a journal event. */
+const APPROVAL_WAIT_MS = 2 * 60_000;
+
 export class TurnManager {
   private readonly running = new Map<string, Running>(); // by chat
   private readonly known = new Map<string, string>(); // turn -> chat
@@ -357,6 +363,13 @@ export class TurnManager {
     const transcript = this.deps.chats.transcript(chat.id);
     // Spoken lines of voice mode are for the screen only: no engine reads them as history.
     const history = transcript.filter((m) => !m.voice && !m.worker);
+    // Journal: the person said the same thing again (close to one of their last 5 messages, or "again", "phir se", "नहीं"…).
+    if (!opts.event && !chat.chief && !chat.origin && !chat.voice) {
+      try {
+        const rp = repeatOf(text, history.filter((m) => m.role === "user" && !m.event).slice(-5).map((m) => m.text));
+        if (rp) jot({ kind: "repeat", workspace_id: workspaceId, chat_id: chat.id, turn_id: turnId, text, ...rp });
+      } catch { /* the journal never breaks a message */ }
+    }
     transcript.push({ role: "user", text, turn_id: turnId, status: "complete", ...(opts.requestId ? { request_id: opts.requestId, request_hash: requestHash } : {}), ...(opts.event ? { event: true } : {}), ...(attached.length ? { attachments: attached.map((a) => ({ path: a.path, name: a.name, kind: a.kind, ...(a.files !== undefined ? { files: a.files } : {}), ...(a.ref ? { ref: true } : {}) })) } : {}) });
     const reply: ChatMessage = { role: "assistant", text: "", turn_id: turnId, status: "streaming", parts: routePart ? [routePart] : [] };
     transcript.push(reply);
@@ -543,6 +556,8 @@ export class TurnManager {
     const { engine, workspace, chatId, root, running, turnId, text, history, reply, images } = o;
     const asks = o.event || !o.rawText ? [] : asksIn(o.rawText);
     const turnStartedAt = new Date().toISOString();
+    const turnStartedMs = Date.now();
+    const usageAtStart = this.deps.chats.get(chatId)?.usage;
     const signal = running.controller.signal;
     const parts = (reply.parts ??= []);
     let seq = 0;
@@ -585,6 +600,11 @@ export class TurnManager {
       trusted: () => this.trustedChats.has(chatId),
       ...(() => {
         const memory = this.deps.memory?.prompt(workspace.id, text) ?? "";
+        // Journal: how many notes this message was given, and "I told you before" in the person's own words.
+        if (!o.event && !meta?.voice && !chief && o.rawText !== undefined) {
+          const complaint = recallComplaint(o.rawText);
+          jot({ kind: "recall", workspace_id: workspace.id, chat_id: chatId, turn_id: turnId, engine: engine.id, recalled: memory.split("\n").filter((l) => l.startsWith("- ")).length, ...(complaint ? { complaint } : {}) });
+        }
         const given = this.givenNotes.get(chatId) ?? new Set<string>();
         const fresh = memory.split("\n").filter((l) => l.trim() && !given.has(l));
         for (const l of fresh) given.add(l);
@@ -691,7 +711,11 @@ export class TurnManager {
       approve: (callId) =>
         new Promise<boolean>((resolve) => {
           if (signal.aborted) return resolve(false);
+          const askedAt = Date.now();
           running.approvals.set(callId, (allowed, remember) => {
+            // Journal: an approval that waited more than 2 minutes (the work stood still).
+            const waited = Date.now() - askedAt;
+            if (waited > APPROVAL_WAIT_MS) jot({ kind: "worker", what: "approval_wait", workspace_id: workspace.id, chat_id: chatId, turn_id: turnId, engine: engine.id, ms: waited, detail: `${allowed ? "allowed" : "denied"}: ${toolPart(callId)?.summary ?? callId}` });
             if (remember) running.remembered.set(callId, remember);
             const part = toolPart(callId);
             if (part) part.status = allowed ? "running" : "denied";
@@ -821,6 +845,7 @@ export class TurnManager {
         emit("failed", { error: message });
       }
     } finally {
+      this.journalTurn({ workspaceId: workspace.id, chatId, turnId, engineId: engine.id, reply, startedMs: turnStartedMs, usageAtStart, voice: !!meta?.voice });
       this.planSinks.delete(chatId);
       clearInterval(diskTimer);
       if (deviceToken) this.deps.devices?.grants.revoke(deviceToken);
@@ -864,6 +889,7 @@ export class TurnManager {
               tools: parts.filter((p): p is Extract<MessagePart, { kind: "tool" }> => p.kind === "tool").map((p) => ({ tool: p.tool, summary: p.summary })),
               reply: reply.text, ...(l.plan?.steps?.length ? { plan: l.plan.steps } : {}),
             });
+            jot({ kind: "proof", workspace_id: workspace.id, chat_id: chatId, turn_id: turnId, engine: engine.id, fails: items.filter((x) => x.level === "fail").map((x) => x.code ?? x.text), warns: items.filter((x) => x.level === "warn").map((x) => x.code ?? x.text) });
             if (items.length) {
               const part: Extract<MessagePart, { kind: "check" }> = { kind: "check", items };
               const at = parts.findIndex((p) => p.kind === "check");
@@ -899,6 +925,25 @@ export class TurnManager {
         } catch (e) { this.deps.log(`auto-switch failed: ${String(e)}`); }
       }
     }
+  }
+
+  /** Journal: one line per ended turn (how it ended, how long, engine, model, tokens). Never throws. */
+  private journalTurn(o: { workspaceId: string; chatId: string; turnId: string; engineId: string; reply: ChatMessage; startedMs: number; usageAtStart?: import("../shared/protocol").ChatUsage; voice: boolean }): void {
+    try {
+      const chat = this.deps.chats.get(o.chatId);
+      const st = o.reply.status === "complete" || o.reply.status === "interrupted" ? o.reply.status : "failed";
+      const status = st === "complete" && STEP_LIMIT.test(o.reply.text.slice(-300)) ? "step_limit" : st;
+      // Claude Code and Codex report usage for the whole session: this turn's share is the difference (a fresh session starts again at 0).
+      const u = chat?.usage;
+      let tokens: { tokens_in?: number; tokens_out?: number } = {};
+      if (u && (o.engineId === "claude-code" || o.engineId === "codex") && u.reported_at && u.reported_at >= new Date(o.startedMs).toISOString()) {
+        const a = o.usageAtStart;
+        const din = u.input_tokens + u.cached_tokens - (a ? a.input_tokens + a.cached_tokens : 0);
+        const dout = u.output_tokens - (a?.output_tokens ?? 0);
+        tokens = din >= 0 && dout >= 0 ? { tokens_in: din, tokens_out: dout } : { tokens_in: u.input_tokens + u.cached_tokens, tokens_out: u.output_tokens };
+      }
+      jot({ kind: "turn", workspace_id: o.workspaceId, chat_id: o.chatId, turn_id: o.turnId, engine: o.engineId, ...(chat?.model ? { model: chat.model } : {}), status, ms: Date.now() - o.startedMs, ...tokens, ...(o.reply.error ? { error: o.reply.error } : {}), ...(o.voice ? { voice: true } : {}) });
+    } catch { /* the journal never breaks a turn */ }
   }
 
   /**

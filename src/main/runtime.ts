@@ -8,6 +8,7 @@ import { randomBytes } from "node:crypto";
 import { createServer } from "node:net";
 import type { Writable } from "node:stream";
 import { READY_LINE, SESSION_PATH, type Bootstrap } from "../shared/protocol";
+import { jot } from "../runtime/journal";
 
 const HOST = "127.0.0.1";
 const WINDOWS = process.platform === "win32";
@@ -160,6 +161,7 @@ export class RuntimeSupervisor {
       return;
     }
     this.options.log(`runtime: exited unexpectedly code=${code} signal=${signal}`);
+    jot({ kind: "crash", where: "runtime", message: `runtime process exited unexpectedly (code ${code}${signal ? `, ${signal}` : ""})` });
 
     const now = Date.now();
     this.crashes = this.crashes.filter((t) => now - t < 60_000);

@@ -3,6 +3,7 @@
 // WebSocket session (RPC).
 
 import { connectRuntime } from "./rpc.js";
+import { reportWindowErrors } from "./errorreport.js";
 import { h } from "./dom.js";
 import { icon } from "./icons.js";
 import { state, subscribe, notify, activeWorkspace, writePref, toast, nav } from "./store.js";
@@ -719,6 +720,7 @@ if (endpoint) {
   });
   state.client = client;
   window.__opscodeRpc = client; // read by the smoke check
+  reportWindowErrors(() => (state.conn === "ready" ? client : null));
   client.on("settings.changed", ({ settings }) => applySettings(settings));
   client.on("plugin.changed", ({ plugins, marketplaces }) => setPlugins(plugins, marketplaces));
   client.on("skill.changed", () => void refreshSkills());

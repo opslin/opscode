@@ -62,6 +62,7 @@ import { AutoSwitch } from "./autoswitch";
 import { VoiceService } from "./voice";
 import { TtsService } from "./tts";
 import { VoiceAgentService } from "./voiceagent";
+import { initJournal, jot } from "./journal";
 
 process.title = "opscode-runtime";
 
@@ -104,8 +105,14 @@ function readBootstrap(): Promise<Bootstrap> {
   });
 }
 
+// Journal: a crash is recorded before the process goes. A monitor only watches: the runtime still exits as before.
+process.on("uncaughtExceptionMonitor", (err, origin) => {
+  jot({ kind: "crash", where: "runtime", message: `${origin}: ${err instanceof Error ? err.message : String(err)}`, ...(err instanceof Error && err.stack ? { stack: err.stack } : {}) });
+});
+
 async function main(): Promise<void> {
   const boot = await readBootstrap();
+  initJournal(boot.stateDir, log);
   const settings = new SettingsStore(boot.stateDir); // creates the 0700 state dir
   const workspaces = new WorkspaceStore(boot.stateDir);
   const providers = new ProviderStore(boot.stateDir);
@@ -464,6 +471,7 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
+  jot({ kind: "crash", where: "runtime", message: `fatal: ${err instanceof Error ? err.message : String(err)}`, ...(err instanceof Error && err.stack ? { stack: err.stack } : {}) });
   process.stderr.write(`[runtime] fatal: ${err instanceof Error ? err.message : String(err)}\n`);
   process.exit(1);
 });

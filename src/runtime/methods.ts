@@ -68,6 +68,7 @@ import { TEMPLATES } from "./automations/templates";
 import { NAME as AUTO_NAME } from "./automations/spec";
 import type { TurnManager } from "./turns";
 import type { WorkspaceStore } from "./workspaces";
+import { jotWindowError } from "./journal";
 
 export { RpcFailure };
 export type { AnyMethod, CallContext } from "./rpc";
@@ -385,6 +386,8 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
   // Local microphone transcription. Events come as `voice.event` { session, ev, ... }.
   def("voice.status", method(true, object({}), () => deps.voice.status()));
   def("voice.install", method(true, object({}), () => {
+  // A window error, for the journal (self-improve part 1). Throttled in the runtime too; nothing is shown.
+  def("journal.window_error", method(true, object({ message: str({ min: 1, max: 1000 }), stack: optional(str({ max: 4000 })) }), (p) => ({ recorded: jotWindowError(p.message, p.stack) })));
     try { return deps.voice.install(); } catch (e) { throw fail.conflict(e instanceof Error ? e.message : String(e)); }
   }));
   def("voice.remove", method(true, object({}), () => {
