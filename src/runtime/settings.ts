@@ -69,6 +69,15 @@ export function validateSettingsPatch(input: unknown): Result<Partial<Settings>>
         if (typeof value !== "string" || !/^(auto|[a-z]{2,3}(-[A-Za-z0-9]{2,8})*)$/.test(value)) return err('voice_locale must be "auto" or a language like en-IN');
         out.voice_locale = value;
         break;
+      case "voice_background":
+      case "voice_only_me":
+        if (typeof value !== "boolean") return err(`${key} must be a boolean`);
+        out[key] = value;
+        break;
+      case "voice_strictness":
+        if (value !== "loose" && value !== "normal" && value !== "strict") return err("voice_strictness must be loose, normal or strict");
+        out.voice_strictness = value;
+        break;
       case "tts_locale":
         if (typeof value !== "string" || (value !== "auto" && !KITTEN_LANGUAGES.includes(value))) return err("Choose a supported speech output language");
         out.tts_locale = value;

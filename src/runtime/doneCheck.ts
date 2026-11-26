@@ -6,7 +6,9 @@ import { execFile } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-export interface CheckItem { level: "fail" | "warn"; text: string }
+/** code: what kind of finding it is, so callers decide on the kind and not on the wording (Opscode's voice agent pushes on some of them). */
+export type CheckCode = "still_failing" | "ui_unseen" | "apk_no_env" | "claimed_untested" | "tests_not_run" | "no_tests" | "swallowed_error" | "removed_export" | "plan_risk";
+export interface CheckItem { level: "fail" | "warn"; text: string; code?: CheckCode }
 
 export interface DoneInput {
   /** When this reply's turn started (ISO). */
@@ -154,12 +156,12 @@ export async function doneCheck(i: DoneInput): Promise<CheckItem[]> {
   const mine = <T extends { at: string }>(x: T[]): T[] => x.filter((y) => y.at >= since);
 
   // 1. Still failing.
-  for (const e of i.openErrors.slice(0, 3)) out.push({ level: "fail", text: `Still failing: \`${e.cmd.slice(0, 140)}\`${e.exit !== null ? ` (exit ${e.exit})` : ""}. ${e.tail.split("\n").filter(Boolean).slice(-1)[0]?.slice(0, 160) ?? ""}`.trim() });
+  for (const e of i.openErrors.slice(0, 3)) out.push({ level: "fail", text: `Still failing: \`${e.cmd.slice(0, 140)}\`${e.exit !== null ? ` (exit ${e.exit})` : ""}. ${e.tail.split("\n").filter(Boolean).slice(-1)[0]?.slice(0, 160) ?? ""}`.trim(), code: "still_failing" });
 
   // 2. A screen file changed and nothing ran or looked at the app.
   const ui = mine(i.changed).map((c) => c.path).filter((p) => UI_FILE.test(p) && UI_DIR.test(p.replace(/\\/g, "/")) && !TEST_FILE.test(p));
   const seen = i.tools.some((t) => SEEN.test(`${t.tool} ${t.summary}`)) || mine(i.commands).some((c) => SEEN.test(c.cmd));
-  if (ui.length && !seen) out.push({ level: "warn", text: `Screen files changed (${ui.slice(0, 3).map((p) => p.split("/").pop()).join(", ")}${ui.length > 3 ? ", ..." : ""}) but the app was not run or looked at in this reply: no screenshot, simulator, browser or dev server.` });
+  if (ui.length && !seen) out.push({ level: "warn", text: `Screen files changed (${ui.slice(0, 3).map((p) => p.split("/").pop()).join(", ")}${ui.length > 3 ? ", ..." : ""}) but the app was not run or looked at in this reply: no screenshot, simulator, browser or dev server.`, code: "ui_unseen" });
 
   // 3. An APK without its .env.
   for (const apk of recentBuilds(i.root, Date.parse(since) - 60_000)) {
@@ -170,13 +172,13 @@ export async function doneCheck(i: DoneInput): Promise<CheckItem[]> {
     const names = await listZip(apk);
     if (!names) continue;
     if (!names.some((n) => /(^|\/)flutter_assets\/\.env$/.test(n) || /(^|\/)assets\/\.env$/.test(n))) {
-      out.push({ level: "fail", text: `${apk.split("/").slice(-1)[0]} was built, but the app uses flutter_dotenv and the file has no .env inside: it would open to a black screen. Add .env to the assets in pubspec.yaml and build again.` });
+      out.push({ level: "fail", text: `${apk.split("/").slice(-1)[0]} was built, but the app uses flutter_dotenv and the file has no .env inside: it would open to a black screen. Add .env to the assets in pubspec.yaml and build again.`, code: "apk_no_env" });
     }
   }
 
   // 4. Says tested, ran nothing.
   const ranNow = i.tools.some((t) => RAN.test(`${t.tool} ${t.summary}`)) || mine(i.commands).some((c) => RAN.test(c.cmd));
-  if (mine(i.changed).length && CLAIM.test(i.reply) && !NOT_TESTED.test(i.reply) && !ranNow) out.push({ level: "warn", text: "The reply says it was tested or verified, but no test, build or run command ran in this reply." });
+  if (mine(i.changed).length && CLAIM.test(i.reply) && !NOT_TESTED.test(i.reply) && !ranNow) out.push({ level: "warn", text: "The reply says it was tested or verified, but no test, build or run command ran in this reply.", code: "claimed_untested" });
   // 5. Code changed, nothing ran the tests after the last edit.
   const code = mine(i.changed).filter((c) => CODE_FILE.test(c.path) && !TEST_FILE.test(c.path));
   if (code.length) {
@@ -184,8 +186,8 @@ export async function doneCheck(i: DoneInput): Promise<CheckItem[]> {
     const testedAfter = mine(i.commands).some((c) => TEST_RUN.test(c.cmd) && c.at >= lastEdit);
     const wroteTests = mine(i.changed).some((c) => TEST_FILE.test(c.path));
     if (!testedAfter) {
-      if (hasTests(i.root)) out.push({ level: "fail", text: `Code changed (${code.slice(0, 3).map((c) => c.path.split("/").pop()).join(", ")}${code.length > 3 ? ", ..." : ""}) but this project's tests did not run after the last edit. Run them, so nothing existing is broken.` });
-      else if (!wroteTests && !seen && !ranNow && !out.some((x) => x.level === "warn") && !NOT_TESTED.test(i.reply)) out.push({ level: "warn", text: `Code changed (${code.slice(0, 3).map((c) => c.path.split("/").pop()).join(", ")}${code.length > 3 ? ", ..." : ""}) and no test was added or run. Bad input, empty data and error cases are untested.` });
+      if (hasTests(i.root)) out.push({ level: "fail", text: `Code changed (${code.slice(0, 3).map((c) => c.path.split("/").pop()).join(", ")}${code.length > 3 ? ", ..." : ""}) but this project's tests did not run after the last edit. Run them, so nothing existing is broken.`, code: "tests_not_run" });
+      else if (!wroteTests && !seen && !ranNow && !out.some((x) => x.level === "warn") && !NOT_TESTED.test(i.reply)) out.push({ level: "warn", text: `Code changed (${code.slice(0, 3).map((c) => c.path.split("/").pop()).join(", ")}${code.length > 3 ? ", ..." : ""}) and no test was added or run. Bad input, empty data and error cases are untested.`, code: "no_tests" });
     }
   }
 
@@ -194,10 +196,10 @@ export async function doneCheck(i: DoneInput): Promise<CheckItem[]> {
     const ch = await changeOf(i.root, c.path);
     if (!ch) continue;
     const sw = swallowed(ch.added);
-    if (sw.length) out.push({ level: "warn", text: `An error is swallowed in ${c.path} (\`${sw[0]}\`). Handle it, or say why it is safe to ignore (a comment inside the catch).` });
+    if (sw.length) out.push({ level: "warn", text: `An error is swallowed in ${c.path} (\`${sw[0]}\`). Handle it, or say why it is safe to ignore (a comment inside the catch).`, code: "swallowed_error" });
     for (const name of removedExports(ch.added, ch.removed).slice(0, 3)) {
       const other = usedElsewhere(i.root, name, c.path);
-      if (other) out.push({ level: "warn", text: `\`${name}\` was removed or renamed in ${c.path}, but ${other} still uses it. This may break existing code.` });
+      if (other) out.push({ level: "warn", text: `\`${name}\` was removed or renamed in ${c.path}, but ${other} still uses it. This may break existing code.`, code: "removed_export" });
     }
   }
   // 7. The plan said what can go wrong in the step being built, and nothing tested those cases.
@@ -207,7 +209,7 @@ export async function doneCheck(i: DoneInput): Promise<CheckItem[]> {
       let evidence = mine(i.commands).map((c) => c.cmd).join("\n");
       for (const c of mine(i.changed).filter((x) => TEST_FILE.test(x.path)).slice(0, 8)) { try { evidence += "\n" + readFileSync(join(i.root, c.path), "utf8").slice(0, 60_000); } catch { /* gone */ } }
       const missing = untestedRisks(step.risks, evidence);
-      if (missing.length) out.push({ level: "warn", text: `The plan listed what can go wrong in "${step.step.slice(0, 60)}", but no test or command shows these were tried: ${missing.slice(0, 3).join("; ")}.` });
+      if (missing.length) out.push({ level: "warn", text: `The plan listed what can go wrong in "${step.step.slice(0, 60)}", but no test or command shows these were tried: ${missing.slice(0, 3).join("; ")}.`, code: "plan_risk" });
     }
   }
   // Failures first, and few: a long card is not read.

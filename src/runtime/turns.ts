@@ -8,7 +8,7 @@
 // tested now. Transcripts are in memory only for this phase.
 
 import { createHash, randomUUID } from "node:crypto";
-import { LIMITS, isAgentEngine, type AgentEngineId, type ApprovalChoice, type AskAnswer, type AskQuestion, type ChatMessage, type ChatMeta, type PermissionMode, type MessagePart, type RpcNotification, type TurnEvent, type TurnEventType, type Workspace } from "../shared/protocol";
+import { isAgentEngine, type AgentEngineId, type ApprovalChoice, type AskAnswer, type AskQuestion, type ChatMessage, type ChatMeta, type PermissionMode, type MessagePart, type RpcNotification, type TurnEvent, type TurnEventType, type Workspace } from "../shared/protocol";
 import { fail } from "./rpc";
 import type { Tool } from "./agent/tools";
 import { attachedNote, resolveAttached } from "./attachments";
@@ -355,12 +355,14 @@ export class TurnManager {
     const controller = new AbortController();
     const attached = opts.attachments?.length ? resolveAttached(root, opts.attachments) : [];
     const transcript = this.deps.chats.transcript(chat.id);
-    const history = transcript.slice();
+    // Spoken lines of voice mode are for the screen only: no engine reads them as history.
+    const history = transcript.filter((m) => !m.voice && !m.worker);
     transcript.push({ role: "user", text, turn_id: turnId, status: "complete", ...(opts.requestId ? { request_id: opts.requestId, request_hash: requestHash } : {}), ...(opts.event ? { event: true } : {}), ...(attached.length ? { attachments: attached.map((a) => ({ path: a.path, name: a.name, kind: a.kind, ...(a.files !== undefined ? { files: a.files } : {}), ...(a.ref ? { ref: true } : {}) })) } : {}) });
     const reply: ChatMessage = { role: "assistant", text: "", turn_id: turnId, status: "streaming", parts: routePart ? [routePart] : [] };
     transcript.push(reply);
-    if (transcript.length > LIMITS.TURN_HISTORY_MAX_MESSAGES) {
-      transcript.splice(0, transcript.length - LIMITS.TURN_HISTORY_MAX_MESSAGES);
+    const keep = this.deps.chats.historyMax(chat.id);
+    if (transcript.length > keep) {
+      transcript.splice(0, transcript.length - keep);
     }
     this.deps.chats.touch(chat.id, opts.event ? undefined : text);
     if (!opts.event) this.autoContinues.delete(chat.id);
@@ -1010,12 +1012,12 @@ export class TurnManager {
     const auto = chat.auto!;
     const l = this.deps.ledger?.get(chat.id);
     const transcript = this.deps.chats.transcript(chat.id);
-    const lastReply = [...transcript].reverse().find((m) => m.role === "assistant" && m.status !== "streaming");
+    const lastReply = [...transcript].reverse().find((m) => m.role === "assistant" && m.status !== "streaming" && !m.voice && !m.worker);
     const lastCheckRed = !!lastReply?.parts?.some((p) => p.kind === "check" && p.items.some((x) => x.level === "fail"));
     const lastTier: RouteTier = auto.last_tier ?? tierOfModel(chat.engine, chat.model, chat.effort, auto.level);
     const d = decide({
       text, ...(steps?.length ? { forceStep: steps[0]! } : {}), ...(l?.plan?.steps?.length ? { plan: l.plan.steps } : {}), openErrors: l?.open_errors.length ?? 0, lastCheckRed, lastTier,
-      hasHistory: transcript.some((m) => m.role === "assistant" && m.status === "complete"),
+      hasHistory: transcript.some((m) => m.role === "assistant" && m.status === "complete" && !m.voice && !m.worker),
     });
     const from = { engine: chat.engine, ...(chat.model ? { model: chat.model } : {}) };
     const base = { kind: "route" as const, role: d.role, tier: d.tier, reasons: d.reasons };

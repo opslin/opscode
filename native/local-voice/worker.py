@@ -28,22 +28,104 @@ class Whisper:
             temperature_inc=0.0, context_params={"use_gpu": sys.platform == "darwin" and os.environ.get("OPSCODE_WHISPER_CPU") != "1"},
         )
 
+    # A short Hindi line in front of the hint. On a one-word reply ("हाँ") Whisper has little sound to go on, and a hint of
+    # English project names alone pushes it into English letters.
+    HINDI_ANCHOR = "हाँ हाँ, ठीक है, कर दो। नहीं, रुको। Settings page में dark mode का button add कर दो। "
+    utterance_language = None
+
+    @staticmethod
+    def devanagari(text):
+        letters = [c for c in text if c.isalpha()]
+        return sum("\u0900" <= c <= "\u097f" for c in letters) / len(letters) if letters else 0.0
+
+    @staticmethod
+    def looping(text):
+        words = text.lower().split()
+        if len(words) >= 4 and any(words[i] == words[i + 1] == words[i + 2] == words[i + 3] for i in range(len(words) - 3)):
+            return True
+        return len(words) >= 10 and len(set(words)) / len(words) < 0.35
+
+    # Whisper always encodes a 30 s window, so a 2 s sentence costs as much as a 30 s one (about 1.3 s here). Encoding only the
+    # part that holds sound is proportionally cheaper. OPSCODE_WHISPER_CTX=0 turns it off (full window).
+    CTX_MARGIN = int(os.environ.get("OPSCODE_WHISPER_MARGIN", "200"))
+    CTX_FLOOR = int(os.environ.get("OPSCODE_WHISPER_FLOOR", "1000"))
+    CTX_ON = os.environ.get("OPSCODE_WHISPER_CTX", "1") != "0"
+
+    def window_for(self, samples):
+        if not self.CTX_ON:
+            return 0
+        # 50 encoder positions per second; a margin and a floor keep short clips from being squeezed.
+        need = int(len(samples) / 16000 * 50) + self.CTX_MARGIN
+        need = max(self.CTX_FLOOR, (need + 63) // 64 * 64)
+        return 0 if need >= 1500 else need
+
+    def transcribe(self, samples, language, req, window=None):
+        if window is None:
+            window = self.window_for(samples)
+        hint = req.get("prompt") or ""
+        prompt = self.HINDI_ANCHOR + hint if language == "hi" else hint
+        segments = self.model.transcribe(
+            samples, language=language, initial_prompt=prompt, suppress_blank=True, extract_probability=True, audio_ctx=window,
+        )
+        kept = [seg for seg in segments if seg.probability >= 0.18]
+        text = " ".join(seg.text.strip() for seg in kept).strip()
+        score = sum(seg.probability for seg in kept) / len(kept) if kept else 0.0
+        return text, score
+
+    def languages(self, req):
+        asked = req.get("languages")
+        if not asked and req.get("language") not in (None, "auto"):
+            asked = [req["language"]]
+        return [l for l in (asked or ["en", "hi"]) if isinstance(l, str)] or ["en", "hi"]
+
+    def read(self, samples, language, req):
+        """One decode as (language label, score, text), or None when it is empty or only a loop."""
+        text, score = self.transcribe(samples, language, req)
+        if not text or self.looping(text):
+            return None
+        # "Hindi" written in English letters is only English that was decoded the wrong way.
+        if language == "hi" and self.devanagari(text) < 0.1:
+            return ("en", score, text, False)
+        return (language, score, text, True)
+
+    @staticmethod
+    def sure(found):
+        # Devanagari at this confidence is Hindi for certain. English letters need more, because a decode in the
+        # wrong language can still be confident.
+        return found[3] and found[1] >= 0.85 or found[0] == "en" and found[1] >= 0.9
+
     def run(self, req):
         import numpy as np
 
         samples = np.frombuffer(base64.b64decode(req["pcm"]), dtype="<i2").astype(np.float32) / 32768.0
+        allowed = self.languages(req)
         if len(samples) < 1600:
-            return {"text": "", "language": req["language"]}
-        language = "" if req["language"] == "auto" else req["language"]
-        segments = self.model.transcribe(
-            samples, language=language, initial_prompt=req.get("prompt") or "",
-            suppress_blank=True, extract_probability=True,
-            audio_ctx=min(1500, max(512, (len(samples) + 319) // 320 + 64)) if req.get("partial") else 0,
-        )
-        text = " ".join(seg.text.strip() for seg in segments if seg.probability >= 0.18).strip()
-        lang = self.bindings.whisper_full_lang_id(self.model._ctx)
-        language = self.bindings.whisper_lang_str(lang) if lang >= 0 else req["language"]
-        return {"text": text, "language": language}
+            return {"text": "", "language": allowed[0]}
+        # The recorder trims the silence around speech. Whisper misreads short words with none on either side.
+        samples = np.concatenate([np.zeros(6400, np.float32), samples, np.zeros(9600, np.float32)])
+        partial = bool(req.get("partial"))
+        if not partial:
+            self.utterance_language = None
+        # The language detector costs as much as a whole decode and cannot tell a one-word Hindi reply ("हाँ") from
+        # English, so it is not used. Hindi decodes first: when it is confident the sentence is done, otherwise English
+        # decodes too and the more confident reading wins.
+        order = sorted(allowed, key=lambda l: l != "hi")
+        if partial and self.utterance_language in order:
+            order = [self.utterance_language]
+        best = None
+        for language in order:
+            found = self.read(samples, language, req)
+            if found is None:
+                continue
+            if best is None or (found[3], found[1]) > (best[3], best[1]):
+                best = found
+            if self.sure(found):
+                break
+        if best is None:
+            return {"text": "", "language": allowed[0]}
+        if partial and self.utterance_language is None and len(allowed) > 1:
+            self.utterance_language = best[0] if best[0] in allowed else None
+        return {"text": best[2], "language": best[0]}
 
 
 def kitten_frontend(model, directory):

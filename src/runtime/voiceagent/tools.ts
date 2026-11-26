@@ -7,7 +7,7 @@ import { listDir, readFile } from "../files";
 
 /** What the tools need from the service (kept narrow so the tools can be tested alone). */
 /** How a new worker is set up: which project it works in and what it runs on (all optional: the defaults). */
-export interface WorkerSpec { project?: string; engine?: string; model?: string; effort?: string }
+export interface WorkerSpec { project?: string; engine?: string; model?: string; effort?: string; /** Start it even though a worker already has similar work. */ separate?: boolean; /** A worker that may only read: it inspects and reports, it changes nothing. */ readonly?: boolean }
 
 export interface WorkerApi {
   root: string;
@@ -32,6 +32,12 @@ export interface WorkerApi {
   workApprove(callId: string, allow: boolean): string;
   /** Self-approval on/off: on = workers' routine requests are answered by Opscode; only high-risk ones reach the person. */
   workTrust(on: boolean): string;
+  /** Takes one research look from this brief's budget; a sentence to give back instead of looking when the budget is gone. */
+  budget?(): string | undefined;
+  /** The last workers of a project and what is saved about it. */
+  projectHistory?(project: string | undefined, count: number): string;
+  /** Saves the project / database summary as a note. */
+  projectSummarySave?(project: string | undefined, text: string): string;
   /** For the window's animation: the agent looked at a file / used the browser. */
   peeked?(path: string): void;
   browsed?(tool: string): void;
@@ -62,13 +68,15 @@ export function voiceTools(api: WorkerApi): Tool[] {
 
   return [
     tool("work_start",
-      "Start a NEW worker on a new piece of work, in its own fresh chat, with a complete brief. The worker cannot hear the conversation: the brief is everything it knows (sections Goal, Context, Where to start, Constraints, Done when, Report). Several workers can run at once (up to 4) for independent pieces. For more on work a worker already has, use work_tell instead.",
+      "Start a NEW worker on a new piece of work, in its own fresh chat, with a complete brief. The worker cannot hear the conversation: the brief is everything it knows (short; sections Goal, Where, Constraints, Done when, Report; real file names you verified, and an end-to-end Done when). Several workers can run at once (up to 4) for independent pieces. For more on work a worker already has, use work_tell instead.",
       {
         brief: s("The whole brief, written for a colleague who was not in the conversation."), title: s("Two to five words naming the work."),
         project: s("Which project it works in (a name or id from projects_list). Leave out for the current project."),
         engine: s("What it runs on when the person chose: claude-code, codex, antigravity, qoder or api (see models_list). Leave out for the default."),
         model: s("A model id from models_list for that engine, when the person chose one."),
         effort: s("low, medium, high, xhigh or max, when the person chose one."),
+        separate: { type: "boolean", description: "True only when the person clearly asked for a second, separate worker although one already has similar work." },
+        readonly: { type: "boolean", description: "True for a worker that only inspects and reports (for example to write the project summary): it cannot edit files or run risky commands." },
       },
       ["brief"],
       (i) => `Brief the worker: ${clip(String(i.title ?? i.brief ?? ""), 60)}${typeof i.project === "string" && i.project ? ` in ${clip(i.project, 30)}` : ""}`,
@@ -78,6 +86,8 @@ export function voiceTools(api: WorkerApi): Tool[] {
         const opt = (v: unknown, n: number): string | undefined => (typeof v === "string" && v.trim() ? v.trim().slice(0, n) : undefined);
         const spec: WorkerSpec = {};
         for (const [k, n] of [["project", 200], ["engine", 40], ["model", 120], ["effort", 20]] as const) { const v = opt(i[k], n); if (v) spec[k] = v; }
+        if (i.separate === true) spec.separate = true;
+        if (i.readonly === true) spec.readonly = true;
         return ok(api.workStart(brief, typeof i.title === "string" ? i.title : undefined, spec));
       }),
 
@@ -121,11 +131,13 @@ export function voiceTools(api: WorkerApi): Tool[] {
       }),
 
     tool("peek",
-      "A quick look at a project, read-only: a folder (its entries) or the start of a file (about 3000 characters). For writing a better brief, not for investigating.",
+      "A quick look at a project, read-only: a folder (its entries) or the start of a file (about 3000 characters). Use it to see what a folder holds; to find code use code_find. Counts toward your research limit.",
       { path: s("A path inside the project, relative to its root. Empty = the root."), project: s("Which project (a name or id from projects_list). Leave out for the current project.") },
       [],
       (i) => `Peek: ${typeof i.project === "string" && i.project ? `${clip(i.project, 30)}/` : ""}${String(i.path ?? "") || "."}`,
       (i) => {
+        const no = api.budget?.();
+        if (no) return ok(no);
         const rel = typeof i.path === "string" ? i.path.trim().replace(/^\/+/, "") : "";
         const root = typeof i.project === "string" && i.project.trim() && api.projectRoot ? api.projectRoot(i.project.trim()) : api.root;
         api.peeked?.(rel);
@@ -139,6 +151,18 @@ export function voiceTools(api: WorkerApi): Tool[] {
         if (f.encoding !== "utf8") return ok("A binary file; nothing to read.");
         return ok(f.content + (f.truncated ? "\n…(file continues)" : ""));
       }),
+
+    // ---- project memory (only when the service offers it) ----
+    ...(api.projectHistory ? [tool("project_history",
+      "What the last workers of a project did (their goal, the end of their report, files changed, commands that still fail) plus what Opscode has saved about the project: notes and a project / database summary. Call it FIRST when the person asks for work in a project, before you look at code, so you build on what is known. It says so when no summary exists.",
+      { project: s("Which project (a name or id from projects_list). Leave out for the current project."), count: { type: "number", description: "How many workers back (default 5, at most 8)." } }, [],
+      (i) => `Project history${typeof i.project === "string" && i.project ? `: ${clip(i.project, 30)}` : ""}`,
+      (i) => ok(api.projectHistory!(typeof i.project === "string" && i.project.trim() ? i.project.trim() : undefined, typeof i.count === "number" ? i.count : 5)))] : []),
+    ...(api.projectSummarySave ? [tool("project_summary_save",
+      "Save a short project / database summary (what the apps are, where the main screens, models and API live, how to run and test, known traps) so the next brief starts from it. Only text that a worker reported or you checked yourself; at most about 1500 characters. Replaces the earlier summary.",
+      { project: s("Which project. Leave out for the current project."), text: s("The summary, short and factual: real folder and file names.") }, ["text"],
+      (i) => `Save the project summary${typeof i.project === "string" && i.project ? ` of ${clip(i.project, 30)}` : ""}`,
+      (i) => ok(api.projectSummarySave!(typeof i.project === "string" && i.project.trim() ? i.project.trim() : undefined, need(i.text, "text", 1900))))] : []),
 
     // ---- projects, folders and models (only when the service offers them) ----
     ...(api.projectsList ? [tool("projects_list",

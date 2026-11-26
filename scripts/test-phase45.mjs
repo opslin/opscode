@@ -107,7 +107,7 @@ const server = createServer((req, res) => {
       if (lastText.includes("<heard>tell me a long story")) { slowBrain = true; return reply(text("Once upon a time there was a SLOW dragon. It lived in a cave by the sea. Every morning it counted its gold twice. Then it went back to sleep.")); }
       if (lastText.includes("<heard>stop talking")) return reply(text("Sure."));
       if (lastText.includes("<heard>what is the plan")) return reply(text("The plan is to add the switch and then run the tests carefully."));
-      if (lastText.includes("<heard>नमस्ते, आप कैसे हैं?</heard>") && lastText.includes("Reply in Hindi, using its native script.") && !b.system.includes("English only")) {
+      if (lastText.includes("<heard>नमस्ते, आप कैसे हैं?</heard>") && lastText.includes("Reply in Hindi, in Devanagari.") && !b.system.includes("English only")) {
         return reply(text("नमस्ते। मैं आपकी मदद के लिए तैयार हूँ।"));
       }
       if (lastText.includes("<heard>")) return reply(text("Got it."));
@@ -166,7 +166,8 @@ try {
   t.check("an unknown engine is refused", /Pick a model/.test(bad.error?.message ?? ""), bad.error?.message);
   const started = await ok("voiceagent.start", { workspace_id: wid, brain: { engine: "api" }, worker: { engine: "api", mode: "supervised" } });
   const S = started.session;
-  t.check("start gives a session; no worker chat yet", !!S && started.chat_id === null);
+  const rec = started.chat_id;
+  t.check("start gives a session and a saved voice chat (listed, marked); no worker chat yet", !!S && !!rec && (await ok("chat.list", {})).chats.some((c) => c.id === rec && c.voice_record));
   const conv = await waitFor(() => cmds().find((c) => c.cmd === "converse"));
   t.check("the helper is asked for a conversation with the project's names and the pause setting", conv && conv.words.includes("Shopkart") && conv.words.includes("src") && conv.end_ms === 1100, JSON.stringify(conv));
   t.check("it reports ready and listening", !!(await waitFor(() => ev("ready", S)[0])) && ev("state", S).some((e) => e.state === "listening"));
@@ -178,12 +179,12 @@ try {
   // ---- the first thing you say: heard -> brief -> worker --------------------------------------------------------------
   await ok("voiceagent.audio", { session: S, pcm: b64("SAY:please add dark mode to the settings") });
   t.check("speech is shown as it comes (hearing, partial words, then what was heard)", !!(await waitFor(() => ev("heard", S)[0])) && ev("state", S).some((e) => e.state === "hearing") && ev("partial", S).length >= 4 && ev("heard", S)[0].text === "please add dark mode to the settings");
-  t.check("it thinks, then the worker chat appears (bind) with the brief's title", !!(await waitFor(() => ev("bind", S)[0])), JSON.stringify(ev("bind", S)));
-  const wchat = ev("bind", S)[0].chat_id;
-  t.check("front agent request: its prompt (briefing rules), its fourteen tools, the worker line and what was heard", (() => {
+  t.check("it thinks, then the worker starts in its own chat (the window stays on the saved voice chat: no bind)", !!(await waitFor(() => ev("worker", S).find((w) => w.id === "w1" && w.chat_id !== rec))) && ev("bind", S).length === 0, JSON.stringify(ev("bind", S)));
+  const wchat = ev("worker", S).find((w) => w.id === "w1").chat_id;
+  t.check("front agent request: its prompt (briefing rules), its nineteen tools, the worker line and what was heard", (() => {
     const r = brainReqs[0]; if (!r) return false;
     const names = (r.body.tools ?? []).map((x) => x.name).filter((n) => !n.startsWith("computer_")).sort().join(",");
-    return r.body.system.includes("HOW TO WRITE A BRIEF") && r.body.system.includes("Shopkart") && names === "folder_find,folder_look,models_list,peek,project_add,project_find,projects_list,work_approve,work_start,work_status,work_stop,work_tell,work_trust,workers_show" && r.lastText.includes("<workers>none yet") && r.lastText.includes("<heard>please add dark mode to the settings</heard>");
+    return r.body.system.includes("HOW TO WRITE A BRIEF") && r.body.system.includes("Shopkart") && names === "code_find,code_outline,code_read,folder_find,folder_look,models_list,peek,project_add,project_find,project_history,project_summary_save,projects_list,work_approve,work_start,work_status,work_stop,work_tell,work_trust,workers_show" && r.lastText.includes("<workers>none yet") && r.lastText.includes("<heard>please add dark mode to the settings</heard>");
   })(), JSON.stringify(brainReqs[0]?.lastText));
   t.check("the worker received the brief, word for word", !!(await waitFor(() => workerReqs[0])) && flat(workerReqs[0].body.messages[0].content).includes("Goal: Add a dark mode switch to the settings page") && flat(workerReqs[0].body.messages[0].content).includes("Do not touch the login page"), JSON.stringify(workerReqs[0]?.lastText?.slice(0, 120)));
   const chats = (await ok("chat.list", {})).chats;
@@ -308,7 +309,7 @@ try {
 
   // ---- end -----------------------------------------------------------------------------------------------------------------------
   const ended = await ok("voiceagent.stop", { session: S });
-  t.check("stop ends the session, releases the microphone helper and says which chat to keep", ended.stopped && !!(await waitFor(() => ev("ended", S)[0]?.chat_id === wchat)) && !!(await waitFor(() => cmds().some((c) => c.cmd === "cancel"))), JSON.stringify(ev("ended", S)));
+  t.check("stop ends the session, releases the microphone helper and says the saved chat", ended.stopped && !!(await waitFor(() => ev("ended", S)[0]?.chat_id === rec)) && !!(await waitFor(() => cmds().some((c) => c.cmd === "cancel"))), JSON.stringify(ev("ended", S)));
   await sleep(600);
   const metaFile = join(state, "chats.json");
   const metas = existsSync(metaFile) ? JSON.parse(readFileSync(metaFile, "utf8")) : [];
@@ -318,7 +319,7 @@ try {
 
   // ---- continuing in an existing chat; a failed microphone ends the session cleanly -------------------------------------------
   const again2 = await ok("voiceagent.start", { workspace_id: wid, chat_id: wchat, brain: { engine: "api" } });
-  t.check("voice mode can continue in an existing chat (worker chat given)", again2.chat_id === wchat);
+  t.check("voice mode started in a chat that has work keeps it as worker w1 and talks in a saved chat of its own", !!again2.chat_id && again2.chat_id !== wchat);
   const nCont = brainReqs.length;
   await ok("voiceagent.audio", { session: again2.session, pcm: b64("SAY:what is it doing") });
   const cont = await waitFor(() => brainReqs.find((r, i) => i >= nCont && r.lastText.includes("<heard>what is it doing</heard>")));

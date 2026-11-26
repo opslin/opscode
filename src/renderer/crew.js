@@ -1,8 +1,8 @@
 // The Conductor's live dock, inside the composer box above the input. This file follows the
 // turn events Opscode already broadcasts (no model tokens) and turns them into a snapshot; the
-// drawing is a React island built from assistant-ui elements (src/islands/dock.tsx): gates as
-// Approval cards with the stage's images and a feedback box, an Agent status pill per running
-// worker, a Task card per worker with its Tool timeline and the images it is making.
+// drawing is split: gates and hand-offs are a React island (src/islands/dock.tsx); every worker is
+// a Worker box (src/renderer/workerbox.js, the same component the voice chat mounts): header with
+// engine / model / status, live steps, files changed, pictures, an Approve / Refuse question, a footer result.
 // Patterns: ChatGPT's Codex view, Caveman, assistant-ui (docs/live-activity-research.md, docs/ui-elements-plan.md).
 
 import { h } from "./dom.js";
@@ -12,6 +12,7 @@ import { modelName } from "./modelpicker.js";
 import { MODE_INFO } from "./conductor.js";
 import { emblemUrl } from "./conductorart.js";
 import { mountDock } from "./islands.js";
+import { renderWorkerStack, pixelLoader } from "./workerbox.js";
 
 // Tool -> [live verb, past verb]; the detail is the rest of the tool's one-line summary.
 const VERBS = {
@@ -38,12 +39,22 @@ function emblem(mode, then) {
 
 /** The dock: mount it in the composer box, feed it the Chief view and every turn event. */
 export function createCrewDock({ openChat }) {
-  const root = h("div", { class: "cw-dock", "aria-live": "polite", "aria-label": "Live work" });
+  const root = h("div", { class: "cw-dock", "aria-label": "Live work" });
+  const islandEl = h("div", { class: "cw-gates-host" });
+  const wbHead = h("div", { class: "wb-stack-head", hidden: true });
+  const wbEl = h("div", { class: "wb-stack-host" });
+  root.append(islandEl, wbHead, wbEl);
+  let collapsed = false;
   let view = null;
   let island = null;
   const live = new Map(); // chat_id -> worker state from its events
   const galleries = new Map(); // pipeline id -> { key, images }
   const act = async (fn, ok) => { try { await fn(); if (ok) toast(ok); } catch (e) { toast(e.message); } };
+  const boxHandlers = {
+    approve: (i) => act(() => state.client.call("turn.approve", { turn_id: i.turnId, call_id: i.ask.callId, allow: true })),
+    refuse: (i) => act(() => state.client.call("turn.approve", { turn_id: i.turnId, call_id: i.ask.callId, allow: false })),
+    open: (i) => handlers.openChat(i.chatId),
+  };
   const handlers = {
     approve: (id) => act(() => state.client.call("chief.pipeline.approve", { pipeline_id: id }), "Approved"),
     sendBack: (id, text) => act(() => state.client.call("chief.pipeline.reject", { pipeline_id: id, text }), "Sent back to the Conductor"),
@@ -66,7 +77,7 @@ export function createCrewDock({ openChat }) {
   function onEvent(ev) {
     if (!view || !itemChat(ev.chat_id)) return;
     const w = worker(ev.chat_id);
-    if (ev.type === "started") { w.running = true; w.ended = 0; w.verb = "Thinking"; w.detail = ""; w.waiting = false; }
+    if (ev.type === "started") { w.running = true; w.ended = 0; w.verb = "Thinking"; w.detail = ""; w.waiting = false; w.lastText = ""; w.ask = null; w.turnId = ev.turn_id ?? w.turnId; }
     else if (ev.type === "tool_start") {
       const [now] = VERBS[ev.tool] ?? ["Using a tool", "Used a tool"];
       const target = ev.tool === "image_generation" ? (ev.summary ?? "").replace(/^Generate image:?\s*/, "") : fileOf(ev.summary ?? "");
@@ -82,7 +93,7 @@ export function createCrewDock({ openChat }) {
     } else if (ev.type === "tool_end") {
       const t = w.tools.get(ev.call_id);
       const step = w.steps.find((s) => s.id === ev.call_id);
-      if (step && t) step.verb = (VERBS[t.tool] ?? ["", "Used"])[1];
+      if (step && t) { step.verb = (VERBS[t.tool] ?? ["", "Used"])[1]; step.done = true; }
       if (t?.tool === "image_generation") {
         const im = w.images.get(ev.call_id);
         if (im) {
@@ -94,8 +105,8 @@ export function createCrewDock({ openChat }) {
       if (t && EDITS.has(t.tool)) for (const f of fileOf(t.summary).split(", ")) if (f) w.files.add(f);
       w.verb = "Thinking"; w.detail = "";
     } else if (ev.type === "delta") { if (w.writing) return; w.writing = true; w.verb = "Writing"; w.detail = "the report"; }
-    else if (ev.type === "approval_request") { w.waiting = true; w.verb = "Waiting for your OK"; w.detail = ev.summary ?? ""; }
-    else if (ev.type === "approval_resolved") { w.waiting = false; }
+    else if (ev.type === "approval_request") { w.waiting = true; w.verb = "Waiting for your OK"; w.detail = ev.summary ?? ""; w.turnId = ev.turn_id ?? w.turnId; w.ask = { callId: ev.call_id, summary: ev.summary ?? "", ...(ev.detail ? { detail: ev.detail } : {}) }; }
+    else if (ev.type === "approval_resolved") { w.waiting = false; w.ask = null; }
     else if (ev.type === "completed" || ev.type === "failed" || ev.type === "interrupted") { w.running = false; w.ended = Date.now(); w.failed = ev.type === "failed"; w.waiting = false; }
     paint();
   }
@@ -140,12 +151,16 @@ export function createCrewDock({ openChat }) {
       const found = reportLine(ic.chat.report, "Found");
       const check = reportLine(ic.chat.report, "Check");
       const em = emblem(mode, paint);
+      const state_ = w.running ? (w.waiting ? "waiting" : "working") : w.failed ? "failed" : "done";
+      const last = w.lastText?.trim();
       return {
-        chatId: w.chatId, title: meta.title || ic.item.title, engine: ic.chat.engine, engineSvg: svgOf(ic.chat.engine), model: modelName({ engine: ic.chat.engine, model: meta.model }),
-        ...(kind ? { kind } : {}), ...(mode && MODE_INFO[mode] ? { modeName: MODE_INFO[mode].name } : {}), ...(em ? { emblem: em } : {}),
-        state: w.running ? (w.waiting ? "waiting" : "working") : w.failed ? "failed" : "done", started: w.started, ...(w.ended ? { ended: w.ended } : {}),
-        verb: w.verb, detail: w.detail, steps: w.steps.map((s) => ({ ...s })), files: [...w.files].filter(Boolean), images: [...w.images.values()].map((x) => ({ ...x })),
-        ...(found ? { found } : {}), ...(check ? { check } : {}),
+        id: w.chatId, chatId: w.chatId, turnId: w.turnId, title: meta.title || ic.item.title, engine: ic.chat.engine, engineSvg: svgOf(ic.chat.engine), model: modelName({ engine: ic.chat.engine, model: meta.model }),
+        ...(kind ? { kind } : {}), ...(em ? { emblem: em } : {}),
+        state: state_, startedAt: w.started, ...(w.ended ? { endedAt: w.ended } : {}),
+        current: w.waiting ? "" : [w.verb, w.detail].filter(Boolean).join(" "),
+        steps: w.steps.map((s) => ({ id: s.id, verb: s.verb, chip: s.chip, ...(s.done ? { done: true } : {}) })), files: [...w.files].filter(Boolean), images: [...w.images.values()].map((x) => ({ ...x })),
+        ...(last ? { last } : {}), ...(w.waiting && w.ask ? { ask: w.ask } : {}),
+        ...(state_ === "failed" ? { result: "Stopped with an error" } : found ? { result: found } : {}), ...(check ? { check } : {}),
       };
     }).filter(Boolean).sort((a, b) => Number(b.state === "working" || b.state === "waiting") - Number(a.state === "working" || a.state === "waiting") || b.started - a.started);
     // A worker whose chat grew too big, replaced by a fresh one (shown for a few minutes).
@@ -172,9 +187,23 @@ export function createCrewDock({ openChat }) {
     queued = true;
     queueMicrotask(() => {
       queued = false;
-      if (!island) island = mountDock(root, handlers);
-      island.render(snapshot());
+      if (!island) island = mountDock(islandEl, handlers);
+      const snap = snapshot();
+      island.render({ gates: snap.gates, handoffs: snap.handoffs });
+      paintWorkers(snap.workers);
     });
+  }
+
+  /** The workers: a head line (how many work, Hide / Show) and a stack of boxes, newest working first. */
+  function paintWorkers(workers) {
+    const running = workers.filter((w) => w.state === "working" || w.state === "waiting");
+    wbHead.hidden = !workers.length;
+    if (workers.length) {
+      const toggle = h("button", { type: "button", "aria-expanded": String(!collapsed), onclick: () => { collapsed = !collapsed; paint(); } }, collapsed ? "Show" : "Hide");
+      wbHead.replaceChildren(running.length ? pixelLoader() : null, h("b", {}, running.length ? `${running.length} working` : "Finished just now"), workers.length > running.length && running.length ? `· ${workers.length - running.length} done` : null, toggle);
+    }
+    wbEl.hidden = collapsed;
+    renderWorkerStack(wbEl, collapsed ? [] : workers.slice(0, 6), boxHandlers);
   }
 
   // Finished cards leave on their own.

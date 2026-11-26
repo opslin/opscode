@@ -409,6 +409,13 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
   def("voice.stop", method(true, object({ cancel: optional(bool) }), (p) => deps.voice.stop(p.cancel === true)));
   // Dictation audio from the window: 16 kHz Int16 chunks, base64 (100 ms = 4.3 kB).
   def("voice.audio", method(true, object({ session: id, pcm: str({ max: 65536 }) }), (p) => ({ ok: deps.voice.audio(p.session, p.pcm) })));
+  // "Only my voice": the small models, and recording the person reading once to make a voiceprint (kept on this computer).
+  def("voice.print_status", method(true, object({}), () => deps.voice.printStatus()));
+  def("voice.print_install", method(true, object({}), () => deps.voice.printInstall()));
+  def("voice.print_remove", method(true, object({}), () => deps.voice.printRemove()));
+  def("voice.enrol_audio", method(true, object({ pcm: str({ max: 65536 }) }), (p) => ({ ok: deps.voice.enrolAudio(p.pcm) })));
+  def("voice.enrol_cancel", method(true, object({}), () => { deps.voice.enrolCancel(); return { ok: true }; }));
+  def("voice.enrol_finish", method(true, object({ other: optional(bool) }), (p) => deps.voice.enrolFinish(p.other === true)));
   // Voice mode: a front agent you talk to; it briefs the worker chat. Events come as `voiceagent.event` { session, ev, ... }.
   const pick = optional(object({ engine: optional(str({ min: 1, max: 40 })), model: optional(str({ min: 1, max: 120 })), effort: optional(str({ min: 1, max: 40 })), account_id: optional(str({ min: 1, max: 40 })) }));
   def("voiceagent.approve", method(true, object({ session: id, call_id: str({ min: 1, max: 200 }), allow: bool }), (p) => {

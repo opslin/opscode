@@ -69,6 +69,7 @@ export function createProjects(ctx) {
     return h("div", { class: `sidebar-item sb-chat${nested ? " sb-nested" : ""}`, role: "button", tabindex: 0, title: worker || st === "needs" ? `${label} · ${WORKER[st]}` : label, dataset: { chat: c.id, ...(worker || st === "needs" ? { state: st } : {}) }, "aria-current": String(current(c)),
       onclick: () => ctx.selectChat(c.id), onkeydown: (e) => key(e, () => ctx.selectChat(c.id)) },
       st === "running" ? h("span", { class: "spin", title: "Working…" }) : st ? h("span", { class: "sb-state", dataset: { s: st }, title: WORKER[st] }) : null,
+      c.voice_record ? h("span", { class: "sb-voice", title: "Voice chat", "aria-label": "Voice chat" }, icon("mic")) : null,
       h("span", { class: "sidebar-label" }, label),
       c.mode === "full" ? h("span", { class: "mode-dot", title: "Full access" }) : null,
       moreBtn(`More for ${label}`, () => [{ label: "Delete chat…", icon: "trash", danger: true, onSelect: () => void ctx.deleteChat(c) }]));

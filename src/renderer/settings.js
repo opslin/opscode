@@ -7,6 +7,7 @@ import { state, toast, activeWorkspace, nav } from "./store.js";
 import { MODES } from "./modes.js";
 import { confirmDialog, showDialog, closeDialog } from "./dialogs.js";
 import { checking, engineCard, reloadAccounts } from "./accounts.js";
+import { startCapture, micMessage } from "./voicecapture.js";
 
 export const SECTIONS = [
   { id: "general", label: "General", icon: "sliders", keywords: "name awake sleep app version runtime voice microphone dictation speech language" },
@@ -725,6 +726,106 @@ function languageOptions(ids, current, autoLabel) {
   ];
 }
 
+const ENROL_ENGLISH = "Please add a dark mode switch to the settings page. Run the tests and tell me which ones failed. The vendor app should show every order with its status.";
+const ENROL_HINDI = "मुझे vendor app में एक नया screen चाहिए, जहाँ vendor अपने सारे orders देख सके, और हर order का status भी दिखे।";
+const ENROL_WHY = {
+  too_quiet: "I could hardly hear you. Move closer to the microphone and try again.",
+  too_little_speech: "I need a little more speech. Read both sentences at a normal pace.",
+  inconsistent: "The recording had a lot of noise or more than one voice. Try again in a quiet place.",
+  unavailable: "The voiceprint models are not ready. Try downloading them again.",
+};
+
+/** Records the person reading for about 14 seconds and makes the voiceprint. */
+function recordVoice(onDone, other = false) {
+  let cap = null;
+  let timer = null;
+  let secs = 0;
+  let busy = false;
+  const meter = h("div", { class: "enrol-meter" }, h("i"));
+  const clock = h("div", { class: "set-row-help" }, "Starting the microphone…");
+  const done = h("button", { class: "btn btn-sm btn-primary", type: "button", disabled: true }, "Done");
+  const cancel = h("button", { class: "btn btn-sm", type: "button" }, "Cancel");
+  const stop = async (save) => {
+    if (busy) return;
+    busy = true;
+    clearInterval(timer);
+    try { cap?.stop(); } catch { /* gone */ }
+    if (!save) { void state.client.call("voice.enrol_cancel", {}).catch(() => {}); closeDialog(); return; }
+    clock.textContent = "Making your voiceprint…";
+    done.disabled = true;
+    try {
+      const r = await state.client.call("voice.enrol_finish", { other });
+      closeDialog();
+      if (r.ok) toast(other ? "Got it. Voice Mode will ignore voices that sound like that." : "Your voiceprint is saved. Voice Mode will now ignore other voices."); else toast(ENROL_WHY[r.reason] ?? "That recording did not work. Try again.", 7000);
+      onDone();
+    } catch (e) { closeDialog(); toast(e.message); }
+  };
+  done.onclick = () => void stop(true);
+  cancel.onclick = () => void stop(false);
+  showDialog(h("div", { class: "dialog enrol-dialog", role: "dialog", "aria-label": "Record my voice" },
+    h("div", { class: "dialog-head" }, h("h2", {}, other ? "Teach it a voice to ignore" : "Record my voice")),
+    ...(other
+      ? [h("p", { class: "set-row-help" }, "Let the voice you want ignored talk for about 14 seconds: a person near you, or the TV or a video playing. Stay quiet yourself.")]
+      : [h("p", { class: "set-row-help" }, "Read both sentences out loud at your normal pace, in a quiet place. About 14 seconds."),
+        h("blockquote", { class: "enrol-text" }, ENROL_ENGLISH),
+        h("blockquote", { class: "enrol-text" }, ENROL_HINDI)]),
+    meter, clock,
+    h("div", { class: "dialog-actions" }, cancel, done)), { onClose: () => { if (!busy) void stop(false); } });
+  void (async () => {
+    try {
+      cap = await startCapture({
+        onChunk: (pcm) => { void state.client.call("voice.enrol_audio", { pcm }).catch(() => {}); },
+        onLevel: (r) => { meter.firstChild.style.width = `${Math.round(Math.min(1, r) * 100)}%`; },
+      });
+      timer = setInterval(() => {
+        secs++;
+        clock.textContent = secs < 10 ? `Keep reading… ${secs} s` : `${secs} s. You can press Done.`;
+        done.disabled = secs < 10;
+        if (secs >= 16) void stop(true);
+      }, 1000);
+    } catch (e) { busy = true; closeDialog(); toast(micMessage(e), 7000); }
+  })();
+}
+
+/** The voiceprint row: download the small models once, record the voice, record again, remove. */
+function voicePrintControl() {
+  const status = h("div", { class: "set-row-help" }, "Checking…");
+  const action = h("button", { class: "btn btn-sm", type: "button", disabled: true }, "…");
+  const remove = h("button", { class: "btn btn-sm", type: "button", hidden: true }, "Remove");
+  const teach = h("button", { class: "btn btn-sm", type: "button", hidden: true, title: "Optional: let the TV or a person near you talk for a few seconds so Voice Mode can tell them apart from you." }, "Teach other voices");
+  const refresh = async () => {
+    try {
+      const st = await state.client.call("voice.print_status", {});
+      const mb = Math.round(st.download_bytes / 1e6);
+      remove.hidden = !st.installed;
+      action.disabled = true;
+      if (st.installing) { status.textContent = `Downloading… ${Math.round(st.installing.progress * 100)}%`; action.textContent = "Downloading…"; return; }
+      if (!st.installed) {
+        status.textContent = st.install_error ? `Download failed. ${st.install_error}` : `One-time download · ${mb} MB · runs on this computer`;
+        action.textContent = `Download ${mb} MB`;
+        action.disabled = false;
+        action.onclick = async () => { action.disabled = true; try { await state.client.call("voice.print_install", {}); } catch (e) { toast(e.message); } void refresh(); };
+        return;
+      }
+      status.textContent = st.enrolled ? `Recorded ${new Date(st.created).toLocaleDateString()} · ${st.seconds} s of speech${st.others ? ` · ${st.others} other voice${st.others === 1 ? "" : "s"} taught` : ""}` : "Not recorded yet. Voice Mode hears every voice until you record yours.";
+      teach.hidden = !st.enrolled;
+      teach.onclick = () => recordVoice(() => void refresh(), true);
+      action.textContent = st.enrolled ? "Record again" : "Record my voice";
+      action.disabled = false;
+      action.onclick = () => recordVoice(() => void refresh());
+      remove.onclick = async () => { try { await state.client.call("voice.print_remove", {}); } catch (e) { toast(e.message); } void refresh(); };
+      remove.textContent = "Remove";
+    } catch (e) { status.textContent = e.message; action.disabled = true; action.textContent = "Unavailable"; }
+  };
+  const listener = (e) => {
+    if (!status.isConnected) { window.removeEventListener("opscode:voice", listener); return; }
+    if (e.detail?.ev === "print_install") void refresh();
+  };
+  window.addEventListener("opscode:voice", listener);
+  void refresh();
+  return row("My voiceprint", status, h("div", { class: "set-actions" }, action, teach, remove));
+}
+
 function modelControl(key, label) {
   const status = h("div", { class: "set-row-help", dataset: { [key]: "status" } }, "Checking…");
   const action = h("button", { class: "btn btn-sm", type: "button", dataset: { [key]: "action" }, disabled: true }, "…");
@@ -771,22 +872,22 @@ function modelControl(key, label) {
 function voiceRows(s) {
   const inputLanguage = s.voice_locale ?? "auto";
   const input = h("select", { class: "input select", "aria-label": "Microphone language", onchange: (e) => void patch({ voice_locale: e.target.value }) },
-    ...languageOptions(["en", "hi"], inputLanguage, "Auto detect"));
+    ...languageOptions(["en", "hi"], inputLanguage, "English + Hindi (auto)"));
   void state.client.call("voice.locales", {}).then((r) => {
     const base = inputLanguage.split("-")[0];
     const current = r.speech.includes(base) ? base : inputLanguage;
-    input.replaceChildren(...languageOptions(r.speech, current, "Auto detect"));
+    input.replaceChildren(...languageOptions(r.speech, current, "English + Hindi (auto)"));
   }).catch(() => {});
 
   const outputLanguage = s.tts_locale ?? "auto";
   const output = h("select", { class: "input select", "aria-label": "Spoken reply language", onchange: (e) => void patch({ tts_locale: e.target.value }) },
-    ...languageOptions(["en", "hi"], outputLanguage, "Auto · follow the reply"));
+    ...languageOptions(["en", "hi"], outputLanguage, "Same as I speak"));
   const voice = h("select", { class: "input select", "aria-label": "Speaking voice", onchange: (e) => void patch({ tts_voice: e.target.value }) },
     h("option", { value: "auto" }, "Automatic"));
   const speed = h("select", { class: "input select", "aria-label": "Read-aloud speed", onchange: (e) => void patch({ tts_speed: Number(e.target.value) }) },
     ...[1, 1.25, 1.5, 1.75].map((v) => h("option", { value: String(v), selected: v === (s.tts_speed ?? 1) }, `${v}×`)));
   void state.client.call("tts.status", {}).then((st) => {
-    output.replaceChildren(...languageOptions(st.languages, outputLanguage, "Auto · follow the reply"));
+    output.replaceChildren(...languageOptions(st.languages, outputLanguage, "Same as I speak"));
     const languages = outputLanguage === "auto" ? st.languages : [outputLanguage];
     voice.append(...languages.map((language) => h("optgroup", { label: voiceLanguageName(language) },
       ...st.voices.filter((v) => v.language === language).map((v) => h("option", { value: v.id, selected: v.id === s.tts_voice }, v.name)))));
@@ -794,9 +895,13 @@ function voiceRows(s) {
 
   return [
     modelControl("voice", "Whisper Large-v3 Turbo Q5"),
-    row("Microphone language", "Used for dictation, voice notes, and Voice Mode. Auto detects the spoken language.", input),
+    row("Listen in other apps", "Voice Mode pauses the microphone while another app is in front, so what you say to someone else or to another tool is not taken as a request. Turn this on to keep listening.", toggle(s.voice_background === true, (on) => patch({ voice_background: on }), "Listen in other apps")),
+    row("Only my voice", "Voice Mode ignores the TV, people nearby and other voices. It compares each sentence with a voiceprint you record once; the voiceprint stays on this computer.", toggle(s.voice_only_me !== false, (on) => patch({ voice_only_me: on }), "Only my voice")),
+    voicePrintControl(),
+    row("How strict", "Relaxed lets more through (use it if your own voice is being ignored). Strict ignores anything that is not clearly you.", segmented(s.voice_strictness ?? "normal", [["loose", "Relaxed"], ["normal", "Normal"], ["strict", "Strict"]], (v) => patch({ voice_strictness: v }), "How strict")),
+    row("Microphone language", "Used for dictation, voice notes, and Voice Mode. English + Hindi (auto) understands English, Hindi and the two mixed. Picking one language listens for that language only.", input),
     modelControl("tts", "Kitten TTS 2 Mini"),
-    row("Spoken reply language", "Voice Mode answers in this language. Auto follows what you speak.", output),
+    row("Spoken reply language", "Voice Mode answers in this language. Same as I speak: Hindi gets Hindi, English gets English, a mix gets a mix.", output),
     row("Speaking voice", "Default voice for each language. The Agent voice picker can set a separate voice for Voice Mode.", voice),
     row("Read-aloud speed", "Playback speed for chat replies.", speed),
   ];

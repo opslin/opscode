@@ -152,6 +152,9 @@ function makeChatView(ws, v, meta) {
     meta,
     // The draft just became a real chat on its first message.
     onBind: (id) => {
+      // A window that moves from one chat to another (voice mode opens a chat of its own for the talk) must not stay registered
+      // under the old chat too, or that chat's turn events would paint into this one.
+      for (const [k, x] of v.chats) if (x === view && k !== id) v.chats.delete(k);
       v.chats.set(id, view);
       if (v.draft === view) v.draft = null;
       view.loadedOnce = true;
@@ -317,6 +320,7 @@ nav.setEngines = (list, settings) => setEngines(list, settings);
 nav.openOverview = () => openTool("overview", { focus: "context" });
 // A file link in a reply opens a project file in the side panel's File tab (path relative to the project).
 nav.openFile = (rel) => openTool("file", { path: rel });
+nav.selectChat = (id) => selectChat(id);
 // Voice mode's mini screen: the WebContents id of the project's Browser tab the agent works in (null if none is open).
 nav.browserWcId = async (workspaceId) => { const v = views.get(workspaceId); return v?.panel?.browserWcId ? v.panel.browserWcId() : null; };
 installFileLinks();
@@ -753,6 +757,7 @@ if (endpoint) {
   client.on("provider.changed", ({ providers }) => setProviders(providers));
   client.on("workspace.changed", ({ workspaces }) => { pushed.workspaces++; setWorkspaces(workspaces); });
   client.on("chat.changed", ({ chats }) => { pushed.chats++; setChats(chats); });
+  client.on("chat.voice", (p) => views.get(p.workspace_id)?.chats.get(p.chat_id)?.onVoiceLine(p));
   client.on("turn.event", (ev) => {
     views.get(ev.workspace_id)?.chats.get(ev.chat_id)?.onEvent(ev);
     if (chiefPage.owns(ev.chat_id)) chiefPage.onEvent(ev);

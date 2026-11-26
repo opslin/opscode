@@ -9,7 +9,7 @@
 
 import { h, isMicChord } from "./dom.js";
 import { icon } from "./icons.js";
-import { state, toast } from "./store.js";
+import { state, toast, nav } from "./store.js";
 import { createOrb } from "./orb.js";
 import { createVoiceBot } from "./voicebot.js";
 import { startCapture, micMessage } from "./voicecapture.js";
@@ -18,6 +18,7 @@ import { ensureSpeechModel } from "./speechmodel.js";
 import { ensureVoice } from "./speak.js";
 import { pixelBurst, pixelReveal, pixelVanish } from "./pixelfx.js";
 import { openModelPicker, engineMark, modelName, catalog } from "./modelpicker.js";
+import { mountWorkerBox } from "./workerbox.js";
 
 const reduced = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 const wait = (ms) => new Promise((r) => setTimeout(r, reduced() ? 0 : ms));
@@ -66,6 +67,8 @@ export function createVoiceMode(o) {
   let phase = "off"; // off | entering | on | leaving
   let cap = null;
   let muted = false;
+  // Another app is in front: the microphone is paused so what you say there is not taken as a request here.
+  let away = false;
   let micLevel = 0;
   let agent = "starting";
   let inflight = 0;
@@ -92,6 +95,7 @@ export function createVoiceMode(o) {
   const agentLine = h("p", { class: "vox-line vox-agent" });
   const notice = h("p", { class: "vox-notice", hidden: true, role: "status" });
   const statusText = h("span", { class: "vox-status-text" }, "Getting ready…");
+  const muteBtn = h("button", { class: "vox-mute", type: "button", hidden: true, title: "Mute or unmute the microphone (⌥Space)", "aria-pressed": "false" }, "Mute");
   const orbBtn = h("button", { class: "vox-orb", type: "button", "aria-label": "Mute the microphone", "aria-pressed": "false", title: "Click to mute. While it talks, click to cut it off." }, orb.el);
   // Workers: a box each, left and right of the orb (w1 left, w2 right, …).
   const colL = h("div", { class: "vox-col vox-col-l", "aria-label": "Workers" });
@@ -116,7 +120,7 @@ export function createVoiceMode(o) {
     h("div", { class: "vox-center" },
       h("div", { class: "vox-lines", "aria-live": "polite" }, userLine, agentLine),
       orbBtn,
-      h("div", { class: "vox-status" }, h("span", { class: "vox-dot" }), statusText),
+      h("div", { class: "vox-status" }, h("span", { class: "vox-dot" }), statusText, muteBtn),
       notice));
   const bot = createVoiceBot(el);
   bot.setHome(() => {
@@ -124,13 +128,16 @@ export function createVoiceMode(o) {
     return { x: r.left - v.left - 52, y: r.bottom - v.top - 92 };
   });
 
-  const SAY = { starting: "Getting ready…", listening: "Listening", hearing: "Hearing you", thinking: "Thinking…", speaking: "Speaking · talk to interrupt", muted: "Muted · click the orb to unmute" };
-  function shown() { return muted ? "muted" : player.playing && agent !== "hearing" ? "speaking" : agent; }
+  const SAY = { starting: "Getting ready…", listening: "Listening", hearing: "Hearing you", thinking: "Thinking…", speaking: "Speaking · talk to interrupt", muted: "Muted · click the orb to unmute", away: "Paused · you are in another app" };
+  function shown() { return muted ? "muted" : away ? "away" : player.playing && agent !== "hearing" ? "speaking" : agent; }
   function paint() {
     const s = shown();
     el.dataset.state = s;
-    orb.set(s === "muted" ? agent : s);
-    orb.setMuted(muted);
+    orb.set(s === "muted" || s === "away" ? agent : s);
+    orb.setMuted(muted || away);
+    muteBtn.textContent = muted ? "Unmute" : "Mute";
+    muteBtn.setAttribute("aria-pressed", String(muted));
+    muteBtn.hidden = phase !== "on";
     statusText.textContent = SAY[s] ?? s;
     orbBtn.setAttribute("aria-pressed", String(muted));
     orbBtn.setAttribute("aria-label", muted ? "Unmute the microphone" : player.playing ? "Cut it off" : "Mute the microphone");
@@ -285,9 +292,26 @@ export function createVoiceMode(o) {
 
   function setMuted(m) {
     muted = !!m;
-    cap?.setMuted(muted);
+    cap?.setMuted(muted || away);
     paint();
   }
+
+  // Leaving Opscode for another app pauses the microphone; coming back resumes it (unless you muted it yourself).
+  // Settings → Voice → "Listen in other apps" turns this off.
+  function checkAway() {
+    if (phase !== "on") return;
+    const listenAnywhere = state.settings?.voice_background === true;
+    const now = !listenAnywhere && !document.hasFocus();
+    if (now === away) return;
+    away = now;
+    cap?.setMuted(muted || away);
+    if (away) flash("Paused while you are in another app. It listens again when you come back.", 4000);
+    else if (!muted) notice.hidden = true;
+    paint();
+  }
+  window.addEventListener("blur", () => setTimeout(checkAway, 0));
+  window.addEventListener("focus", () => setTimeout(checkAway, 0));
+  muteBtn.addEventListener("click", () => { if (phase === "on") setMuted(!muted); });
 
   orbBtn.addEventListener("click", () => {
     if (phase !== "on" || !session) return;
@@ -468,6 +492,7 @@ export function createVoiceMode(o) {
       case "asset": flash(`Getting the speech model… ${Math.round((v.progress ?? 0) * 100)}%`, v.progress >= 1 ? 1200 : 0); break;
       case "ready": notice.hidden = true; break;
       case "state": agent = v.state; paint(); break;
+      case "ignored": flash(v.score != null ? `Ignored another voice (match ${Math.round(v.score * 100)}%). If that was you, set Settings → Voice → "Only my voice" to Relaxed.` : "Ignored another voice.", 4500); break;
       case "partial": userLine.textContent = v.text; userLine.dataset.live = "true"; break;
       case "heard":
         userLine.textContent = v.text;
@@ -480,7 +505,7 @@ export function createVoiceMode(o) {
       case "say": agentLine.textContent = `${agentLine.textContent} ${v.text}`.trim(); break;
       case "stop_audio": if (!previewing) player.stop(); break;
       case "tool": flash(/Brief/i.test(v.summary ?? "") ? "Briefing the worker…" : /Check/i.test(v.summary ?? "") ? "Checking on the worker…" : /Stop/i.test(v.summary ?? "") ? "Stopping the worker…" : clip(v.summary ?? "Working…", 48)); break;
-      case "worker": upsertWorker(v); break;
+      case "worker": upsertWorker(v); mountSlots(v); break;
       case "act": act(v); break;
       case "approval": flash(v.auto ? "Allowed on its own (routine step)." : v.allow ? "Approved: it is going ahead." : "Refused: it will not do that."); break;
       case "trust": flash(v.on ? "Self-approval on: only risky steps will ask you." : "Self-approval off: every approval asks you again."); break;
@@ -496,6 +521,24 @@ export function createVoiceMode(o) {
     else if (v.ev === "done") player.done(v.session);
     else if (v.ev === "error" && v.session === player.session) { toast(v.message ?? "The voice stopped."); player.done(v.session); }
   }
+  // A worker's box in the saved chat: the chat leaves a slot where the worker started; the live box goes into it (renderer/workerbox.js).
+  const lastWorker = new Map(); // worker chat id -> its latest event
+  const boxHandlers = {
+    approve: (i) => { if (session && i.ask) void call("voiceagent.approve", { session, call_id: i.ask.callId, allow: true }).catch((e) => toast(e.message)); },
+    refuse: (i) => { if (session && i.ask) void call("voiceagent.approve", { session, call_id: i.ask.callId, allow: false }).catch((e) => toast(e.message)); },
+    open: (i) => nav.selectChat?.(i.chatId),
+  };
+  const slotsOf = (chatId) => [...o.root.querySelectorAll("[data-worker-box][data-chat]")].filter((el) => el.dataset.chat === chatId);
+  function mountSlots(v) {
+    if (!v?.chat_id) return;
+    lastWorker.set(v.chat_id, v);
+    for (const el of slotsOf(v.chat_id)) { mountWorkerBox(el, v, boxHandlers); el.dataset.mounted = "true"; }
+  }
+  window.addEventListener("opscode:worker-slot", (e) => {
+    const { el, chatId } = e.detail ?? {};
+    const v = lastWorker.get(chatId);
+    if (el && v && o.root.contains(el)) { mountWorkerBox(el, v, boxHandlers); el.dataset.mounted = "true"; }
+  });
   window.addEventListener("opscode:voiceagent", onAgent);
   window.addEventListener("opscode:tts", onTts);
 
@@ -558,6 +601,7 @@ export function createVoiceMode(o) {
     o.onActive?.(true);
     const anim = animateIn();
     muted = false;
+    away = false;
     agent = "starting";
     userLine.textContent = "";
     agentLine.textContent = "";
@@ -589,9 +633,12 @@ export function createVoiceMode(o) {
       return;
     }
     session = r.session;
+    // The talk is saved in a chat of its own (this one when it was empty, or a new one): show it, so the words appear as you speak.
+    if (r.chat_id && r.chat_id !== o.getChatId()) o.bindChat(r.chat_id);
     for (const v of early.splice(0)) if (v.session === session) onAgent({ detail: v });
     await anim;
     phase = "on";
+    checkAway();
     document.addEventListener("keydown", onKey, true);
     tick = setInterval(() => { paintWorkers(); if (!o.root.isConnected || !o.root.offsetParent) void leave(); }, 1000);
     paint();

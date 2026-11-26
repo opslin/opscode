@@ -462,6 +462,49 @@ export function createChat(workspace, opts = {}) {
     return t;
   }
 
+  // Voice mode's spoken lines (saved in the chat, for the screen only): a plain line with a small mic marker. Hindi shows in
+  // Devanagari, English in English, as spoken. While a line is still being heard or said it is live; the final words replace it.
+  const voiceEls = new Map(); // turn_id -> element
+  function upsertVoice(m) {
+    if (m.worker) {
+      if (voiceEls.has(m.turn_id)) return;
+      // The place a worker's box goes (the worker has its own chat). Filled in by the worker box component.
+      const box = h("div", { class: "msg msg-voice-worker", dataset: { workerBox: m.worker.id, chat: m.worker.chat_id } },
+        h("span", { class: "vwm-title" }, m.worker.title || "Worker"),
+        h("button", { class: "link vwm-open", type: "button", onclick: () => nav.selectChat?.(m.worker.chat_id) }, "Open chat"));
+      dateLine();
+      inner.append(box);
+      voiceEls.set(m.turn_id, box);
+      setEmpty();
+      // Voice mode fills it with the live worker box while the talk is on (renderer/voicechat.js, workerbox.js).
+      window.dispatchEvent(new CustomEvent("opscode:worker-slot", { detail: { el: box, chatId: m.worker.chat_id } }));
+      return;
+    }
+    const mine = m.role === "user";
+    let el = voiceEls.get(m.turn_id); // not in userTexts: Retry must never resend a spoken line
+    if (!el) {
+      const mark = m.voice?.typed ? null : h("span", { class: "vc-mic", title: "Spoken", "aria-label": "Spoken" }, icon("mic"));
+      el = h("div", { class: `msg msg-voice ${mine ? "msg-voice-user" : "msg-voice-agent"}` }, h("div", { class: "vc-line" }, ...(mark ? [mark] : []), h("span", { class: "vc-text" })));
+      dateLine();
+      inner.append(el);
+      voiceEls.set(m.turn_id, el);
+      setEmpty();
+    }
+    // "live" is only true while the line is really streaming (a crash leaves the flag on a line that never finished).
+    el.dataset.live = String(!!m.voice?.live && m.status === "streaming");
+    el.dataset.status = m.status;
+    el.lang = m.voice?.lang === "hi" ? "hi" : m.voice?.lang === "en" ? "en" : "";
+    el.querySelector(".vc-text").textContent = m.text;
+    if (m.status === "interrupted" && !el.querySelector(".vc-cut")) el.querySelector(".vc-line").append(h("span", { class: "vc-cut" }, "cut off"));
+  }
+  function onVoiceLine(p) {
+    if (p.removed) { voiceEls.get(p.removed)?.remove(); voiceEls.delete(p.removed); setEmpty(); return; }
+    if (!p.message) return;
+    const stick = nearBottom();
+    upsertVoice(p.message);
+    if (stick) scrollDown(); else jump.hidden = false;
+  }
+
   /** "Took over from Codex · ~5.2k tokens": this turn started on another engine than the chat's last one. */
   function showHandoff(t, info) {
     if (!info || !t.handoffEl) return;
@@ -773,9 +816,11 @@ export function createChat(workspace, opts = {}) {
       inner.replaceChildren();
       dated = false;
       turns.clear();
+      voiceEls.clear();
       userTexts.length = 0;
       for (const m of messages) {
-        if (m.role === "user") addUser(m.text, m.event === true, m.attachments ?? []);
+        if (m.voice || m.worker) upsertVoice(m);
+        else if (m.role === "user") addUser(m.text, m.event === true, m.attachments ?? []);
         else {
           const ta = ensureAssistant(m.turn_id, m.parts ?? (m.text ? [{ kind: "text", text: m.text }] : []), m.status, m.error);
           if (m.handoff) showHandoff(ta, m.handoff);
@@ -871,5 +916,5 @@ export function createChat(workspace, opts = {}) {
     return submit();
   };
 
-  return { el: root, reveal, setDraft, sendNow, onEvent, loadHistory, refreshEngine, setMeta, syncChips, snapshot, refreshBranch, get chatId() { return chatId; }, get busy() { return runningTurn !== null; }, focus: () => textarea.focus() };
+  return { el: root, reveal, setDraft, sendNow, onEvent, onVoiceLine, loadHistory, refreshEngine, setMeta, syncChips, snapshot, refreshBranch, get chatId() { return chatId; }, get busy() { return runningTurn !== null; }, focus: () => textarea.focus() };
 }

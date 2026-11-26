@@ -2262,6 +2262,11 @@ a.op-file.op-file-code code { color: hsl(var(--file-link)); }
 .vox[data-state="hearing"] .vox-dot { background: hsl(var(--foreground)); animation: vox-blink 0.5s steps(2) infinite; }
 .vox[data-state="thinking"] .vox-dot { animation: vox-blink 0.9s steps(2) infinite; }
 .vox[data-state="speaking"] .vox-dot { animation: vox-blink 0.6s steps(2) infinite; }
+.vox-mute { margin-left: 4px; padding: 0 9px; height: 18px; border-radius: 9999px; border: 1px solid hsl(var(--border)); background: hsl(var(--background) / 0.6); color: hsl(var(--foreground)); font: inherit; font-size: 11px; cursor: pointer; }
+.vox-mute:hover { background: hsl(var(--accent)); }
+.vox-mute[aria-pressed="true"] { background: hsl(var(--primary)); color: hsl(var(--primary-foreground)); border-color: transparent; }
+.vox-mute[hidden] { display: none; }
+.vox[data-state="away"] .vox-dot { background: hsl(var(--muted-foreground)); }
 .vox[data-state="muted"] .vox-dot { background: hsl(var(--muted-foreground)); }
 @keyframes vox-blink { 50% { opacity: 0.25; } }
 .vox-notice { margin: 0; font-size: 12.5px; color: hsl(var(--muted-foreground)); }
@@ -2396,3 +2401,29 @@ a.op-file.op-file-code code { color: hsl(var(--file-link)); }
 .check-text { min-width: 0; overflow-wrap: anywhere; }
 .check-foot button { padding: 2px 14px; border: 1px solid hsl(var(--input)); border-radius: 999px; font-size: 12px; font-weight: 500; }
 .check-foot button:hover { background: hsl(var(--accent)); }
+
+.set-actions { display: inline-flex; gap: 8px; align-items: center; }
+.enrol-dialog { width: min(520px, 92vw); display: flex; flex-direction: column; gap: 12px; }
+.enrol-text { margin: 0; padding: 10px 12px; border-radius: 10px; background: hsl(var(--muted) / 0.5); font-size: 14px; line-height: 1.5; }
+.enrol-meter { height: 6px; border-radius: 9999px; background: hsl(var(--muted)); overflow: hidden; }
+.enrol-meter i { display: block; height: 100%; width: 0; background: hsl(var(--primary)); transition: width 0.08s linear; }
+
+/* ---------- voice chat (saved spoken conversation; docs/voice-mode-v2-plan.md step 4) ---------- */
+.msg-voice { max-width: 85%; }
+.msg-voice-user { align-self: flex-end; }
+.msg-voice-user .vc-line { padding: 8px 14px; border-radius: 14px; background: hsl(var(--secondary)); }
+.msg-voice-agent { align-self: flex-start; }
+.vc-line { display: flex; align-items: baseline; gap: 8px; font-size: 14px; line-height: 22px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg-voice-agent .vc-line { padding: 0; }
+.vc-mic { display: inline-grid; place-items: center; flex-shrink: 0; align-self: center; width: 14px; height: 14px; color: hsl(var(--muted-foreground)); }
+.vc-mic svg { width: 12px; height: 12px; }
+/* Still being heard or said: the one warm signal; it goes grey when the words are final. */
+.msg-voice[data-live="true"] .vc-mic { color: hsl(var(--warning)); }
+.msg-voice[data-live="true"] .vc-text { opacity: 0.8; }
+.vc-cut { align-self: center; flex-shrink: 0; font-size: 12px; color: hsl(var(--muted-foreground)); }
+/* Mount point for a worker's box (the worker box component fills it); until then a quiet one-line row. */
+.msg-voice-worker { flex-direction: row; align-items: center; gap: 10px; padding: 8px 12px; border: 1px solid hsl(var(--border)); border-radius: 8px; font-size: 13px; }
+.msg-voice-worker[data-mounted="true"] { display: block; padding: 0; border: 0; border-radius: 0; }
+.vwm-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sb-voice { display: inline-grid; place-items: center; flex-shrink: 0; width: 14px; height: 14px; color: hsl(var(--sidebar-foreground) / 0.55); }
+.sb-voice svg { width: 12px; height: 12px; }
