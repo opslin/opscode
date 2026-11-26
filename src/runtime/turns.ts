@@ -364,7 +364,8 @@ export class TurnManager {
     // Spoken lines of voice mode are for the screen only: no engine reads them as history.
     const history = transcript.filter((m) => !m.voice && !m.worker);
     // Journal: the person said the same thing again (close to one of their last 5 messages, or "again", "phir se", "नहीं"…).
-    if (!opts.event && !chat.chief && !chat.origin && !chat.voice) {
+    // Not for a voice agent's worker: its messages are the agent's briefs (the person's own words are checked in voice mode).
+    if (!opts.event && !chat.chief && !chat.origin && !chat.voice && !chat.review && !this.deps.noAsk?.(chat)) {
       try {
         const rp = repeatOf(text, history.filter((m) => m.role === "user" && !m.event).slice(-5).map((m) => m.text));
         if (rp) jot({ kind: "repeat", workspace_id: workspaceId, chat_id: chat.id, turn_id: turnId, text, ...rp });
@@ -601,7 +602,7 @@ export class TurnManager {
       ...(() => {
         const memory = this.deps.memory?.prompt(workspace.id, text) ?? "";
         // Journal: how many notes this message was given, and "I told you before" in the person's own words.
-        if (!o.event && !meta?.voice && !chief && o.rawText !== undefined) {
+        if (!o.event && meta && !meta.voice && !meta.origin && !meta.review && !chief && !this.deps.noAsk?.(meta) && o.rawText !== undefined) {
           const complaint = recallComplaint(o.rawText);
           jot({ kind: "recall", workspace_id: workspace.id, chat_id: chatId, turn_id: turnId, engine: engine.id, recalled: memory.split("\n").filter((l) => l.startsWith("- ")).length, ...(complaint ? { complaint } : {}) });
         }
@@ -845,7 +846,8 @@ export class TurnManager {
         emit("failed", { error: message });
       }
     } finally {
-      this.journalTurn({ workspaceId: workspace.id, chatId, turnId, engineId: engine.id, reply, startedMs: turnStartedMs, usageAtStart, voice: !!meta?.voice });
+      // Not the hidden review chats (second-model review, the daily report's summary): they are deleted and are not the person's work.
+      if (!meta?.review) this.journalTurn({ workspaceId: workspace.id, chatId, turnId, engineId: engine.id, reply, startedMs: turnStartedMs, usageAtStart, voice: !!meta?.voice });
       this.planSinks.delete(chatId);
       clearInterval(diskTimer);
       if (deviceToken) this.deps.devices?.grants.revoke(deviceToken);

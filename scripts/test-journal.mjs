@@ -161,10 +161,11 @@ const ws = { id: "w1", name: "Shop", path: proj };
 const chats = new ChatStore(join(out, "turnstate"));
 const ledger = new LedgerStore(join(out, "turnstate"));
 let script = async () => {};
+const workerChats = new Set();
 const engine = { id: "claude-code", run: (input, onDelta, host) => script(input, onDelta, host) };
 const tm = new TurnManager({
   engine: () => engine, workspace: (id) => (id === ws.id ? ws : undefined), chats, defaultMode: () => "auto", rootOf: () => proj,
-  broadcast: () => {}, log: () => {}, ledger, doneCheckOn: () => true,
+  broadcast: () => {}, log: () => {}, ledger, doneCheckOn: () => true, noAsk: (c) => (workerChats.has(c.id) ? "the voice agent reads the reply" : undefined),
   memory: { prompt: () => "- [rule] use pnpm\n- Login: the login uses OAuth\n- Deploy: fly.io", saveDraft: () => {} },
 });
 const chat = chats.create(ws.id, "auto", { engine: "claude-code", model: "opus" });
@@ -226,6 +227,25 @@ tm.interrupt(r5.turn_id);
 await tm.whenDone(r5.turn_id);
 got = take();
 t.check("turn end: interrupted", got.find((e) => e.kind === "turn")?.status === "interrupted");
+
+// A voice agent's worker: its messages are the agent's briefs, not the person's words (no repeat, no recall); a hidden review chat: no turn line.
+const wchat = chats.create(ws.id, "auto", { engine: "claude-code" });
+workerChats.add(wchat.id);
+take = since();
+for (const text of ["fix the login screen crash on android", "fix the login screen crash on android again"]) {
+  script = async (i, onDelta) => onDelta("ok");
+  const r = tm.submit(ws.id, wchat.id, text);
+  await tm.whenDone(r.turn_id);
+}
+got = take();
+t.check("voice worker: no repeat or recall from the agent's briefs", !got.some((e) => e.kind === "repeat" || e.kind === "recall") && got.filter((e) => e.kind === "turn").length === 2, JSON.stringify(got.map((e) => e.kind)));
+const rchat = chats.create(ws.id, "read", { engine: "codex" });
+chats.setReview(rchat.id, { of: chat.id });
+take = since();
+script = async (i, onDelta) => onDelta("no findings");
+const rr = tm.submit(ws.id, rchat.id, "review this diff", { event: true });
+await tm.whenDone(rr.turn_id);
+t.check("a hidden review chat writes no turn line", !take().some((e) => e.kind === "turn"));
 
 // A journal that cannot write never breaks a turn.
 J._setAppend(() => { throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" }); });
