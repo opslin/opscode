@@ -58,6 +58,8 @@ export const LIMITS = {
   TERM_SCROLLBACK_CHARS: 256 * 1024,
   TURN_TEXT_MAX_CHARS: 100_000,
   TURN_HISTORY_MAX_MESSAGES: 200,
+  /** A saved voice conversation keeps this many lines (spoken lines count one each). */
+  VOICE_RECORD_MAX_MESSAGES: 4000,
 } as const;
 
 /** A project folder the user added. `path` is stored fully resolved (realpath). */
@@ -251,6 +253,13 @@ export interface ChatMessage {
   handoff?: HandoffInfo;
   /** A user-role line the runtime wrote (a Chief's chat update), not the person's words. */
   event?: boolean;
+  /**
+   * Voice mode: this line was spoken (or typed in voice mode) and is shown in the chat only. No engine ever reads it as history
+   * (workers get the clean English brief instead). lang is what the words are written in. live: still being heard or said.
+   */
+  voice?: { lang: "hi" | "en" | "mix"; typed?: boolean; live?: boolean };
+  /** Voice mode: a worker started here (shown as a box; the worker has its own chat). Display only, like `voice`. */
+  worker?: { id: string; chat_id: string; title: string };
   /** User messages: what the person attached (paths inside the project), shown as thumbnails and chips. */
   attachments?: { path: string; name: string; kind: "image" | "file" | "folder"; files?: number; ref?: boolean }[];
 }
@@ -342,6 +351,12 @@ export interface Settings {
   default_mode: PermissionMode;
   /** Voice input language (BCP-47, e.g. "en-IN"), or "auto" = detect the spoken language. */
   voice_locale: string;
+  /** Voice mode keeps listening while another app is in front (off: it pauses until you come back). */
+  voice_background: boolean;
+  /** Voice mode ignores voices that are not yours, once you have recorded your voiceprint. */
+  voice_only_me: boolean;
+  /** How sure a voice must be to count as yours. */
+  voice_strictness: "loose" | "normal" | "strict";
   /** Kitten speech output language and voice. Auto follows the language of the reply. */
   tts_locale: string;
   tts_voice: string;
@@ -372,6 +387,9 @@ export const DEFAULT_SETTINGS: Settings = {
   web_research: true,
   default_mode: "auto",
   voice_locale: "auto",
+  voice_background: false,
+  voice_only_me: true,
+  voice_strictness: "normal",
   tts_locale: "auto",
   tts_voice: "auto",
   tts_speed: 1,
@@ -452,6 +470,8 @@ export interface ChatMeta {
   review?: { of: string };
   /** Set on the hidden chat a voice agent talks in (never listed; removed when the voice session ends). */
   voice?: { session: string };
+  /** Set on a chat that holds a saved voice conversation (listed like any chat, with a voice icon; voice mode can continue in it). */
+  voice_record?: { sessions: number };
 }
 
 export type NoteState = "kept" | "draft";

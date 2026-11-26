@@ -14,6 +14,7 @@ export function historyItems(messages: readonly ChatMessage[]): HistoryItem[] {
   const out: HistoryItem[] = [];
   messages.forEach((m, i) => {
     const n = i + 1;
+    if (m.voice || m.worker) return; // voice mode's spoken lines are for the screen only
     if (m.role === "user") {
       out.push({ n, who: m.event ? "Opscode note" : "the user", text: m.text });
       return;

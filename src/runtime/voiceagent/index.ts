@@ -6,19 +6,27 @@
 //
 // One session at a time (one microphone). Plan: docs/voice-mode-plan.md.
 
-import { randomBytes } from "node:crypto";
-import type { ChatMeta, PermissionMode, RpcNotification, Settings, TurnEvent, Workspace } from "../../shared/protocol";
+import { randomBytes, randomUUID } from "node:crypto";
+import type { ChatMessage, ChatMeta, PermissionMode, RpcNotification, Settings, TurnEvent, Workspace } from "../../shared/protocol";
 import type { Tool } from "../agent/tools";
 import type { ChatStore } from "../chats";
 import { listDir } from "../files";
 import { KITTEN_LANGUAGES } from "../tts/kitten";
+import { sameWork } from "./similar";
+import { hindiAnswer, hindiTrust, replyGuide, spokenKind, voiceHint, type Spoken } from "./language";
 import { SentenceStream } from "../tts/speakable";
 import type { TtsService } from "../tts";
 import type { ChiefBrain, TurnManager } from "../turns";
 import type { VoiceService } from "../voice";
+import { joinPieces } from "../voice/endpoint";
 import { countWords, echoShare, isEcho } from "./echo";
 import { voiceBrowserTools } from "./browser";
 import { voicePrompt } from "./prompt";
+import { doneCheck as runDoneCheck, type CheckItem } from "../doneCheck";
+import { projectHistory, summaryTitle, type HistoryNote } from "./projectHistory";
+import { ResearchBudget, researchTools } from "./research";
+import { VERIFY_ROUNDS, verdictOf } from "./verify";
+import type { WebHost } from "../webTools";
 import { voiceTools, type WorkerApi, type WorkerSpec } from "./tools";
 import { describeProject, findFolders, findProjects, lookFolder, type ProjectFacts } from "./projects";
 import type { EngineInfo } from "../engines/detect";
@@ -80,12 +88,24 @@ export interface VoiceAgentDeps {
   engineProblem(engine: string): string | undefined;
   /** The Browser panel's tools for this project (devices/browser.ts), or undefined when the window has no browser. */
   browser?(workspaceId: string, chatId: string): Tool[] | undefined;
+  /** The web host the chats use (web_search / web_read over Firecrawl or TinyFish), or undefined. */
+  web?(): WebHost | undefined;
+  /** Saved notes that apply to a project (its own and the global ones). */
+  notes?(workspaceId: string): HistoryNote[];
+  /** Saves (or replaces) the project summary note as a draft; throws when memory is off. */
+  saveSummary?(workspaceId: string, title: string, body: string, chatId: string): void;
+  /** One line about the project's rules files (CLAUDE.md …). */
+  rules?(root: string): string;
+  /** The local proof-before-done check (tests replace it). */
+  doneCheck?: typeof runDoneCheck;
 }
 
 interface Approval { call_id: string; tool: string; summary: string; detail?: string; /** The agent has told the person about it (a plain spoken yes/no may now answer it). */ asked?: boolean }
 
 /** A short, plain spoken yes or no ("okay, do it", "yes go ahead", "no, don't"); anything else is left to the agent. */
 export function spokenAnswer(text: string): "yes" | "no" | null {
+  const hindi = hindiAnswer(text);
+  if (hindi) return hindi;
   const t = text.toLowerCase().replace(/[^a-z' ]+/g, " ").replace(/\s+/g, " ").trim();
   if (!t || t.split(" ").length > 9) return null;
   if (/\b(but|wait|first|what|why|how|which|before|instead|later|maybe|not sure)\b/.test(t)) return null;
@@ -99,6 +119,8 @@ export function spokenAnswer(text: string): "yes" | "no" | null {
  * With it on, workers stop asking for anything but high-risk steps (deleting, migrations, database writes, push, deploy).
  */
 export function spokenTrust(text: string): "on" | "off" | null {
+  const hindi = hindiTrust(text);
+  if (hindi) return hindi;
   const t = text.toLowerCase().replace(/[^a-z' -]+/g, " ").replace(/\s+/g, " ").trim();
   if (!t) return null;
   if (/\b(ask me (first|before|each time|every ?time|again)|stop (auto[- ]?approving|approving (it |things )?yourself)|(don't|dont|do not) (allow|approve|decide) (it |that |things )?(by )?yourself|turn off auto[- ]?(approve|allow))\b/.test(t)) return "off";
@@ -138,6 +160,17 @@ interface Worker {
   stoppedByAgent: Set<string>;
   /** Messages for the worker that wait for its turn to end (work_tell). */
   later: string[];
+  /** Times Opscode itself told the worker to carry on after it hit its step limit. */
+  continues: number;
+  /** Times Opscode sent it back by itself because its work was not proven (reset by the agent's own messages). */
+  verifies: number;
+  /** Why it is being re-checked now (shown in its status), while it is. */
+  checking?: string;
+  /** Where the agent's last instruction began, and every tool the worker used since: what the local check looks at. */
+  chainStart: string;
+  chainTools: { tool: string; summary: string }[];
+  /** It may only read and report: no automatic fix rounds. */
+  readonly?: boolean;
 }
 
 interface Sess {
@@ -146,6 +179,15 @@ interface Sess {
   workspaceName: string;
   root: string;
   brainChat: string;
+  /** The saved chat of this conversation: what is said appears there and stays after voice mode ends (display only for workers). */
+  record: string;
+  /** The line being heard / said right now (shown live in the record, then final). */
+  liveUser: ChatMessage | null;
+  liveAgent: ChatMessage | null;
+  /** The person's last final line (a second piece said before any answer is joined into it). */
+  lastUser: ChatMessage | null;
+  /** This conversation continues an earlier one: the first agent turn gets a recap of it. */
+  resumeRecap: boolean;
   /** What the hidden agent chat runs on (a fresh one is made from it every few turns). */
   brainPick: { engine: BrainEngine; model?: string; effort?: string; account_id?: string };
   brainTurns: number;
@@ -184,14 +226,21 @@ interface Sess {
   looked: Set<string>;
   /** The person's latest words (a risky step on the Mac needs a yes in them). */
   lastHeard: string;
-  heardLanguage?: string;
+  /** When the agent last got words from the person: a new piece soon after, before any answer, belongs to the same message. */
+  lastHeardAt: number;
+  /** What the person last spoke, read from the words: Hindi, English or a mix. */
+  heardLanguage?: Spoken;
   /** Steps on the Mac in the current reply, kept for learning when it worked. */
   compSteps: { step: unknown; ok: boolean }[];
   /** The words that started those steps. */
   compAsk: string;
+  /** Research looks left for the brief being written. */
+  budget: ResearchBudget;
 }
 
 const SPOKEN_KEEP = 8;
+/** What a saved voice chat is called until the first words name it. */
+const VOICE_TITLE = "Voice chat";
 /** The agent's hidden chat is replaced by a fresh one (with a recap) after this many turns, so each turn stays small. */
 export const BRAIN_ROTATE = 6;
 const CONVO_KEEP = 12;
@@ -200,6 +249,8 @@ export const MAX_RUNNING = 4;
 /** A follow-up to a worker whose chat is this big (tokens) continues in a fresh chat with a short handoff: every step re-reads the whole chat. */
 export const FRESH_CHAT_AT = 100_000;
 const ECHO_WINDOW_MS = 1500;
+/** A second piece of speech within this long of the first, before any answer, is joined to it. */
+const JOIN_WINDOW_MS = 30_000;
 const BOOST_WHILE_SPEAKING = 2.4;
 const clip = (t: string, n: number): string => (t.length > n ? `${t.slice(0, n)}…` : t);
 const tail = (t: string, n: number): string => (t.length > n ? `…${t.slice(-n)}` : t);
@@ -261,19 +312,38 @@ export class VoiceAgentService {
     const problem = d.engineProblem(engine);
     if (problem) throw new Error(problem);
 
-    let viewChat: string | null = null;
+    // The saved chat of this conversation. The window's chat when it is empty (or already a saved voice chat: the talk continues
+    // there); a chat that already has work stays a worker (w1) and the talk gets a chat of its own. Workers never run in the
+    // saved chat: each gets its own, shown there as a box.
+    let record: ChatMeta | undefined;
+    let workChat: string | null = null;
     if (o.chat_id) {
       const c = d.chats.get(o.chat_id);
       if (!c || c.workspace_id !== ws.id || c.voice || c.chief || c.origin) throw new Error("That chat cannot be used for voice mode.");
-      viewChat = c.id;
+      const hasWork = !!d.turns.ledger(c.id)?.turns.length || d.turns.runningChats().includes(c.id) || d.chats.transcript(c.id).some((m) => !m.voice && !m.worker);
+      if (c.voice_record || !hasWork) record = c; else workChat = c.id;
     }
+    let madeRecord = false;
+    if (!record) {
+      madeRecord = true;
+      const dm = set.default_mode;
+      let c = d.chats.create(ws.id, dm === "full" || dm === "read" ? dm : "auto");
+      if (def.engine !== "api" || def.model || def.effort) c = d.chats.setEngine(c.id, { engine: def.engine as "api" | "claude-code" | "codex" | "antigravity" | "qoder", ...(def.model ? { model: def.model } : {}), ...(def.effort ? { effort: def.effort } : {}) }) ?? c;
+      d.chats.rename(c.id, VOICE_TITLE);
+      record = c;
+    }
+    const resumed = d.chats.transcript(record.id).filter((m) => m.voice && !m.voice.live && m.text.trim());
+    d.chats.markVoiceRecord(record.id);
+    // The list first: the window can only show a chat it knows.
+    d.broadcast({ method: "chat.changed", params: { chats: d.chats.list() } });
+    const viewChat: string | null = null;
 
     // Names the recogniser should keep whole: the project and what is in its top folder.
     const words = [ws.name, ...(d.workspaces?.() ?? []).map((w) => w.name).filter((n) => n !== ws.name).slice(0, 40)];
     try { for (const e of listDir(root, "").entries.slice(0, 40)) words.push(e.name.replace(/\.[a-z0-9]+$/i, "")); } catch { /* unreadable */ }
     let s!: Sess;
     const early: Record<string, unknown>[] = [];
-    const { session: id } = d.voice.converse({ locale: set.voice_locale, words, endMs: set.voice_end_ms }, (e) => {
+    const { session: id } = d.voice.converse({ locale: set.voice_locale, words, endMs: set.voice_end_ms, onlyMe: set.voice_only_me, strictness: set.voice_strictness }, (e) => {
       if (s && this.s === s) this.onHelper(s, e);
       else if (!s?.ended) early.push(e);
     });
@@ -283,15 +353,17 @@ export class VoiceAgentService {
       chat = this.makeBrainChat(ws.id, id, brainPick);
     } catch (e) {
       d.voice.stop(true);
+      // The chat made for this talk goes again (nothing was said in it).
+      if (madeRecord) { d.chats.remove(record.id); d.broadcast({ method: "chat.changed", params: { chats: d.chats.list() } }); }
       throw e;
     }
     s = {
-      id, workspaceId: ws.id, workspaceName: ws.name, root, brainChat: chat.id, brainPick, brainTurns: 0, convo: [], saidNow: "", viewChat, workerPick: o.worker ?? {},
+      id, workspaceId: ws.id, workspaceName: ws.name, root, brainChat: chat.id, record: record.id, liveUser: null, liveAgent: null, lastUser: null, resumeRecap: resumed.length > 0, brainPick, brainTurns: 0, convo: resumed.slice(-CONVO_KEEP).map((m) => ({ who: m.role === "user" ? "person" as const : "you" as const, text: clip(m.text, 600) })), saidNow: "", viewChat, workerPick: o.worker ?? {},
       state: "starting", hearing: false, brainTurn: null, ignoreTurn: null, pumping: false, ended: false, queue: [], buf: new SentenceStream(),
       ttsId: null, ttsOpen: false, playing: false, lastAudioEnd: 0, spoken: [], files: [], filesToBrain: new Set(), filesToWorker: new Set(),
-      workers: [], trusted: false, tokens: new Set(), tools: [], looked: new Set(), lastHeard: "", compSteps: [], compAsk: "",
+      workers: [], trusted: false, tokens: new Set(), tools: [], looked: new Set(), lastHeard: "", lastHeardAt: 0, compSteps: [], compAsk: "", budget: new ResearchBudget(),
     };
-    s.tools = [...voiceTools(this.api(s)), ...voiceBrowserTools(d.browser?.(ws.id, chat.id) ?? [], (tool, what) => this.emit(s, "act", { kind: "browse", tool, what })), this.showWorkersTool(s)];
+    s.tools = [...voiceTools(this.api(s)), ...researchTools({ budget: s.budget, rootOf: (p) => (p ? d.rootOf(this.projectNamed(p)) : s.root), chatId: chat.id, workspaceId: ws.id, ...(d.web?.() ? { web: d.web() } : {}), used: (tool, what) => this.emit(s, "act", { kind: tool.startsWith("web") ? "browse" : "peek", tool, path: what, what }) }), ...voiceBrowserTools(d.browser?.(ws.id, chat.id) ?? [], (tool, what) => this.emit(s, "act", { kind: "browse", tool, what })), this.showWorkersTool(s)];
     // The person's Mac: the agent opens apps, reads them and clicks itself (no worker), when computer use is on.
     // Opening apps and websites always works (it is only the person's own command); clicking and typing need Computer use and
     // Accessibility, and until then the agent can offer to set them up.
@@ -302,12 +374,13 @@ export class VoiceAgentService {
     }
     this.s = s;
     // Opened in a chat that already has work: that chat is worker w1 (the agent can add to it or ask about it).
-    if (viewChat) {
-      const l = d.turns.ledger(viewChat);
+    if (workChat) {
+      const l = d.turns.ledger(workChat);
       const lastTurn = l?.turns.at(-1);
-      const running = d.turns.runningChats().includes(viewChat);
+      const running = d.turns.runningChats().includes(workChat);
       if (running || lastTurn) {
-        const w = this.addWorker(s, viewChat, d.chats.get(viewChat)?.title || "This chat", ws);
+        const w = this.addWorker(s, workChat, d.chats.get(workChat)?.title || "This chat", ws);
+        this.noteWorker(s, w);
         if (running) Object.assign(w, { status: "running", startedAt: Date.now() });
         else if (lastTurn) Object.assign(w, { status: lastTurn.status === "running" ? "interrupted" : lastTurn.status, endedAt: Date.parse(lastTurn.ended_at ?? l!.updated_at), text: l!.last_reply ?? "" });
       }
@@ -318,7 +391,7 @@ export class VoiceAgentService {
     // Load the voice now (and keep it loaded while voice mode is on), so the first reply is heard from its first word.
     d.tts.warm(true);
     for (const e of early) this.onHelper(s, e);
-    return { session: id, chat_id: viewChat, picks };
+    return { session: id, chat_id: record.id, picks };
   }
 
   /** The project worked in last (its newest chat), else the first one. */
@@ -465,7 +538,7 @@ export class VoiceAgentService {
     if (!t) return;
     this.interrupt(session);
     s.heardLanguage = undefined;
-    this.heard(s, t);
+    this.heard(s, t, { typed: true });
   }
 
   /** The agent is answering: thinking, or its voice is being made or played. */
@@ -520,9 +593,14 @@ export class VoiceAgentService {
     if (s.brainTurn) { try { this.d.turns.interrupt(s.brainTurn); } catch { /* gone */ } }
     for (const t of s.tokens) this.tokens.delete(t);
     for (const w of s.workers) this.d.turns.setTrusted?.(w.chatId, false);
-    // The hidden chat is only the agent's memory of this talk; the worker chat (if any) stays.
+    // The hidden chat is only the agent's memory of this talk; the saved chat and the worker chats stay.
     setTimeout(() => { try { this.d.turns.deleteChat(s.brainChat); } catch { /* gone */ } }, 300).unref?.();
-    this.emit(s, "ended", { why, chat_id: s.viewChat ?? s.workers[0]?.chatId ?? null });
+    this.dropLive(s);
+    this.finishAgent(s, "complete");
+    this.d.chats.touch(s.record);
+    this.d.chats.flush();
+    this.d.broadcast({ method: "chat.changed", params: { chats: this.d.chats.list() } });
+    this.emit(s, "ended", { why, chat_id: s.record });
   }
 
   // ---- the helper (microphone side) ---------------------------------------------------------------------------------------------
@@ -543,27 +621,41 @@ export class VoiceAgentService {
       case "partial": {
         const text = String(e.text ?? "");
         this.emit(s, "partial", { text });
-        if (this.busyTalking(s) && this.realWords(s, text, 2)) { this.bargeIn(s); this.setState(s, "hearing"); }
+        const real = !this.busyTalking(s) || this.realWords(s, text, 2);
+        if (this.busyTalking(s) && real) { this.bargeIn(s); this.setState(s, "hearing"); }
+        // Shown live in the saved chat (the agent's own voice coming back is not).
+        if (real) this.liveHeard(s, text);
         break;
       }
+      case "ignored":
+        // Another voice (the TV, a person nearby): nothing was heard, nothing is said back.
+        s.hearing = false;
+        this.dropLive(s);
+        this.emit(s, "ignored", { why: e.why, score: e.score });
+        this.setState(s, s.brainTurn ? "thinking" : s.playing ? "speaking" : "listening");
+        break;
+      case "voice_print": this.d.log(`voice: voiceprint ${String(e.state)}${e.message ? `: ${String(e.message)}` : ""}`); this.emit(s, "voice_print", { state: e.state }); break;
       case "noise":
         s.hearing = false;
+        this.dropLive(s);
         this.setState(s, s.brainTurn ? "thinking" : s.playing ? "speaking" : "listening");
         this.wake(s);
         break;
       case "utterance": {
         s.hearing = false;
-        const text = String(e.text ?? "").trim();
-        if (!text) { this.setState(s, "listening"); this.wake(s); break; }
+        let text = String(e.text ?? "").trim();
+        if (!text) { this.dropLive(s); this.setState(s, "listening"); this.wake(s); break; }
         // The agent's own words coming back through the speakers: not the person.
         const audible = s.playing || Date.now() - s.lastAudioEnd < ECHO_WINDOW_MS;
-        if (audible && isEcho(text, s.spoken.map((x) => x.text))) { this.emit(s, "ignored", { text, why: "echo" }); this.setState(s, s.playing ? "speaking" : "listening"); this.wake(s); break; }
+        if (audible && isEcho(text, s.spoken.map((x) => x.text))) { this.dropLive(s); this.emit(s, "ignored", { text, why: "echo" }); this.setState(s, s.playing ? "speaking" : "listening"); this.wake(s); break; }
+        // Said again while the agent was still thinking and has not said a word: one message in two pieces, answered once.
+        const more = !!s.brainTurn && !s.playing && !s.ttsOpen && !s.saidNow.trim() && !!s.lastHeard && Date.now() - s.lastHeardAt < JOIN_WINDOW_MS;
         if (this.busyTalking(s)) this.bargeIn(s);
         if (this.trustByVoice(s, text)) break;
         if (this.answerByVoice(s, text)) break;
-        const language = String(e.language ?? "").split("-")[0];
-        s.heardLanguage = KITTEN_LANGUAGES.includes(language) ? language : undefined;
-        this.heard(s, text);
+        if (more) { const at = s.convo.length - 1; if (at >= 0 && s.convo[at]!.who === "person" && s.convo[at]!.text === clip(s.lastHeard, 600)) s.convo.splice(at, 1); text = joinPieces(s.lastHeard, text); }
+        s.heardLanguage = spokenKind(text);
+        this.heard(s, text, { join: more });
         break;
       }
       case "done": case "cancelled": if (!s.ended) this.end(s, ev); break;
@@ -574,6 +666,117 @@ export class VoiceAgentService {
         break;
       }
     }
+  }
+
+  // ---- the saved chat -------------------------------------------------------------------------------------------------------------
+  // Everything said is written into the voice chat as it happens, in the language it was said in. These lines are for the screen only:
+  // no engine reads them as history (ChatMessage.voice), so a worker never sees the Hindi conversation, only the English brief.
+
+  private pushLine(s: Sess, msg: ChatMessage): void {
+    const t = this.d.chats.transcript(s.record);
+    t.push(msg);
+    const keep = this.d.chats.historyMax(s.record);
+    if (t.length > keep) t.splice(0, t.length - keep);
+    this.d.chats.save(s.record);
+    this.showLine(s, msg);
+  }
+
+  /** Tells the windows about a new or changed line of the saved chat. */
+  private showLine(s: Sess, msg: ChatMessage): void {
+    this.d.broadcast({ method: "chat.voice", params: { workspace_id: s.workspaceId, chat_id: s.record, message: { ...msg, ...(msg.voice ? { voice: { ...msg.voice } } : {}) } } });
+  }
+
+  private removeLine(s: Sess, msg: ChatMessage): void {
+    const t = this.d.chats.transcript(s.record);
+    const i = t.indexOf(msg);
+    if (i >= 0) t.splice(i, 1);
+    this.d.chats.save(s.record);
+    this.d.broadcast({ method: "chat.voice", params: { workspace_id: s.workspaceId, chat_id: s.record, removed: msg.turn_id } });
+  }
+
+  private newLine(role: "user" | "assistant", text: string, voice: NonNullable<ChatMessage["voice"]>, status: ChatMessage["status"] = "complete"): ChatMessage {
+    return { role, text, turn_id: `v-${randomUUID()}`, status, voice };
+  }
+
+  /** The words being heard right now (a partial): shown live; the final words replace them. */
+  private liveHeard(s: Sess, text: string): void {
+    const t = text.trim();
+    if (!t || s.ended) return;
+    const lang = spokenKind(t);
+    if (s.liveUser) { s.liveUser.text = t; s.liveUser.voice = { lang, live: true }; this.showLine(s, s.liveUser); return; }
+    s.liveUser = this.newLine("user", t, { lang, live: true }, "streaming");
+    this.pushLine(s, s.liveUser);
+  }
+
+  /** What was heard turned out not to be for the agent (another voice, noise, the agent's own echo): the live line goes away. */
+  private dropLive(s: Sess): void {
+    if (!s.liveUser) return;
+    const m = s.liveUser;
+    s.liveUser = null;
+    this.removeLine(s, m);
+  }
+
+  /** The final words of the person: the live line becomes the message (or joins the one before it). */
+  private emitHeard(s: Sess, text: string, o: { join?: boolean; typed?: boolean } = {}): void {
+    this.emit(s, "heard", { text });
+    const lang = spokenKind(text);
+    const live = s.liveUser;
+    s.liveUser = null;
+    const prev = s.lastUser;
+    if (o.join && prev && this.d.chats.transcript(s.record).includes(prev)) {
+      // A second piece said before any answer: one message.
+      if (live) this.removeLine(s, live);
+      prev.text = text;
+      prev.voice = { lang, ...(prev.voice?.typed ? { typed: true } : {}) };
+      this.d.chats.save(s.record);
+      this.showLine(s, prev);
+      return;
+    }
+    this.finishAgent(s, "complete");
+    const m = live ?? this.newLine("user", text, { lang });
+    m.text = text;
+    m.status = "complete";
+    m.voice = { lang, ...(o.typed ? { typed: true } : {}) };
+    if (live) { this.d.chats.save(s.record); this.showLine(s, m); } else this.pushLine(s, m);
+    s.lastUser = m;
+    // The first words name the chat; later ones only bring it to the top.
+    const c = this.d.chats.get(s.record);
+    const unnamed = !c?.title || c.title === VOICE_TITLE;
+    if (c?.title === VOICE_TITLE) this.d.chats.rename(s.record, text.replace(/\s+/g, " ").trim().slice(0, 50));
+    this.d.chats.touch(s.record, text);
+    if (unnamed) this.d.broadcast({ method: "chat.changed", params: { chats: this.d.chats.list() } });
+  }
+
+  /** What the agent says (sentences going to the voice) is added to its line in the saved chat. */
+  private sayLine(s: Sess, text: string): void {
+    const t = text.trim();
+    if (!t) return;
+    if (s.liveAgent) {
+      s.liveAgent.text = `${s.liveAgent.text} ${t}`;
+      s.liveAgent.voice = { lang: spokenKind(s.liveAgent.text), live: true };
+      this.showLine(s, s.liveAgent);
+      return;
+    }
+    s.liveAgent = this.newLine("assistant", t, { lang: spokenKind(t), live: true }, "streaming");
+    this.pushLine(s, s.liveAgent);
+  }
+
+  /** The agent's line is complete (or it was cut off by the person). */
+  private finishAgent(s: Sess, status: "complete" | "interrupted"): void {
+    const m = s.liveAgent;
+    if (!m) return;
+    s.liveAgent = null;
+    m.status = status;
+    m.voice = { lang: spokenKind(m.text) };
+    this.d.chats.save(s.record);
+    this.showLine(s, m);
+  }
+
+  /** A worker started: a marker in the saved chat where its box goes (the worker has its own chat; this is display only). */
+  private noteWorker(s: Sess, w: Worker): void {
+    if (w.chatId === s.record) return;
+    this.finishAgent(s, "complete");
+    this.pushLine(s, { role: "assistant", text: "", turn_id: `v-${randomUUID()}`, status: "complete", worker: { id: w.id, chat_id: w.chatId, title: w.title } });
   }
 
   // ---- approvals answered by voice ---------------------------------------------------------------------------------------------
@@ -605,7 +808,7 @@ export class VoiceAgentService {
     const waiting = s.workers.some((w) => w.pending.length);
     const note = this.setTrust(s, v === "on", `the person said "${clip(text, 80)}"`);
     if (!waiting || text.trim().split(/\s+/).length > 14) return false; // the agent hears the words too and sees the change in <workers>
-    this.emit(s, "heard", { text });
+    this.emitHeard(s, text);
     this.remember(s, "person", text);
     s.queue.push({ kind: "heard", text: `<trust_changed>${note} Confirm in a few words.</trust_changed>` });
     this.setState(s, "thinking");
@@ -627,7 +830,7 @@ export class VoiceAgentService {
     const a = this.askedApproval(s);
     const said = a ? spokenAnswer(text) : null;
     if (!a || !said) return false;
-    this.emit(s, "heard", { text });
+    this.emitHeard(s, text);
     this.remember(s, "person", text);
     this.resolveApproval(s, a.w, a.p, said === "yes", `The person said "${clip(text, 120)}"`);
     return true;
@@ -659,9 +862,10 @@ export class VoiceAgentService {
 
   // ---- the front agent ----------------------------------------------------------------------------------------------------------
 
-  private heard(s: Sess, text: string): void {
-    this.emit(s, "heard", { text });
+  private heard(s: Sess, text: string, o: { join?: boolean; typed?: boolean } = {}): void {
+    this.emitHeard(s, text, o);
     s.lastHeard = text;
+    s.lastHeardAt = Date.now();
     // "Open Chrome" or a task done before: straight away, with no model at all.
     if (this.d.computer && !s.queue.length && !s.brainTurn) {
       void this.fast(s, text).then((done) => { if (!done && !s.ended) this.enqueue(s, text); });
@@ -706,6 +910,7 @@ export class VoiceAgentService {
   }
 
   private async runBrain(s: Sess, items: Sess["queue"]): Promise<void> {
+    s.budget.reset();
     const heard = items.filter((i) => i.kind === "heard").map((i) => i.text);
     const notes = items.filter((i) => i.kind === "note").map((i) => i.text);
     // Keep each turn small: after a few turns the agent continues in a fresh chat that starts with a short recap,
@@ -718,14 +923,13 @@ export class VoiceAgentService {
         s.brainTurns = 0;
         setTimeout(() => { try { this.d.turns.deleteChat(old); } catch { /* gone */ } }, 300).unref?.();
         recap = this.recap(s);
+        s.resumeRecap = false;
       } catch (e) { this.d.log(`voice: fresh agent chat failed: ${e instanceof Error ? e.message : String(e)}`); }
     }
+    // A talk continued from an earlier one: the agent starts with a short recap of it.
+    if (!recap && s.resumeRecap) { recap = this.recap(s); s.resumeRecap = false; }
     const selected = this.d.settings().tts_locale;
-    const fixed = KITTEN_LANGUAGES.includes(selected);
-    const language = fixed ? selected : s.heardLanguage;
-    const languageGuide = language
-      ? `Reply in ${new Intl.DisplayNames(["en"], { type: "language" }).of(language)}, using its native script.${fixed ? "" : " If the person asks for another supported language, use that language."}`
-      : "Reply in the language of the person's latest request, using its native script.";
+    const languageGuide = replyGuide(s.heardLanguage, KITTEN_LANGUAGES.includes(selected) ? selected : undefined);
     const parts: string[] = [this.workerLine(s), `<speech_language>${languageGuide}</speech_language>`, ...(recap ? [recap] : []), ...notes];
     if (s.cutOff) {
       const c = s.cutOff;
@@ -795,6 +999,7 @@ export class VoiceAgentService {
   private closeVoice(s: Sess): void {
     if (s.ttsId && s.ttsOpen) this.d.tts.finish(s.ttsId);
     s.ttsOpen = false;
+    this.finishAgent(s, "complete");
   }
 
   /** Feeds sentences to the voice; the first one opens a live voice session (and the window starts playing). */
@@ -803,7 +1008,7 @@ export class VoiceAgentService {
     try {
       if (!s.ttsId || !s.ttsOpen) {
         const settings = this.d.settings();
-        const r = this.d.tts.speakLive({ voice: settings.voice_tts_voice || settings.tts_voice, language: settings.tts_locale, hint: s.heardLanguage });
+        const r = this.d.tts.speakLive({ voice: settings.voice_tts_voice || settings.tts_voice, language: settings.tts_locale, hint: voiceHint(s.heardLanguage) });
         s.ttsId = r.session;
         s.ttsOpen = true;
         this.d.voice.vad(s.id, BOOST_WHILE_SPEAKING);
@@ -818,6 +1023,7 @@ export class VoiceAgentService {
     for (const t of sentences) s.spoken.push({ text: t, at: now });
     if (s.spoken.length > SPOKEN_KEEP) s.spoken.splice(0, s.spoken.length - SPOKEN_KEEP);
     s.saidNow += ` ${sentences.join(" ")}`;
+    this.sayLine(s, sentences.join(" "));
     this.emit(s, "say", { text: sentences.join(" ") });
     this.setState(s, "speaking");
   }
@@ -826,6 +1032,7 @@ export class VoiceAgentService {
     const snap = s.ttsId ? this.d.tts.snapshot(s.ttsId) : undefined;
     if (s.ttsId) { this.d.tts.stop(s.ttsId); s.ttsId = null; }
     s.ttsOpen = false;
+    this.finishAgent(s, "interrupted");
     if (snap && snap.sentences.length) {
       const k = Math.max(0, Math.min(snap.played, snap.sentences.length));
       s.cutOff = { said: snap.sentences.slice(0, Math.max(0, k - 1)).join(" "), partial: k > 0 ? snap.sentences[k - 1] : "", unsaid: snap.sentences.slice(k).join(" ") };
@@ -890,6 +1097,8 @@ export class VoiceAgentService {
         w.current = ev.summary ?? ev.tool ?? "working";
         w.recent.push(w.current);
         if (w.recent.length > 8) w.recent.shift();
+        w.chainTools.push({ tool: ev.tool ?? "", summary: ev.summary ?? "" });
+        if (w.chainTools.length > 200) w.chainTools.shift();
         this.emit(s, "worker", this.workerInfo(s, w));
         break;
       case "tool_end": w.current = undefined; break;
@@ -910,6 +1119,7 @@ export class VoiceAgentService {
         w.endedAt = Date.now();
         w.current = undefined;
         w.pending = [];
+        w.checking = undefined;
         if (ev.error) w.error = ev.error;
         this.emit(s, "worker", this.workerInfo(s, w));
         const mine = !!ev.turn_id && w.stoppedByAgent.delete(ev.turn_id);
@@ -920,14 +1130,60 @@ export class VoiceAgentService {
           break;
         }
         if (mine) break;
-        const files = this.filesChanged(w);
-        const took = w.startedAt ? span(Date.now() - w.startedAt) : "a while";
-        const open = this.openErrors(w);
-        const others = s.workers.filter((x) => x !== w && x.status === "running").length;
-        this.news(s, `<worker_update worker="${w.id}" title="${w.title}" status="${w.status}" took="${took}">\n${ev.type === "completed" ? "The worker's own report (its last words):" : `The worker ${ev.type === "failed" ? "failed" : "was stopped"}${w.error ? `: ${clip(w.error, 300)}` : ""}. Its last words:`}\n${tail(w.text.trim(), 1800) || "(it said nothing)"}${files.length ? `\nFiles changed: ${files.join(", ")}` : ""}${open.length ? `\nCommands that still fail: ${open.join("; ")}` : ""}\nTell the person the result in one to three sentences${s.workers.length > 1 ? `, naming the work ("${w.title}")` : ""}. Do not claim anything was verified that the worker did not say it verified.${others ? ` ${others} other worker${others === 1 ? " is" : "s are"} still running.` : ""}\n</worker_update>`);
+        // An engine that stops after a fixed number of steps says so at the end of its turn. That is not news: carry on.
+        if (ev.type === "completed" && /_\(Stopped after \d+ steps/.test(w.text.slice(-300)) && w.continues < 4) {
+          w.continues++;
+          const more = "You stopped at your step limit. Carry on with the same task from where you stopped. Do not repeat reading you already did. Work in small pieces and finish each before reading more.";
+          setImmediate(() => { try { this.sendToWorker(s, w, more, true); } catch (e) { this.d.log(`voice: continue failed: ${e instanceof Error ? e.message : String(e)}`); } });
+          break;
+        }
+        // Proof before done: Opscode checks locally (no model) and sends the worker back by itself when the work is not proven.
+        if (ev.type === "completed" && !w.readonly) { w.checking = "checking the work"; void this.verifyThenReport(s, w, ev); break; }
+        this.reportWorker(s, w, ev);
         break;
       }
     }
+  }
+
+  /** The local check after a worker's turn: not proven -> a silent fix-and-verify round (at most VERIFY_ROUNDS); else the outcome goes to the agent. */
+  private async verifyThenReport(s: Sess, w: Worker, ev: TurnEvent): Promise<void> {
+    let extra = "";
+    try {
+      const items = await this.checkWork(s, w);
+      // The person (or a queued message) sent the worker on while the check ran: that turn will report by itself.
+      if (s.ended || w.turnId !== ev.turn_id || this.running(w)) { w.checking = undefined; return; }
+      const tails = (this.d.turns.ledger(w.chatId)?.open_errors ?? []).slice(0, 3).map((c) => c.tail);
+      const v = verdictOf({ items, reply: w.text, tails, round: w.verifies });
+      if (v.kind === "retry") {
+        w.verifies++;
+        w.checking = `round ${w.verifies} of ${VERIFY_ROUNDS}: ${clip(v.reasons[0] ?? "not proven", 140)}`;
+        this.d.log(`voice: ${w.id} not proven (${v.reasons.join(" | ")}); round ${w.verifies}`);
+        this.sendToWorker(s, w, v.message, true);
+        return;
+      }
+      if (v.kind === "report") extra = `Opscode's own check${w.verifies ? ` (after sending it back ${w.verifies} time${w.verifies === 1 ? "" : "s"} to fix and verify)` : ""} still finds this NOT proven: ${v.open.join("; ")}.${v.blocker ? ` The blocker, in its words: ${v.blocker}` : ""}\nThis is NOT done. Tell the person plainly what is not proven${v.blocker ? " and the exact blocker" : ""}, and what you suggest next. Do not say it works.`;
+      else if (w.verifies) extra = `Opscode sent the worker back ${w.verifies} time${w.verifies === 1 ? "" : "s"} to fix and verify, and its local check now passes.`;
+    } catch (e) { this.d.log(`voice: done check failed: ${e instanceof Error ? e.message : String(e)}`); }
+    w.checking = undefined;
+    if (!s.ended) this.reportWorker(s, w, ev, extra);
+  }
+
+  /** Runs doneCheck on everything the worker did since the agent's last instruction. */
+  private async checkWork(s: Sess, w: Worker): Promise<CheckItem[]> {
+    const l = this.d.turns.ledger(w.chatId);
+    if (!l) return [];
+    const ws = this.d.workspace(w.workspaceId);
+    const check = this.d.doneCheck ?? runDoneCheck;
+    return check({ since: w.chainStart, root: ws ? this.d.rootOf(ws) : s.root, commands: l.commands, openErrors: l.open_errors, changed: l.files_changed, tools: w.chainTools, reply: w.text, ...(l.plan?.steps?.length ? { plan: l.plan.steps } : {}) });
+  }
+
+  /** Tells the agent a worker's turn ended (it speaks when the person is not talking). */
+  private reportWorker(s: Sess, w: Worker, ev: TurnEvent, extra = ""): void {
+    const files = this.filesChanged(w);
+    const took = w.startedAt ? span(Date.now() - w.startedAt) : "a while";
+    const open = this.openErrors(w);
+    const others = s.workers.filter((x) => x !== w && x.status === "running").length;
+    this.news(s, `<worker_update worker="${w.id}" title="${w.title}" status="${w.status}" took="${took}">\n${ev.type === "completed" ? "The worker's own report (its last words):" : `The worker ${ev.type === "failed" ? "failed" : "was stopped"}${w.error ? `: ${clip(w.error, 300)}` : ""}. Its last words:`}\n${tail(w.text.trim(), 1800) || "(it said nothing)"}${files.length ? `\nFiles changed: ${files.join(", ")}` : ""}${open.length ? `\nCommands that still fail: ${open.join("; ")}` : ""}${extra ? `\n${extra}` : ""}\nTell the person the result in one to three sentences${s.workers.length > 1 ? `, naming the work ("${w.title}")` : ""}. Do not claim anything was verified that the worker did not say it verified.${others ? ` ${others} other worker${others === 1 ? " is" : "s are"} still running.` : ""}\n</worker_update>`);
   }
 
   /** News for the agent: it speaks up as soon as the person is not talking. */
@@ -954,7 +1210,7 @@ export class VoiceAgentService {
   }
 
   private addWorker(s: Sess, chatId: string, title: string, ws: Workspace): Worker {
-    const w: Worker = { id: `w${s.workers.length + 1}`, chatId, workspaceId: ws.id, project: ws.name, title: clip(title.trim() || "Work", 60), status: "none", recent: [], pending: [], text: "", stoppedByAgent: new Set(), later: [] };
+    const w: Worker = { id: `w${s.workers.length + 1}`, chatId, workspaceId: ws.id, project: ws.name, title: clip(title.trim() || "Work", 60), status: "none", recent: [], pending: [], text: "", stoppedByAgent: new Set(), later: [], continues: 0, verifies: 0, chainStart: new Date().toISOString(), chainTools: [] };
     s.workers.push(w);
     if (s.trusted) this.d.turns.setTrusted?.(chatId, true);
     return w;
@@ -971,7 +1227,8 @@ export class VoiceAgentService {
 
   private stateOf(w: Worker): string {
     if (w.pending.length) return `waiting for the person's approval: ${w.pending.map((p) => `${clip(p.summary, 120)} (call_id ${p.call_id})`).join("; ")}`;
-    if (w.status === "running") return [`running for ${span(Date.now() - (w.startedAt ?? Date.now()))}`, w.current ? `now: ${clip(w.current, 100)}` : "thinking"].join(" · ");
+    if (w.checking && !w.pending.length && (w.status as string) === "complete") return "finished its turn; Opscode is checking the work";
+    if (w.status === "running") return [`running for ${span(Date.now() - (w.startedAt ?? Date.now()))}${w.checking ? ` (sent back by Opscode to fix and verify, ${w.checking})` : ""}`, w.current ? `now: ${clip(w.current, 100)}` : "thinking"].join(" · ");
     if (w.status === "none") return "not started";
     return `${w.status === "complete" ? "finished" : w.status} ${w.endedAt ? `${span(Date.now() - w.endedAt)} ago` : ""}`.trim();
   }
@@ -1004,28 +1261,20 @@ export class VoiceAgentService {
   /** A fresh chat for new work: the window's chat if nothing has run in it yet, else a new one (no old history to pay for). */
   private newWorkerChat(s: Sess, ws: Workspace, spec: WorkerSpec = {}): string {
     const d = this.d;
-    const v = s.viewChat;
     const custom = !!(spec.engine || spec.model || spec.effort);
-    if (v && !custom && ws.id === s.workspaceId && !s.workers.some((w) => w.chatId === v) && !d.turns.ledger(v)?.turns.length && !d.turns.runningChats().includes(v)) {
-      // Voice workers run on their own: a chat that would ask about every step moves to Auto (only risky steps ask).
-      const m = d.chats.get(v)?.mode;
-      if (!s.workerPick.mode && (m === "supervised" || m === "auto_edits")) { d.chats.setMode(v, "auto"); d.broadcast({ method: "chat.changed", params: { chats: d.chats.list() } }); }
-      return v;
-    }
     const def = d.defaultEngine();
     // What the person asked for this worker wins over the voice-mode pick, which wins over the default.
     const p = custom ? { ...s.workerPick, engine: spec.engine ?? s.workerPick.engine, model: spec.model, effort: spec.effort ?? s.workerPick.effort, account_id: spec.engine && spec.engine !== s.workerPick.engine ? undefined : s.workerPick.account_id } : s.workerPick;
     const engine = (p.engine || def.engine) as "api" | "claude-code" | "codex" | "antigravity" | "qoder";
     const dm = d.settings().default_mode;
     // Voice workers run on their own: Auto (only risky steps ask) unless the person picked a mode, or Full access / Read-only is the default.
-    let chat = d.chats.create(ws.id, p.mode ?? (dm === "full" || dm === "read" ? dm : "auto"));
+    let chat = d.chats.create(ws.id, spec.readonly ? "read" : p.mode ?? (dm === "full" || dm === "read" ? dm : "auto"));
     const model = p.model || (p.engine ? undefined : def.model);
     const effort = p.effort || (p.engine ? undefined : def.effort);
     if (engine !== "api" || model || effort) chat = d.chats.setEngine(chat.id, { engine, ...(model ? { model } : {}), ...(effort ? { effort } : {}) }) ?? chat;
     if (p.account_id && engine !== "api") chat = d.chats.pinAccount(chat.id, engine, p.account_id) ?? chat;
     // The list first: the window can only show a chat it knows.
     d.broadcast({ method: "chat.changed", params: { chats: d.chats.list() } });
-    if (!s.viewChat) { s.viewChat = chat.id; this.emit(s, "bind", { chat_id: chat.id }); }
     return chat.id;
   }
 
@@ -1054,7 +1303,9 @@ export class VoiceAgentService {
     return pack;
   }
 
-  private sendToWorker(s: Sess, w: Worker, text: string): string {
+  private sendToWorker(s: Sess, w: Worker, text: string, auto = false): string {
+    // A new instruction from the agent starts a new chain for the local check; Opscode's own fix rounds and step-limit nudges continue the old one.
+    if (!auto) Object.assign(w, { verifies: 0, checking: undefined, chainStart: new Date().toISOString(), chainTools: [] });
     const files = [...s.filesToWorker];
     const fresh = !this.d.chats.get(w.chatId)?.title;
     // Attached files live in the session's own project; a worker in another project gets them named in the message instead.
@@ -1143,6 +1394,7 @@ export class VoiceAgentService {
       if (!["low", "medium", "high", "xhigh", "max"].includes(spec.effort)) throw new Error("Effort is low, medium, high, xhigh or max.");
       out.effort = spec.effort;
     }
+    if (spec.readonly) out.readonly = true;
     return out;
   }
 
@@ -1168,10 +1420,18 @@ export class VoiceAgentService {
         if (busy.length >= MAX_RUNNING) throw new Error(`${busy.length} workers are already running (${busy.map((w) => `${w.id} "${w.title}"`).join(", ")}). Wait for one to finish, add to one with work_tell, or stop one.`);
         const ws = spec.project ? this.projectNamed(spec.project) : this.d.workspace(s.workspaceId);
         if (!ws) throw new Error("The current project is gone. Name one from projects_list.");
+        if (!spec.separate) {
+          const named = (title || brief.split("\n")[0]).replace(/^Goal:\s*/i, "");
+          const same = s.workers.find((w) => w.workspaceId === ws.id && w.status !== "none" && (this.running(w) || Date.now() - (w.endedAt ?? 0) < 3 * 3600_000) && sameWork(w.title, named));
+          if (same) throw new Error(`${same.id} "${same.title}" already has this work (${this.stateOf(same)}). Send the follow-up to it with work_tell worker "${same.id}" instead of starting another. Call work_start again with separate true only if the person clearly asked for a second, separate worker.`);
+        }
         const pick = this.checkSpec(spec);
         const w = this.addWorker(s, this.newWorkerChat(s, ws, pick), title || brief.split("\n")[0].replace(/^Goal:\s*/i, ""), ws);
+        if (spec.readonly) w.readonly = true;
+        s.budget.reset();
         this.emit(s, "act", { kind: "start", worker: w.id });
         this.sendToWorker(s, w, brief);
+        this.noteWorker(s, w);
         const meta = this.d.chats.get(w.chatId);
         const on = `${meta?.engine ?? "api"}${meta?.model ? ` ${meta.model}` : ""}${meta?.effort ? `, ${meta.effort} effort` : ""}`;
         return `Started ${w.id} ("${w.title}") in project ${ws.name}, on ${on}, in its own chat. It will report when it finishes; you will be told.${busy.length ? ` ${busy.length} other worker${busy.length === 1 ? " is" : "s are"} still running.` : ""}`;
@@ -1207,6 +1467,7 @@ export class VoiceAgentService {
       },
       modelsList: () => this.modelsList(),
       workTell: async (id, message, interrupt) => {
+        s.budget.reset();
         const w = this.pickWorker(s, id);
         this.emit(s, "act", { kind: "visit", worker: w.id });
         if (!this.running(w)) {
@@ -1244,6 +1505,21 @@ export class VoiceAgentService {
         return r.resolved ? (allow ? "Approved." : "Refused.") : "That approval had already been answered.";
       },
       workTrust: (on) => this.setTrust(s, on, on ? "the person told you to decide approvals yourself" : "the person wants to be asked again"),
+      budget: () => s.budget.take(),
+      projectHistory: (project, count) => {
+        const ws = project ? this.projectNamed(project) : this.d.workspace(s.workspaceId);
+        if (!ws) throw new Error("The current project is gone. Name one from projects_list.");
+        this.emit(s, "act", { kind: "peek", path: `${ws.name} history` });
+        const d = this.d;
+        return projectHistory({ chats: (wid) => d.chats.list(wid), transcript: (id) => d.chats.transcript(id), ledger: (id) => d.turns.ledger(id), notes: (wid) => d.notes?.(wid) ?? [], ...(d.rules ? { rules: d.rules } : {}) }, { workspaceId: ws.id, name: ws.name, root: d.rootOf(ws), count });
+      },
+      projectSummarySave: (project, text) => {
+        if (!this.d.saveSummary) throw new Error("Notes cannot be saved from voice mode here.");
+        const ws = project ? this.projectNamed(project) : this.d.workspace(s.workspaceId);
+        if (!ws) throw new Error("The current project is gone. Name one from projects_list.");
+        this.d.saveSummary(ws.id, summaryTitle(ws.name), text.trim(), s.brainChat);
+        return `Saved the summary of ${ws.name} as a note. It is a draft until the person keeps it in Memory; project_history shows it from now on.`;
+      },
       peeked: (path) => this.emit(s, "act", { kind: "peek", path }),
       browsed: (tool) => this.emit(s, "act", { kind: "browse", tool }),
     };

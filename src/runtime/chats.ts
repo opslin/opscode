@@ -79,6 +79,18 @@ export class ChatStore {
     return { ...c };
   }
 
+  /** Marks a chat as holding a saved voice conversation (one more voice session ran in it). */
+  markVoiceRecord(id: string): ChatMeta | undefined {
+    const c = this.get(id);
+    if (!c) return undefined;
+    c.voice_record = { sessions: (c.voice_record?.sessions ?? 0) + 1 };
+    this.saveMeta();
+    return { ...c };
+  }
+
+  /** How many messages a chat keeps: a saved voice conversation keeps far more (every spoken line counts). */
+  historyMax(id: string): number { return this.get(id)?.voice_record ? LIMITS.VOICE_RECORD_MAX_MESSAGES : LIMITS.TURN_HISTORY_MAX_MESSAGES; }
+
   /** Marks a chat as a second-model review's hidden chat. */
   setReview(id: string, review: { of: string }): ChatMeta | undefined {
     const c = this.get(id);
@@ -303,7 +315,8 @@ export class ChatStore {
     for (const id of [...this.dirty]) {
       const m = this.messages.get(id);
       if (m && this.get(id)) {
-        const trimmed = m.length > LIMITS.TURN_HISTORY_MAX_MESSAGES ? m.slice(-LIMITS.TURN_HISTORY_MAX_MESSAGES) : m;
+        const max = this.historyMax(id);
+        const trimmed = m.length > max ? m.slice(-max) : m;
         try {
           // Test hook: while this file exists, saving fails as on a full disk.
           if (process.env.OPSCODE_FAKE_DISK_FULL && existsSync(process.env.OPSCODE_FAKE_DISK_FULL)) throw new Error("ENOSPC: no space left on device, write (test)");

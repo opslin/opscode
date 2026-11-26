@@ -357,6 +357,16 @@ async function main(): Promise<void> {
         // The voice agent opens and reads pages itself; "full" here only switches off the worker's approval cards, which a
         // hidden chat could not show. voiceagent/browser.ts adds its own rule for sites outside this computer.
         browser: (workspaceId, chatId) => (devices.available() ? browserTools(devices, { workspaceId, chatId, mode: () => "full" }) : undefined),
+        // Research and memory for the agent: the same web host the chats use, the saved notes, a place to keep the project summary.
+        web: () => webHost,
+        notes: (wid) => memory.list().filter((n) => (n.scope === "global" || n.scope === wid) && (n.state === "kept" || n.pinned || /summary/i.test(n.title))).map((n) => ({ title: n.title, body: n.body, state: n.state, ...(n.kind ? { kind: n.kind } : {}), updated_at: n.updated_at })),
+        saveSummary: (wid, title, body, chatId) => {
+          if (!memoryOn()) throw new Error("Memory is off (Settings), so nothing can be saved.");
+          const old = memory.list().find((n) => n.scope === wid && n.title === title);
+          if (old) memory.update(old.id, { body: body.slice(0, 2000) });
+          else memory.add({ title, body: body.slice(0, 2000), scope: wid, state: "draft", kind: "fact", source: { by: "chat", chat_id: chatId } });
+        },
+        rules: (root) => { try { const b = compileBrain(root, { tasteFile: join(boot.stateDir, "taste.md") }); return b.parts.map((p) => p.label).slice(0, 6).join(", "); } catch { return ""; } },
       });
       automations = new AutomationRunner({
         stateDir: boot.stateDir,
