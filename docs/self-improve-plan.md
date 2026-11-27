@@ -2,6 +2,8 @@
 
 Status: parts 1, 2 and 3 built 2026-11-26 (all three installed); parts 4-6 not started.
 
+> **2026-11-27 v2:** [self-improve-v2-plan.md](self-improve-v2-plan.md) adds the lesson loop, the model-routing fixes (Saver ran Opus: 28 M tokens), chief/worker/advisor split, skills.sh trigger and a live Upgrade conversation; it revises audit Parts 6-8.
+>
 > **2026-11-27 update:** a real-data audit found more problems and changed the order. See [quality-audit-2026-11-27.md](quality-audit-2026-11-27.md): new Part 1b (fix the measuring), Parts 4-5 with the restart/resume lessons, and new Parts 6-9 (permission taste, research-first and model policy, words and project facts, screen feel).
 
 ## What you asked for

@@ -431,6 +431,8 @@ export interface ChatUsage {
   input_tokens: number;
   output_tokens: number;
   cached_tokens: number;
+  /** Tokens written to the provider's cache so far (already inside input_tokens). Claude Code reports it; Codex does not. */
+  cache_write?: number;
   /** Tokens in the model's context after the last request, and the window size, when the engine says. */
   context_tokens?: number;
   context_window?: number;

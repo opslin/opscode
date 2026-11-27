@@ -303,6 +303,7 @@ export class ClaudeCodeEngine implements Engine {
           input_tokens: usage.input_tokens + (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0),
           output_tokens: usage.output_tokens + (u.output_tokens ?? 0),
           cached_tokens: usage.cached_tokens + (u.cache_read_input_tokens ?? 0),
+          cache_write: (usage.cache_write ?? 0) + (u.cache_creation_input_tokens ?? 0),
         };
         const iters = Array.isArray((u as unknown as { iterations?: unknown[] }).iterations) ? ((u as unknown as { iterations: Record<string, number>[] }).iterations) : [];
         const last = iters.at(-1);

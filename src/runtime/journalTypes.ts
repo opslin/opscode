@@ -10,7 +10,8 @@ export type JournalKind =
   | "voice"         // voice-mode events worth counting
   | "worker"        // voice-agent worker events (auto-continue, auto-verify, blocked, long approval wait)
   | "crash"         // runtime fatal, window error, helper exit
-  | "upgrade";      // self-upgrade lifecycle (part 5)
+  | "upgrade"       // self-upgrade lifecycle (part 5)
+  | "handoff";      // a model switch: the brief, the new worker's questions and the answers
 
 export interface JournalBase {
   /** ISO time. */
@@ -24,7 +25,13 @@ export interface JournalBase {
   model?: string;
 }
 
-export interface TurnEvent extends JournalBase { kind: "turn"; status: "complete" | "failed" | "interrupted" | "step_limit"; ms: number; tokens_in?: number; tokens_out?: number; error?: string; voice?: boolean }
+export interface TurnEvent extends JournalBase {
+  kind: "turn"; status: "complete" | "failed" | "interrupted" | "step_limit"; ms: number; tokens_in?: number; tokens_out?: number; error?: string; voice?: boolean;
+  /** What tokens_in is made of: read at full price, read from the cache, written to the cache (Claude Code only). */
+  fresh?: number; cache_read?: number; cache_write?: number;
+  /** With Auto model: what the message was routed as, and the tier. */
+  role?: string; tier?: string;
+}
 export interface ProofEvent extends JournalBase { kind: "proof"; fails: string[]; warns: string[] }
 export interface CommandEvent extends JournalBase { kind: "command"; cmd: string; exit: number | null; loop?: number; tail?: string }
 export interface RepeatEvent extends JournalBase { kind: "repeat"; text: string; earlier: string; score: number; cue?: string }
@@ -38,7 +45,15 @@ export interface WorkerEvent extends JournalBase { kind: "worker"; what: "auto_c
 export interface CrashEvent extends JournalBase { kind: "crash"; where: "runtime" | "window" | "helper" | "engine"; message: string; stack?: string }
 export interface UpgradeEvent extends JournalBase { kind: "upgrade"; what: "built" | "tested" | "shipped" | "healthy" | "rolled_back" | "failed"; version?: string; detail?: string }
 
-export type JournalEvent = TurnEvent | ProofEvent | CommandEvent | RepeatEvent | RecallEvent | VoiceEvent | WorkerEvent | CrashEvent | UpgradeEvent;
+export interface HandoffEvent extends JournalBase {
+  kind: "handoff"; what: "brief" | "question" | "answer" | "skipped" | "plan_stop";
+  from?: string; to?: string; tokens?: number;
+  /** For an answer: quoted from the record, looked up by the second model, or not in the record. */
+  how?: "quoted" | "escalated" | "not_found";
+  text?: string;
+}
+
+export type JournalEvent = TurnEvent | ProofEvent | CommandEvent | RepeatEvent | RecallEvent | VoiceEvent | WorkerEvent | CrashEvent | UpgradeEvent | HandoffEvent;
 
 /** Text fields are clipped to this many characters before writing (no whole messages, no secrets). */
 export const JOURNAL_TEXT_MAX = 300;

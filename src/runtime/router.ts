@@ -75,8 +75,9 @@ export function decide(i: RouteIn): Decision {
   if ((i.openErrors > 0 || i.lastCheckRed || (i.hasHistory && FIXWORD.test(text))) && i.hasHistory && (FIXWORD.test(text) || i.openErrors > 0 || i.lastCheckRed)) {
     const from = i.lastTier ?? "base";
     reasons.push(i.openErrors > 0 ? "a command still fails" : i.lastCheckRed ? "the last check was red" : "you said it is still wrong");
-    reasons.push(`one tier above the last model (${from})`);
-    return { role: "fix", tier: max("base", up(from)), reasons, stay: false };
+    // Opus already had a go: there is no tier above it, and staying on it made one "fix" after another run on Opus.
+    reasons.push(from === "opus" ? "the last model was Opus: a fix does not start on Opus again" : `one tier above the last model (${from})`);
+    return { role: "fix", tier: from === "opus" ? "frontier" : max("base", up(from)), reasons, stay: false };
   }
 
   // The go-ahead for a plan that is waiting: build its next step; a hard step goes to the higher tier.
@@ -123,11 +124,16 @@ export function decide(i: RouteIn): Decision {
   return { role: "build", tier: "base", reasons: ["a normal change"], stay: false };
 }
 
-export interface Chosen { engine: "claude-code" | "codex"; model?: string; effort?: string }
+export interface Chosen { engine: "claude-code" | "codex"; model?: string; effort?: string; /** The tier it really runs on, when the level lowered it. */ tier?: RouteTier }
 
 /** The tier as an engine, model and effort. Codex is used only for build/chore when the person turned it on and it is installed with that model. */
 export function chooseModel(level: AutoLevel, d: Decision, o: { codexForBuild: boolean; codexModelIds: string[]; opusBlocked: boolean; opusToday?: number }): Chosen & { note?: string } {
   const mode: Mode = MODES[LEVEL_MODE[level]];
+  // Saver promises "Sonnet for almost everything": it never picks Opus by itself, not even for a plan.
+  if (level === "saver" && d.tier === "opus") {
+    const c = chooseModel(level, { ...d, tier: "frontier" }, o);
+    return { ...c, tier: "frontier", note: "Saver does not use Opus: this runs one tier down." };
+  }
   const useCodex = o.codexForBuild && (d.role === "build" || d.role === "chore") && o.codexModelIds.length > 0;
   if (useCodex) {
     const k = d.tier === "fast" ? "fast" : d.tier === "base" ? "base" : "frontier";

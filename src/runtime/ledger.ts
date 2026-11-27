@@ -10,6 +10,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } 
 import { join } from "node:path";
 import { ensurePrivateDir, readJson, writeJsonAtomic } from "./jsonFile";
 import { commandPassed, jotFailedCommand } from "./journal";
+import { commandParts, commandWords } from "./engines/safety";
 
 export interface LedgerCommand {
   cmd: string;
@@ -92,7 +93,7 @@ export type LedgerView = Ledger & { open_errors: LedgerCommand[] };
 const CAP = { steps: 30, step: 300, decisions: 12, decision: 400, next: 600, notes: 3000, files: 80, commands: 12, users: 6, turns: 20, denied: 6, goal: 1200, user: 1500, reply: 2000, detail: 400 } as const;
 
 const READ_TOOLS = new Set(["Read", "read_file"]);
-const WRITE_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit", "write_file"]);
+export const WRITE_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit", "write_file"]);
 const CMD_TOOLS = new Set(["Bash", "run_command"]);
 
 const SECRET_PATTERNS: [RegExp, string][] = [
@@ -128,6 +129,35 @@ export function unwrapCommand(cmd: string): string {
 export function exitCode(output: string): number | null {
   const m = /\(exit (-?\d+)\)\s*$/.exec(output) ?? /^Exit code (-?\d+)/m.exec(output);
   return m ? Number(m[1]) : null;
+}
+
+/** Programs that only look: their "no" (a missing file, no match) is an answer, not broken work. */
+const PROBES = new Set(["ls", "cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "find", "du", "df", "wc", "stat", "test", "[", "which", "file", "sleep", "echo", "printf", "pwd", "cd", "true", "sort", "uniq", "cut", "tr"]);
+/** A part that only looks: a probe program that writes nothing (`> /dev/null` and `2>&1` are fine) and runs nothing else. */
+function looksOnly(part: string): boolean {
+  const bare = part.replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, "q");
+  if (/\$\(|`/.test(bare)) return false;
+  if (/>/.test(bare.replace(/\d?>>?\s*\/dev\/null/g, "").replace(/\d>&\d/g, ""))) return false;
+  const [program = "", ...rest] = commandWords(part);
+  if (program === "find" && rest.some((a) => /^-(delete|exec|execdir|ok|okdir|fprint\w*|fls)$/.test(a))) return false;
+  return PROBES.has(program);
+}
+
+/**
+ * Whether a failed command says something is broken. It does not when it never ran (the engine's tool blocked it), when
+ * every part of it only looks (`grep` with no match, `du` of a missing folder), or when it is `ls x && …` and the look
+ * itself said no, so the rest never ran. Everything else counts: tests, builds, deploys, migrations, scripts.
+ */
+export function countsAsFailure(c: { cmd: string; tail: string }): boolean {
+  if (c.tail.includes("<tool_use_error>Blocked")) return false;
+  const parts = commandParts(c.cmd).filter((p) => !/^#/.test(p));
+  if (!parts.length) return true;
+  if (parts.every(looksOnly)) return false;
+  const first = parts.find((p) => !/^cd\s/.test(p))!;
+  const program = commandWords(first)[0] ?? "";
+  const guard = looksOnly(first) && c.cmd.slice(c.cmd.indexOf(first) + first.length).trimStart().startsWith("&&");
+  const lines = c.tail.split("\n").filter((l) => l.trim() && !/^Exit code \d+$/.test(l.trim()));
+  return !(guard && lines.length > 0 && lines.every((l) => l.startsWith(`${program}: `)));
 }
 
 /** Which files a writing or reading card is about ("Edit a.ts, b.ts", "Write x", "Read y"). */
@@ -253,7 +283,7 @@ export class LedgerStore {
     const copy = JSON.parse(JSON.stringify(l)) as Ledger;
     const open: LedgerCommand[] = [];
     copy.commands.forEach((c, i) => {
-      if (!c.ok && !copy.commands.slice(i + 1).some((d) => d.cmd === c.cmd && d.ok)) open.push(c);
+      if (!c.ok && countsAsFailure(c) && !copy.commands.slice(i + 1).some((d) => d.cmd === c.cmd && d.ok)) open.push(c);
     });
     return { ...copy, open_errors: open };
   }

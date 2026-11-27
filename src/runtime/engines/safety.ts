@@ -45,7 +45,7 @@ const SQL_WRITE = /\b(insert|update|delete|drop|alter|truncate|create|grant|revo
 const SQL_READ = /^\s*(select|with|explain|show|table|values|\\d|\\l|\\dt|\\x)/i;
 
 /** Splits on ; && || | and newlines, outside quotes. */
-function parts(cmd: string): string[] {
+export function commandParts(cmd: string): string[] {
   const out: string[] = [];
   let cur = "";
   let q: string | null = null;
@@ -66,7 +66,7 @@ function parts(cmd: string): string[] {
 }
 
 /** Words of one simple command, quotes removed (good enough for classification). */
-function words(s: string): string[] {
+export function commandWords(s: string): string[] {
   const out: string[] = [];
   const re = /"((?:\\.|[^"\\])*)"|'([^']*)'|(\S+)/g;
   let m: RegExpExecArray | null;
@@ -95,7 +95,7 @@ function simpleSafe(seg: string, o: Opts, depth: number): boolean {
   // Redirects: writing to a file outside the project or scratch places is not a plain read.
   for (const m of seg.matchAll(/(?:^|\s)\d?>{1,2}\s*("([^"]*)"|'([^']*)'|(\S+))/g)) if (!safeTarget(m[2] ?? m[3] ?? m[4] ?? "", o)) return false;
   const clean = seg.replace(/(?:^|\s)\d?>{1,2}\s*("[^"]*"|'[^']*'|\S+)/g, " ").replace(/(?:^|\s)<\s*\S+/g, " ");
-  let w = words(clean);
+  let w = commandWords(clean);
   while (w.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(w[0]!)) w = w.slice(1); // FOO=bar cmd
   if (!w.length) return true;
   const [prog, ...rest] = w;
@@ -153,7 +153,7 @@ function simpleSafe(seg: string, o: Opts, depth: number): boolean {
 }
 
 function safe(cmd: string, o: Opts, depth: number): Verdict {
-  const segs = parts(cmd);
+  const segs = commandParts(cmd);
   if (!segs.length) return "ask";
   return segs.every((s) => simpleSafe(s, o, depth)) ? "safe" : "ask";
 }
@@ -216,7 +216,7 @@ const DEPLOY_NAME = /(^|[\s/:])(deploy|publish|release|ship)[\w:.-]*(\s|$)/i;
 
 function riskOne(seg: string, root: string | undefined, depth: number): Risk {
   if (depth > 4) return "medium";
-  const w0 = words(seg.replace(/(?:^|\s)\d?>{1,2}\s*("[^"]*"|'[^']*'|\S+)/g, " "));
+  const w0 = commandWords(seg.replace(/(?:^|\s)\d?>{1,2}\s*("[^"]*"|'[^']*'|\S+)/g, " "));
   let w = w0;
   while (w.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(w[0]!)) w = w.slice(1);
   if (!w.length) return "low";
@@ -336,7 +336,7 @@ export function riskOf(cmdIn: string, root?: string, depth = 0): Risk {
   let worst: Risk = hd.risk;
   // Command substitutions run too: check what is inside them as well.
   const inner = [...cmd.matchAll(/\$\(([^()]*)\)|`([^`]*)`/g)].map((m) => m[1] ?? m[2] ?? "");
-  for (const seg of [...parts(cmd), ...inner.flatMap((x) => parts(x))]) {
+  for (const seg of [...commandParts(cmd), ...inner.flatMap((x) => commandParts(x))]) {
     const r = riskOne(seg, root, depth);
     worst = worse(worst, r);
     if (worst === "high") break;

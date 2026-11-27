@@ -91,6 +91,11 @@ export function jot(ev: JournalInput): void {
   } catch { /* never into the caller */ }
 }
 
+/** Today's events of the running journal (empty before initJournal). */
+export function todaysEvents(): JournalEvent[] {
+  return state ? readJournal(join(state.dir, ".."), localDay()) : [];
+}
+
 /** Deletes journal files older than `keepDays` days (by the date in the file name). Returns how many went. Never throws. */
 export function pruneJournal(stateDir: string, keepDays = JOURNAL_KEEP_DAYS, today: Date = new Date()): number {
   let gone = 0;
