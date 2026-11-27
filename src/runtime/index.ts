@@ -4,7 +4,7 @@
 
 import { upgradeTools, type UpgradeToolDeps } from "./upgrade";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { execFile } from "node:child_process";
 import { createReadStream, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { READY_LINE, type Bootstrap } from "../shared/protocol";
@@ -259,7 +259,7 @@ async function main(): Promise<void> {
       mcp.ownWeb = () => settings.get().web_research;
       const webHost: WebHost = { providers: () => mcp.webProviders(), call: (id, tool, args, signal) => mcp.call(id, tool, args, signal), on: () => mcp.webOn() };
       // The Upgrade chat's own read-only tools (upgrade.ts): the report, the journal, other chats and their ledgers.
-      const upgradeToolDeps: UpgradeToolDeps = { stateDir: boot.stateDir, chats, ledger: (id) => ledger.get(id), workspaceName: (id) => workspaces.get(id)?.name ?? "?" };
+      const upgradeToolDeps: UpgradeToolDeps = { stateDir: boot.stateDir, appLogDir: join(dirname(boot.stateDir), "logs"), chats, ledger: (id) => ledger.get(id), workspaceName: (id) => workspaces.get(id)?.name ?? "?" };
       // The base tools every chat gets (browser, simulators, skills, checkpoints, images).
       const baseTools = (scope: ToolScope): Tool[] => [...(devices.available() ? browserTools(devices, scope) : []), ...(sims?.hasDevices() ? [iosTool(sims, scope)] : []), ...skillFinderTools(skillFinder, scope), checkpointTool(ledger, scope), imageTool(imageGen), askTool(), historyTool((id) => chats.transcript(id), scope), ...codeTools(scope), ...webTools(scope, webHost), ...(chats.get(scope.chatId)?.upgrade ? upgradeTools(upgradeToolDeps, scope) : [])];
       // The person's own MCP servers (Firecrawl, TinyFish, GitHub, ...) as Opscode tools: one definition for every model. Approvals follow the
@@ -326,7 +326,40 @@ async function main(): Promise<void> {
             if (await askAccess()) return "Computer use is on and Accessibility is allowed. It works from the next voice session (say End, then start again).";
             return "Computer use is on. System Settings → Accessibility is open: the person must turn on Opscode there themselves, then start voice mode again.";
           },
-          tools: (o) => handsTools(hands, computer.store, { key: o.key, onStep: o.onStep, onAct: (summary, at) => { o.onAct(summary); computerAct({ source: "voice" }).onAct(summary, at); }, onTarget: computerAct({ source: "voice" }).onTarget }),
+          tools: (o) => {
+            const activity = computerAct({ source: "voice" });
+            const semantic = handsTools(hands, computer.store, { key: o.key, onStep: o.onStep, onAct: (summary, at) => { o.onAct(summary); activity.onAct(summary, at); }, onTarget: activity.onTarget });
+            if (!computer.driver) return semantic;
+            const visual = computerTools(computer.driver, computer.store)
+              .filter((t) => t.def.name === "computer_screenshot" || t.def.name === "computer_click")
+              .map((t): Tool => {
+                const click = t.def.name === "computer_click";
+                return {
+                  ...t,
+                  def: click ? { ...t.def, name: "computer_click_at", description: "Click a visible point in the latest computer_screenshot. Afterward, take a new screenshot or read the app to verify the result." } : t.def,
+                  gate: async (i) => computer.store.enabled() ? t.gate!(i) : { rule: "deny", summary: t.describe(i).summary, reason: "Computer use is off in Opscode." },
+                  async run(i, ctx) {
+                    const { summary } = t.describe(i);
+                    const app = ctx.approvedApp;
+                    o.onAct(summary);
+                    activity.onAct(summary, { app });
+                    try {
+                      if (!click && process.env.OPSCODE_COMPUTER_DRIVER !== "mock" && (await hands.check()).screen === false) {
+                        throw new Error("macOS Screen Recording is off for Opscode. Enable it in System Settings → Privacy & Security → Screen & System Audio Recording.");
+                      }
+                      const result = await t.run(i, ctx);
+                      activity.onTarget({ app, ok: !result.is_error });
+                      return result;
+                    } catch (e) {
+                      const error = e instanceof Error ? e.message : String(e);
+                      activity.onTarget({ app, ok: false, error });
+                      return { output: error, is_error: true };
+                    }
+                  },
+                };
+              });
+            return [...semantic, ...visual];
+          },
           instant: async (text) => {
             const cmd = parseInstant(text);
             if (!cmd) return null;
@@ -367,6 +400,7 @@ async function main(): Promise<void> {
         // The voice agent opens and reads pages itself; "full" here only switches off the worker's approval cards, which a
         // hidden chat could not show. voiceagent/browser.ts adds its own rule for sites outside this computer.
         browser: (workspaceId, chatId) => (devices.available() ? browserTools(devices, { workspaceId, chatId, mode: () => "full" }) : undefined),
+        diagnostics: () => upgradeTools(upgradeToolDeps),
         // Research and memory for the agent: the same web host the chats use, the saved notes, a place to keep the project summary.
         web: () => webHost,
         notes: (wid) => memory.list().filter((n) => (n.scope === "global" || n.scope === wid) && (n.state === "kept" || n.pinned || /summary/i.test(n.title))).map((n) => ({ title: n.title, body: n.body, state: n.state, ...(n.kind ? { kind: n.kind } : {}), updated_at: n.updated_at })),

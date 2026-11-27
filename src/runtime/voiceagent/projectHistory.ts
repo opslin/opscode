@@ -52,7 +52,31 @@ function statusOf(l: LedgerView | undefined, msgs: readonly ChatMessage[]): stri
   return st === "complete" ? "finished" : st === "running" ? "running or cut off" : st;
 }
 
-export function projectHistory(d: HistoryDeps, o: { workspaceId: string; name: string; root: string; count?: number; now?: number }): string {
+/** Find earlier conversations by title or something that was said, including saved voice records. */
+export function savedChatHistory(d: Pick<HistoryDeps, "chats" | "transcript">, o: { workspaceId: string; name: string; count: number; query?: string }): string {
+  const q = o.query?.trim().toLowerCase() ?? "";
+  const count = Math.max(1, Math.min(8, Math.floor(o.count)));
+  const rows: string[] = [];
+  const chats = d.chats(o.workspaceId).filter((c) => !c.voice && !c.review && !c.origin && !c.upgrade)
+    .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  for (const c of chats) {
+    const msgs = d.transcript(c.id).filter((m) => !m.event && !m.worker && !m.voice?.live && m.text.trim());
+    const matches = q ? msgs.filter((m) => plainText(m.text).toLowerCase().includes(q)) : msgs;
+    const titleMatches = q && c.title.toLowerCase().includes(q);
+    if (!matches.length && (!titleMatches || !c.voice_record && !msgs.length)) continue;
+    const excerpts = (matches.length ? matches : msgs).slice(-3).map((m) => {
+      const text = plainText(m.text);
+      const at = q ? text.toLowerCase().indexOf(q) : -1;
+      const start = Math.max(0, at - 140);
+      return `   ${m.role}: ${start ? "…" : ""}${clip(text.slice(start), 250)}`;
+    });
+    rows.push([`"${c.title}" · ${c.voice_record ? "voice chat" : "chat"} · ${day(c.updated_at)} · ${c.id}`, ...excerpts].join("\n"));
+    if (rows.length >= count) break;
+  }
+  return [`Saved chats in project "${o.name}" (newest first)`, ...rows.length ? rows : ["No matching saved chats."]].join("\n\n");
+}
+
+export function projectHistory(d: HistoryDeps, o: { workspaceId: string; name: string; root?: string; count?: number; now?: number }): string {
   const count = Math.max(1, Math.min(8, Math.floor(o.count ?? 5)));
   const voice = voiceWorkerChats(d, o.workspaceId);
   const rows = d.chats(o.workspaceId)
@@ -87,7 +111,7 @@ export function projectHistory(d: HistoryDeps, o: { workspaceId: string; name: s
   else rest.push(`No project or database summary is saved. If you need one (what the apps are, where the screens and models live, how to run and test), send a read-only worker to inspect the project and report it (work_start with readonly true), then save what it reports with project_summary_save.`);
   const others = notes.filter((n) => n !== summary).slice(0, 6);
   if (others.length) rest.push(`Saved notes:\n${others.map((n) => `- ${n.title ? `${n.title}: ` : ""}${clip(plainText(n.body), 220)}`).join("\n")}`);
-  const rules = d.rules?.(o.root);
+  const rules = o.root ? d.rules?.(o.root) : undefined;
   if (rules) rest.push(`Rules files: ${rules}`);
   // The notes and the summary always fit; it is the list of old chats that is cut.
   const tail = rest.join("\n");

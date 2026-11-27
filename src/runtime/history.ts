@@ -10,11 +10,15 @@ import type { ToolScope } from "./turns";
 /** One searchable piece of the chat: a message of the person, a reply's text, or one tool call with its output. */
 export interface HistoryItem { n: number; who: string; text: string }
 
-export function historyItems(messages: readonly ChatMessage[]): HistoryItem[] {
+export function historyItems(messages: readonly ChatMessage[], options?: { includeVoice: boolean }): HistoryItem[] {
   const out: HistoryItem[] = [];
   messages.forEach((m, i) => {
     const n = i + 1;
-    if (m.voice || m.worker) return; // voice mode's spoken lines are for the screen only
+    if (m.worker) return;
+    if (m.voice) {
+      if (options?.includeVoice && !m.voice.live && m.text.trim()) out.push({ n, who: m.role === "user" ? "user in voice mode" : "voice agent", text: m.text });
+      return;
+    }
     if (m.role === "user") {
       out.push({ n, who: m.event ? "Opscode note" : "the user", text: m.text });
       return;

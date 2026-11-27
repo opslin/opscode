@@ -35,7 +35,7 @@ export interface WorkerApi {
   /** Takes one research look from this brief's budget; a sentence to give back instead of looking when the budget is gone. */
   budget?(): string | undefined;
   /** The last workers of a project and what is saved about it. */
-  projectHistory?(project: string | undefined, count: number): string;
+  projectHistory?(project: string | undefined, count: number, savedChats: boolean, query?: string): string;
   /** Saves the project / database summary as a note. */
   projectSummarySave?(project: string | undefined, text: string): string;
   /** For the window's animation: the agent looked at a file / used the browser. */
@@ -154,10 +154,10 @@ export function voiceTools(api: WorkerApi): Tool[] {
 
     // ---- project memory (only when the service offers it) ----
     ...(api.projectHistory ? [tool("project_history",
-      "What the last workers of a project did (their goal, the end of their report, files changed, commands that still fail) plus what Opscode has saved about the project: notes and a project / database summary. Call it FIRST when the person asks for work in a project, before you look at code, so you build on what is known. It says so when no summary exists.",
-      { project: s("Which project (a name or id from projects_list). Leave out for the current project."), count: { type: "number", description: "How many workers back (default 5, at most 8)." } }, [],
+      "Read earlier worker reports and saved project notes. Call it first before briefing a worker. For an earlier conversation or session, set chats true to retrieve saved chats (including voice), optionally searching by title or words from the conversation.",
+      { project: s("Which project (a name or id from projects_list). Leave out for the current project."), count: { type: "number", description: "How many recent results (default 5, at most 8)." }, chats: { type: "boolean", description: "Show saved chat transcripts as excerpts instead of worker reports." }, query: s("Optional title or transcript text to match in saved chats.") }, [],
       (i) => `Project history${typeof i.project === "string" && i.project ? `: ${clip(i.project, 30)}` : ""}`,
-      (i) => ok(api.projectHistory!(typeof i.project === "string" && i.project.trim() ? i.project.trim() : undefined, typeof i.count === "number" ? i.count : 5)))] : []),
+      (i) => ok(api.projectHistory!(typeof i.project === "string" && i.project.trim() ? i.project.trim() : undefined, typeof i.count === "number" && Number.isFinite(i.count) ? i.count : 5, i.chats === true, typeof i.query === "string" ? clip(i.query.trim(), 200) : undefined)))] : []),
     ...(api.projectSummarySave ? [tool("project_summary_save",
       "Save a short project / database summary (what the apps are, where the main screens, models and API live, how to run and test, known traps) so the next brief starts from it. Only text that a worker reported or you checked yourself; at most about 1500 characters. Replaces the earlier summary.",
       { project: s("Which project. Leave out for the current project."), text: s("The summary, short and factual: real folder and file names.") }, ["text"],

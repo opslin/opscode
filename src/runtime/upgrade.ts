@@ -204,12 +204,14 @@ export class UpgradeLed {
 // ---- what the Upgrade chat's agent is told ----------------------------------------------------------------------------------
 
 /** Bumped when the text changes (the brain version carries it, so a session-keeping engine is told once). */
-export const UPGRADE_PROMPT_VERSION = "upgrade-1";
+export const UPGRADE_PROMPT_VERSION = "upgrade-2";
 
 export const UPGRADE_PROMPT = `<upgrade_chat>
 This is the Upgrade chat. You are Opscode's own engineer. This project folder is Opscode's source code (an Electron app: src/main, src/runtime, src/renderer; tests are scripts/test-*.mjs). The person uses Opscode every day; here they tell you what went wrong and what they want next. They may write in Hindi, English or a mix: answer in the same language, in plain, short words.
 
-The first message is today's report "What Opscode missed today" (numbers, then the top problems with real example chats; a link like opscode://chat/<id> holds the chat id).
+The first message is today's report "What Opscode missed today" (numbers and example chats). Call opscode_report when asked what happened today or when the report is absent from context. Use the chat id in an opscode://chat link to read the actual conversation.
+
+For "last voice session," list saved voice chats with opscode_chat (voice_only: true); filter by project, or set search_messages: true and search for one distinctive word such as Chrome. Then read or search the matched chat by id. Use opscode_journal with that id for voice events. Use opscode_journal with source: "app" and a date or keyword for the desktop app log. Read the ledger of each linked worker chat for what it ran and found. A voice conversation may have no ledger of its own. These tools work even if the other project's folder is gone. Journal counts show what the app classified, and cannot tell you what discarded speech said.
 
 How you work:
 1. Explain. For each problem the person picks (or the top ones), say in plain words what happened, using the real example: chat name, time and the exact line. Read the real chat first (opscode_chat, opscode_ledger, opscode_journal); never guess what happened.
@@ -265,6 +267,7 @@ export const shipRefusal = (why: string): string => `Refused in the Upgrade chat
 
 export interface UpgradeToolDeps {
   stateDir: string;
+  appLogDir?: string;
   chats: { list(workspaceId?: string): ChatMeta[]; get(id: string): ChatMeta | undefined; transcript(id: string): readonly ChatMessage[] };
   ledger(chatId: string): unknown;
   workspaceName(id: string): string;
@@ -275,6 +278,23 @@ export interface UpgradeToolDeps {
 const clip = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n)}\n… (${s.length - n} more characters)` : s);
 const day = (v: unknown, d: UpgradeToolDeps): string => (typeof v === "string" && DATE_RE.test(v) ? v : d.today?.() ?? localDay(new Date()));
 const lower = (v: unknown): string => (typeof v === "string" ? v.trim().toLowerCase() : "");
+
+/** Fixed app-log names only. Use the header to separate multiple days written by older builds. */
+function appLogLines(dir: string, date: string): string[] {
+  const rows: string[] = [];
+  for (const [name, archived] of [[`opscode-${date}.log`, true], ["opscode.log", false]] as const) {
+    let lines: string[];
+    try { lines = readFileSync(join(dir, name), "utf8").split("\n"); }
+    catch { continue; }
+    let matchesDay = archived;
+    for (const line of lines) {
+      const header = /^---- (\d{4}-\d\d-\d\dT\S+) /.exec(line);
+      if (header) matchesDay = localDay(new Date(header[1]!)) === date;
+      if (matchesDay && line.trim()) rows.push(line);
+    }
+  }
+  return rows;
+}
 
 /** Matches a journal event against the filters (kind, chat, words anywhere in it). */
 export function journalMatches(e: JournalEvent, f: { kind?: string; chat_id?: string; query?: string }): boolean {
@@ -308,10 +328,11 @@ export function upgradeTools(d: UpgradeToolDeps, _scope?: ToolScope): Tool[] {
     {
       def: {
         name: "opscode_journal",
-        description: "Search Opscode's journal (one event per line, kept 30 days): turn ends (failed, interrupted, step_limit), proof checks, failing commands and loops, repeats, recall, voice errors, worker events, crashes. Filter by day range, kind, chat and words. Read-only.",
+        description: "Search Opscode's structured journal for turn, command, voice, worker and crash events. Use source app to read the desktop app log for one day by keyword, including computer-use and startup errors. Read-only.",
         schema: {
           type: "object",
           properties: {
+            source: { type: "string", enum: ["journal", "app"], description: "Defaults to journal. App uses only from, query and max." },
             from: { type: "string", description: "First day YYYY-MM-DD (default today)" },
             to: { type: "string", description: "Last day YYYY-MM-DD (default = from)" },
             kind: { type: "string", enum: ["turn", "proof", "command", "repeat", "recall", "voice", "worker", "crash", "upgrade"] },
@@ -326,7 +347,13 @@ export function upgradeTools(d: UpgradeToolDeps, _scope?: ToolScope): Tool[] {
       async run(i) {
         const from = day(i.from, d);
         const to = typeof i.to === "string" && DATE_RE.test(i.to) ? i.to : from;
-        const max = Math.max(1, Math.min(200, typeof i.max === "number" ? Math.floor(i.max) : 40));
+        const max = Math.max(1, Math.min(200, typeof i.max === "number" && Number.isFinite(i.max) ? Math.floor(i.max) : 40));
+        if (i.source === "app") {
+          if (!d.appLogDir) return { output: "The desktop app log is unavailable in this runtime.", is_error: true };
+          const words = lower(i.query).split(/\s+/).filter(Boolean);
+          const matches = appLogLines(d.appLogDir, from).filter((line) => words.every((w) => line.toLowerCase().includes(w)));
+          return { output: matches.length ? clip(`App log for ${from}, newest first (line times are UTC):\n${matches.slice(-max).reverse().join("\n")}`, 16_000) : `No matching app log lines for ${from}.`, is_error: false };
+        }
         const f = { ...(typeof i.kind === "string" ? { kind: i.kind } : {}), ...(typeof i.chat_id === "string" ? { chat_id: i.chat_id } : {}), ...(typeof i.query === "string" ? { query: i.query } : {}) };
         const all = readJournal(d.stateDir, from, to).filter((e) => journalMatches(e, f));
         const shown = all.slice(-max).reverse();
@@ -337,12 +364,15 @@ export function upgradeTools(d: UpgradeToolDeps, _scope?: ToolScope): Tool[] {
     {
       def: {
         name: "opscode_chat",
-        description: "Other Opscode chats, read-only. With no chat_id: list chats (title, project, id, last activity), optionally filtered by words in the title. With chat_id: search that chat word for word (query), or read one message in full (message = its number), or with neither show its last messages.",
+        description: "Saved Opscode chats and voice transcripts, read-only. With no chat_id, list chats across projects newest first. Use voice_only for the last voice session and search_messages to match words even when they are absent from its title. With chat_id, read its latest messages, search by query, or read one message by its number. Voice records include linked worker chat IDs.",
         schema: {
           type: "object",
           properties: {
             chat_id: { type: "string" },
-            query: { type: "string", description: "Words to find (in titles when listing, in the messages of chat_id otherwise)" },
+            query: { type: "string", description: "Words to find in the titles, or in transcripts with search_messages or chat_id" },
+            voice_only: { type: "boolean", description: "When listing, only saved voice conversations" },
+            project: { type: "string", description: "When listing, use a project ID or part of its name" },
+            search_messages: { type: "boolean", description: "When listing, also match text in the saved transcript" },
             message: { type: "number", description: "A message number from a search result, to read it in full" },
           },
         },
@@ -352,14 +382,25 @@ export function upgradeTools(d: UpgradeToolDeps, _scope?: ToolScope): Tool[] {
       async run(i) {
         if (typeof i.chat_id !== "string" || !i.chat_id) {
           const q = lower(i.query);
-          const rows = d.chats.list().filter((c) => !q || c.title.toLowerCase().includes(q)).slice(0, 60);
+          const project = lower(i.project);
+          const rows = [];
+          for (const c of d.chats.list()) {
+            if (c.voice || c.review || (i.voice_only === true && !c.voice_record)) continue;
+            if (project && c.workspace_id !== project && !d.workspaceName(c.workspace_id).toLowerCase().includes(project)) continue;
+            if (q && !c.title.toLowerCase().includes(q) && !(i.search_messages === true && d.chats.transcript(c.id).some((m) => !m.voice?.live && m.text.toLowerCase().includes(q)))) continue;
+            rows.push(c);
+            if (rows.length >= 60) break;
+          }
           if (!rows.length) return { output: "No chats match.", is_error: false };
-          return { output: rows.map((c) => `${c.id}  ${c.updated_at.slice(0, 16)}  ${d.workspaceName(c.workspace_id)} / ${c.title || "New chat"}${c.upgrade ? " (upgrade)" : ""}`).join("\n"), is_error: false };
+          return { output: rows.map((c) => `${c.id}  ${c.updated_at}  ${d.workspaceName(c.workspace_id)} / ${c.title || "New chat"}${c.upgrade ? " (upgrade)" : c.voice_record ? " (voice session)" : ""}`).join("\n"), is_error: false };
         }
         const meta = d.chats.get(i.chat_id);
-        if (!meta) return { output: `There is no chat ${i.chat_id}.`, is_error: true };
-        const items = historyItems(d.chats.transcript(i.chat_id));
-        const head = `${d.workspaceName(meta.workspace_id)} / ${meta.title || "New chat"} (${meta.engine ?? "api"}${meta.model ? ` ${meta.model}` : ""})\n\n`;
+        if (!meta || meta.voice || meta.review) return { output: `There is no saved chat ${i.chat_id}.`, is_error: true };
+        const messages = d.chats.transcript(i.chat_id);
+        const items = historyItems(messages, { includeVoice: true });
+        const workers = new Map(messages.flatMap((m) => m.worker ? [[m.worker.chat_id, m.worker.title] as const] : []));
+        const linked = workers.size ? `Linked workers (read their ledgers by chat id):\n${[...workers].slice(-12).map(([id, title]) => `- ${title}: ${id}`).join("\n")}\n\n` : "";
+        const head = `${d.workspaceName(meta.workspace_id)} / ${meta.title || "New chat"} (${meta.voice_record ? "saved voice session" : `${meta.engine ?? "api"}${meta.model ? ` ${meta.model}` : ""}`})\n\n${linked}`;
         if (typeof i.message === "number" && Number.isInteger(i.message)) return { output: head + readHistoryMessage(items, i.message), is_error: false };
         if (typeof i.query === "string" && i.query.trim()) return { output: head + searchHistory(items, i.query, 8, 10_000), is_error: false };
         const last = items.slice(-12).map((it) => `#${it.n} [${it.who}] ${clip(it.text, 700)}`).join("\n\n");

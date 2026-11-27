@@ -206,6 +206,15 @@ cs.rename(work.id, "Payments page");
 cs.transcript(work.id).push({ role: "user", text: "fix the checkout total", turn_id: "t1", status: "complete" }, { role: "assistant", text: "Done. npm test passes.", turn_id: "t1", status: "complete", parts: [{ kind: "text", text: "Done. npm test passes." }] });
 const up = cs.create("w1", "auto");
 cs.setUpgrade(up.id, { day: DAY });
+const voiceChat = cs.create("w1", "auto");
+cs.markVoiceRecord(voiceChat.id);
+cs.rename(voiceChat.id, "Product price summary");
+cs.transcript(voiceChat.id).push(
+  { role: "user", text: "Open the Chrome profile picker", turn_id: "v1", status: "complete", voice: { lang: "en" } },
+  { role: "assistant", text: "I could not see the profile labels.", turn_id: "v1", status: "complete", voice: { lang: "en" } },
+  { role: "user", text: "partial words", turn_id: "v2", status: "streaming", voice: { lang: "en", live: true } },
+  { role: "assistant", text: "", turn_id: "v2", status: "complete", worker: { id: "w1", chat_id: work.id, title: work.title } },
+);
 cs.flush();
 mkdirSync(join(stT, "ledger"), { recursive: true });
 writeFileSync(join(stT, "ledger", `${work.id}.json`), JSON.stringify({ version: 1, chat_id: work.id, root: project, goal: "checkout", decisions: [], user_messages: [], files_changed: [], files_read: [], commands: [{ cmd: "npm test", ok: false, exit: 1, tail: "2 failed", engine: "codex", at: "2026-11-26T05:00:00Z" }], denied: [], turns: [{ turn_id: "t1", engine: "codex", status: "complete", at: "2026-11-26T05:00:00Z", ended_at: "2026-11-26T05:01:00Z" }], last_reply: "Done", updated_at: "x" }));
@@ -217,7 +226,10 @@ writeFileSync(join(stT, "journal", `${DAY}.jsonl`), [
   { at: "2026-11-26T05:02:00Z", kind: "voice", what: "echo", detail: "heard itself" },
 ].map((x) => JSON.stringify(x)).join("\n") + "\nnot json\n");
 const ledgerOf = (cid) => { try { return JSON.parse(readFileSync(join(stT, "ledger", `${cid}.json`), "utf8")); } catch { return undefined; } };
-const tools = U.upgradeTools({ stateDir: stT, chats: cs, ledger: ledgerOf, workspaceName: (x) => (x === "w1" ? "Shop" : "?"), today: () => DAY });
+const appLogDir = join(stT, "logs");
+mkdirSync(appLogDir);
+writeFileSync(join(appLogDir, "opscode.log"), "\n---- 2026-11-25T10:00:00.000Z Opscode ----\n10:01:00.000 old Chrome event\n\n---- 2026-11-26T10:00:00.000Z Opscode ----\n10:05:00.000 computer: Chrome opened\n10:06:00.000 startup\n");
+const tools = U.upgradeTools({ stateDir: stT, appLogDir, chats: cs, ledger: ledgerOf, workspaceName: (x) => (x === "w1" ? "Shop" : "?"), today: () => DAY });
 const tool = (n) => tools.find((x) => x.def.name === n);
 t.check("exactly the four Upgrade tools", tools.map((x) => x.def.name).join() === U.UPGRADE_TOOL_NAMES.join());
 t.check("every one is read-only", tools.every((x) => x.kind === "read"));
@@ -232,6 +244,8 @@ const jAll = await tool("opscode_journal").run({}, ctx);
 t.check("opscode_journal: today's events, newest first, bad lines skipped", !jAll.is_error && /^3 event\(s\)/.test(jAll.output) && jAll.output.indexOf("echo") < jAll.output.indexOf("npm test"));
 const jCmd = await tool("opscode_journal").run({ kind: "command", query: "2 FAILED" }, ctx);
 t.check("opscode_journal: filters by kind and words", /^1 event/.test(jCmd.output) && /npm test/.test(jCmd.output));
+const appLines = await tool("opscode_journal").run({ source: "app", query: "Chrome" }, ctx);
+t.check("opscode_journal: today's app log provides matching lines without pulling in an older day", /Chrome opened/.test(appLines.output) && !/old Chrome event|startup/.test(appLines.output));
 t.check("opscode_journal: by chat, and an empty day says so", /^2 event/.test((await tool("opscode_journal").run({ chat_id: work.id }, ctx)).output) && /No journal events for 2026-11-20/.test((await tool("opscode_journal").run({ from: "2026-11-20" }, ctx)).output));
 const list = await tool("opscode_chat").run({}, ctx);
 t.check("opscode_chat: lists chats with project and id, marks the Upgrade chat", list.output.includes(`${work.id}`) && /Shop \/ Payments page/.test(list.output) && /\(upgrade\)/.test(list.output));
@@ -240,6 +254,14 @@ const read = await tool("opscode_chat").run({ chat_id: work.id }, ctx);
 t.check("opscode_chat: a chat's last messages", /Payments page \(api\)/.test(read.output) && /fix the checkout total/.test(read.output) && /npm test passes/.test(read.output));
 const hit = await tool("opscode_chat").run({ chat_id: work.id, query: "checkout" }, ctx);
 t.check("opscode_chat: search inside a chat", /checkout/.test(hit.output) && !hit.is_error);
+const voiceRead = await tool("opscode_chat").run({ chat_id: voiceChat.id, query: "Chrome profile picker" }, ctx);
+t.check("opscode_chat: search the saved spoken conversation and find its linked worker", /Open the Chrome profile picker/.test(voiceRead.output) && voiceRead.output.includes(work.id));
+const voiceFull = await tool("opscode_chat").run({ chat_id: voiceChat.id, message: 2 }, ctx);
+t.check("opscode_chat: read an exact spoken reply by message number", /could not see the profile labels/.test(voiceFull.output));
+const voiceList = await tool("opscode_chat").run({ voice_only: true, project: "Shop", query: "Chrome", search_messages: true }, ctx);
+t.check("opscode_chat: find a voice session across projects by words spoken, even if the title differs", voiceList.output.includes(voiceChat.id) && !voiceList.output.includes(work.id));
+const live = await tool("opscode_chat").run({ chat_id: voiceChat.id }, ctx);
+t.check("opscode_chat: the saved transcript omits live partial words", /Chrome profile picker/.test(live.output) && !/partial words/.test(live.output));
 t.check("opscode_chat: an unknown chat is an error", (await tool("opscode_chat").run({ chat_id: id(99) }, ctx)).is_error);
 const led1 = await tool("opscode_ledger").run({ chat_id: work.id }, ctx);
 t.check("opscode_ledger: commands with results", /"npm test"/.test(led1.output) && /2 failed/.test(led1.output));

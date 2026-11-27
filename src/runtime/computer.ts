@@ -354,9 +354,10 @@ const clip = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n)}
 
 export function computerTools(driver: Driver, store: ComputerStore): Tool[] {
   // The size of the last screenshot, so clicks can be bounds-checked. Per turn.
-  let shot: { w: number; h: number } | undefined;
-  const need = (): { w: number; h: number } => {
+  let shot: { w: number; h: number; app?: string } | undefined;
+  const need = (app?: string): { w: number; h: number } => {
     if (!shot) throw new Error("Take a screenshot first, so coordinates match what you see.");
+    if (app !== undefined && shot.app !== app) throw new Error("The app in front changed. Take a new screenshot before clicking.");
     return shot;
   };
   const inBounds = (x: number, y: number): void => {
@@ -395,7 +396,7 @@ export function computerTools(driver: Driver, store: ComputerStore): Tool[] {
     properties: Record<string, unknown>,
     required: string[],
     what: (i: Record<string, unknown>) => { text: string; detail?: string },
-    act: (i: Record<string, unknown>, signal: AbortSignal) => Promise<{ output: string; image?: Shot }>,
+    act: (i: Record<string, unknown>, signal: AbortSignal, app?: string) => Promise<{ output: string; image?: Shot }>,
   ): Tool => ({
     def: { name, description, schema: { type: "object", properties, required } },
     kind: "computer",
@@ -410,7 +411,11 @@ export function computerTools(driver: Driver, store: ComputerStore): Tool[] {
     },
     async run(i, ctx) {
       await stillFront(ctx);
-      const r = await act(i, ctx.signal);
+      const r = await act(i, ctx.signal, ctx.approvedApp);
+      if (r.image) {
+        await stillFront(ctx);
+        shot = { w: r.image.width, h: r.image.height, app: ctx.approvedApp };
+      }
       return { output: r.output, is_error: false, ...(r.image ? { image: { media_type: "image/jpeg", data: r.image.jpeg.toString("base64") } } : {}) };
     },
   });
@@ -418,17 +423,19 @@ export function computerTools(driver: Driver, store: ComputerStore): Tool[] {
   const xy = { x: { type: "number", description: "X in screenshot pixels" }, y: { type: "number", description: "Y in screenshot pixels" } };
 
   return [
-    mk("computer_screenshot", "Take a screenshot of the main display. Coordinates for every other computer_* tool are pixels in this image. Take one before acting and after each action to check what happened.", {}, [], () => ({ text: "Take a screenshot" }), async (_i, signal) => {
+    mk("computer_screenshot", "Capture an image of the Mac's main display. Use when the user asks for a screen capture or when the app's accessibility labels are incomplete. Coordinates in the image are pixels from the top left.", {}, [], () => ({ text: "Take a screenshot" }), async (_i, signal) => {
+      shot = undefined;
       const s = await driver.screenshot(signal);
-      shot = { w: s.width, h: s.height };
       return { output: `Screenshot ${s.width}x${s.height}. Coordinates are pixels in this image, origin at top-left.`, image: s };
     }),
     mk("computer_click", "Click at a point in the last screenshot. Set double for a double-click, or button \"right\" for a context menu.", { ...xy, button: { type: "string", enum: ["left", "right"] }, double: { type: "boolean" } }, ["x", "y"],
       (i) => ({ text: `${i.double === true ? "Double-click" : i.button === "right" ? "Right-click" : "Click"} (${Math.round(Number(i.x))}, ${Math.round(Number(i.y))})` }),
-      async (i, signal) => {
+      async (i, signal, app) => {
         const x = num(i.x, "x");
         const y = num(i.y, "y");
+        need(app);
         inBounds(x, y);
+        shot = undefined;
         await driver.click(x, y, { button: i.button === "right" ? "right" : "left", count: i.double === true ? 2 : 1 }, signal);
         return { output: `Clicked (${Math.round(x)}, ${Math.round(y)}). Take a screenshot to see the result.` };
       }),
