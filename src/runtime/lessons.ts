@@ -45,6 +45,10 @@ interface Disk {
 }
 export type LessonAsk = (prompt: string, model: string) => Promise<string | undefined>;
 
+/** A sentence that states a rule for later work, not an order for the task at hand. */
+export const LASTING = /\b(?:from now on|every time|each time|always|never|remember (?:that|this)|in (?:the )?future|next time|going forward|hamesha|kabhi (?:bhi )?nahi)\b|हमेशा|कभी नहीं/i;
+export const isLasting = (text: string): boolean => LASTING.test(text) && !/^\s*(?:done when|opscode\b)/i.test(text) && !/\b(?:yet|again|(?<!from )now(?! on)|today|this time)\b/i.test(text);
+
 export class LessonStore {
   private readonly file: string;
   private data: Disk;
@@ -151,7 +155,8 @@ export class LessonStore {
   }
   learn(workspace: string, chatId: string, text: string): void {
     const example = { chat_id: chatId, at: new Date(this.now()).toISOString() };
-    const sentences = new Set(correctionsIn(text));
+    // Only a lasting rule ("always", "never", "from now on"): "do not touch the apps yet" is an order for this task only.
+    const sentences = new Set(correctionsIn(text).filter(isLasting));
     for (const raw of text.split(/(?<=[.!?\n])\s+/)) if (statesModelRule(raw) || SKIP_SAY_BACK.test(raw)) sentences.add(raw.trim());
     for (const s of sentences) {
       const kind = lessonKind(s);
@@ -181,7 +186,8 @@ export class LessonStore {
   }
   importDrafts(notes: Note[]): void {
     if (this.data.imported) return;
-    for (const n of notes) if (n.state === "draft" && n.source?.by === "chat") this.add({ text: n.body.slice(0, 240).split("\n").slice(0, 2).join("\n"), kind: lessonKind(n.body), workspace: n.scope === "global" ? "" : n.scope, all: n.scope === "global", example: { chat_id: n.source.chat_id ?? "", at: n.created_at } });
+    // Most old drafts are one-task orders from worker briefs ("do not change files"): only lasting rules come over.
+    for (const n of notes) if (n.state === "draft" && n.source?.by === "chat" && (isLasting(n.body) || lessonKind(n.body) === "env" && !/\b(?:yet|now|today|this time|for now)\b/i.test(n.body))) this.add({ text: n.body.slice(0, 240).split("\n").slice(0, 2).join("\n"), kind: lessonKind(n.body), workspace: n.scope === "global" ? "" : n.scope, all: n.scope === "global", example: { chat_id: n.source.chat_id ?? "", at: n.created_at } });
     this.data.imported = true; this.save();
   }
   reflect(events: JournalEvent[], ask: LessonAsk, force = false): Promise<number> {

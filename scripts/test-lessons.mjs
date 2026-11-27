@@ -261,4 +261,22 @@ for await (const line of createInterface({input: process.stdin})) { const v = JS
   t.check("delete RPC makes a persistent tombstone", deleted.ok && !active.add({ workspace: "A", kind: "env", text: "Build Flutter through fvm.", example: ex }));
   chats.flush(); ledger.flush();
 } finally { J._stopJournal(); await sleep(350); rmSync(out, { recursive: true, force: true }); }
+
+// Review fix: one-task orders are not lessons; worker briefs and old one-task drafts do not come over.
+{
+  const { isLasting } = await mod("lessons");
+  t.check("a one-task order is not a lasting rule", !isLasting("Do not touch the apps yet.") && !isLasting("Stop exploring now.") && !isLasting("Do not change files.") && !isLasting("Do not touch the server again."));
+  t.check("a lasting rule is", isLasting("Never upload APKs to the server.") && isLasting("From now on, always run flutter analyze before saying done.") && isLasting("Hamesha debug key use karo."));
+  t.check("a done-when line is not a rule", !isLasting("Done when: refreshing succeeds each time."));
+  const dir = mkdtempSync(join(tmpdir(), "lessons-import-"));
+  const s2 = new LessonStore(dir, () => now);
+  const draft = (body) => ({ state: "draft", body, scope: "W", source: { by: "chat", chat_id: "c" }, created_at: new Date(now).toISOString() });
+  s2.importDrafts([draft("Do not change files."), draft("Stop exploring now."), draft("Never print .env values, tokens or secrets.")]);
+  const got = s2.list().map((l) => l.text);
+  t.check("draft import keeps only lasting rules", got.length === 1 && /Never print/.test(got[0]), JSON.stringify(got));
+  const s3 = new LessonStore(mkdtempSync(join(tmpdir(), "lessons-learn-")), () => now);
+  s3.learn("W", "c", "Fix the cart. Do not touch the dashboard yet. Never use red in the brand.");
+  t.check("from a message only the lasting rule is learned", s3.list().length === 1 && /Never use red/.test(s3.list()[0].text), JSON.stringify(s3.list().map((l) => l.text)));
+}
+
 process.exit(t.finish());

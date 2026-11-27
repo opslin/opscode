@@ -507,7 +507,8 @@ export class TurnManager {
       } catch (e) { this.deps.log(`auto-switch check failed: ${String(e)}`); }
     }
     // Learned before routing, so a message that states a rule ("backend: Sonnet") is already routed by it.
-    if (!opts.event && !chat.chief && !chat.origin && !chat.voice) {
+    // Not a worker the voice agent briefs: its messages are the agent's brief, not the person's own words.
+    if (!opts.event && !chat.chief && !chat.origin && !chat.voice && !this.deps.briefedWorker?.(chat)) {
       try { if (this.deps.lessonsOn?.() ?? true) this.deps.lessons?.learn(workspaceId, chat.id, text); this.deps.memory?.learn?.(workspaceId, chat.id, text); } catch (e) { this.deps.log(`memory learn failed: ${String(e)}`); }
     }
     // Auto model: pick the model for this message (a switch costs one uncached re-read, so it happens at most once, here).
