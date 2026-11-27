@@ -335,7 +335,7 @@ export function upgradeTools(d: UpgradeToolDeps, _scope?: ToolScope): Tool[] {
             source: { type: "string", enum: ["journal", "app"], description: "Defaults to journal. App uses only from, query and max." },
             from: { type: "string", description: "First day YYYY-MM-DD (default today)" },
             to: { type: "string", description: "Last day YYYY-MM-DD (default = from)" },
-            kind: { type: "string", enum: ["turn", "proof", "command", "repeat", "recall", "voice", "worker", "crash", "upgrade"] },
+            kind: { type: "string", enum: ["turn", "proof", "command", "repeat", "recall", "voice", "worker", "crash", "upgrade", "approval", "handoff"] },
             chat_id: { type: "string" },
             query: { type: "string", description: "Words that must all appear in the event" },
             max: { type: "number", description: "At most this many events, newest first (default 40, max 200)" },

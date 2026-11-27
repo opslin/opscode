@@ -192,7 +192,7 @@ export class CodexEngine implements Engine {
     };
 
     const ask = async (itemId: string, fallback: { summary: string; detail: string }): Promise<boolean> => {
-      if (!cards.has(itemId)) { cards.add(itemId); host.toolStart({ call_id: itemId, tool: "codex", summary: fallback.summary, detail: fallback.detail }, false); }
+      if (!cards.has(itemId)) { cards.add(itemId); host.toolStart({ call_id: itemId, tool: fallback.summary.startsWith("Run ") ? "run_command" : "codex", summary: fallback.summary, detail: fallback.detail }, false); }
       return host.askApproval(itemId);
     };
 
@@ -219,43 +219,45 @@ export class CodexEngine implements Engine {
         }
       },
       async (method, p) => {
+        const command = Array.isArray(p.command) ? (p.command as string[]).join(" ") : typeof p.command === "string" ? p.command : undefined;
+        const automatic = (allow: boolean): void => host.recordApproval?.(command ? "shell" : method, command, allow ? "allow" : "deny", "auto");
         if (brain) {
           // Only the agent's own tools are accepted; anything else (a command, a file change, another MCP server) is declined.
           const mine = /mcp/i.test(method) && /approval|elicitation/i.test(method) && JSON.stringify(p).includes(CHIEF_MCP);
-          if (mine) return { decision: "accept", action: "accept" };
-          if (method === "execCommandApproval" || method === "applyPatchApproval") return { decision: "denied" };
-          if (/approval|elicitation|permissions/i.test(method)) return { decision: "decline", action: "decline" };
+          if (mine) { automatic(true); return { decision: "accept", action: "accept" }; }
+          if (method === "execCommandApproval" || method === "applyPatchApproval") { automatic(false); return { decision: "denied" }; }
+          if (/approval|elicitation|permissions/i.test(method)) { automatic(false); return { decision: "decline", action: "decline" }; }
         }
         if (method === "item/commandExecution/requestApproval" || method === "execCommandApproval") {
           // A new git branch is the person's call (own card; the project's branch rule may already answer).
           const cmd = Array.isArray(p.command) ? (p.command as string[]).join(" ") : String(p.command ?? "");
           const id = String(p.itemId ?? p.callId ?? "");
           if (id) {
-            if (!cards.has(id) && guarded(host, cmd)) { cards.add(id); host.toolStart({ call_id: id, tool: "codex", summary: `Run ${clip(cmd, 80)}`, detail: cmd }, false); }
+            if (!cards.has(id) && guarded(host, cmd)) { cards.add(id); host.toolStart({ call_id: id, tool: "run_command", summary: `Run ${clip(cmd, 80)}`, detail: cmd }, false); }
             const b = await guardBranch(host, id, cmd);
             if (b) return method === "execCommandApproval" ? { decision: b.allow ? "approved" : "denied" } : { decision: b.allow ? "accept" : "decline" };
           }
         }
         if (method === "item/commandExecution/requestApproval") {
           // Auto edits: reading, searching, read-only queries and local tests run without a question (engines/safety.ts).
-          if (host.mode() === "auto_edits" && classifyCommand(String(p.command ?? ""), host.root) === "safe") return { decision: "accept" };
-          if (host.mode() === "auto" && !autoAsks(riskOf(String(p.command ?? ""), host.root), host.trusted?.())) return { decision: "accept" };
+          if (host.mode() === "auto_edits" && classifyCommand(String(p.command ?? ""), host.root) === "safe") { automatic(true); return { decision: "accept" }; }
+          if (host.mode() === "auto" && !autoAsks(riskOf(String(p.command ?? ""), host.root), host.trusted?.())) { automatic(true); return { decision: "accept" }; }
           const ok = await ask(String(p.itemId), { summary: `Run ${clip(String(p.command ?? ""), 80)}`, detail: String(p.command ?? "") });
           return { decision: ok ? "accept" : "decline" };
         }
         if (method === "item/fileChange/requestApproval") {
-          if (host.mode() === "auto") return { decision: "accept" };
+          if (host.mode() === "auto") { automatic(true); return { decision: "accept" }; }
           const ok = await ask(String(p.itemId), { summary: "Change files", detail: String(p.reason ?? "") });
           return { decision: ok ? "accept" : "decline" };
         }
-        if (method === "execCommandApproval" && host.mode() === "auto_edits" && classifyCommand(([] as string[]).concat((p.command as string[]) ?? []).join(" "), host.root) === "safe") return { decision: "approved" };
-        if (method === "execCommandApproval" && host.mode() === "auto" && !autoAsks(riskOf(([] as string[]).concat((p.command as string[]) ?? []).join(" "), host.root), host.trusted?.())) return { decision: "approved" };
-        if (method === "applyPatchApproval" && host.mode() === "auto") return { decision: "approved" };
+        if (method === "execCommandApproval" && host.mode() === "auto_edits" && classifyCommand(([] as string[]).concat((p.command as string[]) ?? []).join(" "), host.root) === "safe") { automatic(true); return { decision: "approved" }; }
+        if (method === "execCommandApproval" && host.mode() === "auto" && !autoAsks(riskOf(([] as string[]).concat((p.command as string[]) ?? []).join(" "), host.root), host.trusted?.())) { automatic(true); return { decision: "approved" }; }
+        if (method === "applyPatchApproval" && host.mode() === "auto") { automatic(true); return { decision: "approved" }; }
         if (method === "execCommandApproval" || method === "applyPatchApproval") {
-          const ok = await ask(String(p.callId ?? p.itemId ?? `legacy-${Date.now()}`), { summary: method === "execCommandApproval" ? `Run ${clip(([] as string[]).concat((p.command as string[]) ?? []).join(" "), 80)}` : "Change files", detail: "" });
+          const ok = await ask(String(p.callId ?? p.itemId ?? `legacy-${Date.now()}`), { summary: method === "execCommandApproval" ? `Run ${clip(([] as string[]).concat((p.command as string[]) ?? []).join(" "), 80)}` : "Change files", detail: command ?? "" });
           return { decision: ok ? "approved" : "denied" };
         }
-        if (method === "item/permissions/requestApproval") return { decision: "decline" };
+        if (method === "item/permissions/requestApproval") { automatic(false); return { decision: "decline" }; }
         if (method === "item/tool/requestUserInput") {
           // Codex's own question tool: the same question card; no answers when nobody can answer (Codex then decides itself).
           const questions = normalizeQuestions(p.questions);
@@ -264,7 +266,7 @@ export class CodexEngine implements Engine {
           return codexAnswers(questions, await host.askUser(id, questions, { tool: "request_user_input" }));
         }
         // Opscode's device tools are approved by Opscode itself (per mode, on the card), so Codex need not ask.
-        if (/mcp/i.test(method) && /approval|elicitation/i.test(method) && JSON.stringify(p).includes(DEVICES_MCP)) return { decision: "accept", action: "accept" };
+        if (/mcp/i.test(method) && /approval|elicitation/i.test(method) && JSON.stringify(p).includes(DEVICES_MCP)) { automatic(true); return { decision: "accept", action: "accept" }; }
         throw new Error(`Opscode does not handle ${method}`);
       },
       (code, stderr) => { exited = true; done(new Error(`Codex stopped (code ${code})${stderr.trim() ? `: ${stderr.trim().split("\n").slice(-2).join(" ")}` : ""}`)); },

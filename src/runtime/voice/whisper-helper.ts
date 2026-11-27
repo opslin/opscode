@@ -25,6 +25,7 @@ interface Audio {
   voice?: "me" | "other";
   score?: number;
   rival?: number;
+  threshold?: number; closest?: string;
   /** Quiet that already passed before this part began (a long turn is cut at a pause and carries on in a new part). */
   pre: number;
   /** Only the first part of a long turn: its words are kept and joined to the next, no turn is handed over yet. */
@@ -189,6 +190,8 @@ function judge(s: Session, a: Audio): void {
     const audio = Buffer.concat(a.chunks);
     const part = new Int16Array(audio.buffer.slice(audio.byteOffset, audio.byteOffset + Math.min(audio.length, rate * 6)));
     const v = gate.check(s.print.emb, s.print.threshold, part, a.voiced / rate, s.print.others);
+    a.threshold = v.needed;
+    a.closest = v.rival !== undefined && v.rival > v.score ? "other" : "me";
     a.voice = v.ok ? "me" : "other";
     a.score = Math.round(v.score * 100) / 100;
     a.rival = v.rival === undefined ? undefined : Math.round(v.rival * 100) / 100;
@@ -201,14 +204,14 @@ function split(s: Session, a: Audio): void {
   if (s.pending.length >= 8) { fail(s, new Error("Speech recognition is falling behind. Try again after other intensive work finishes.")); return; }
   a.cont = true;
   s.pending.push(a);
-  s.active = { chunks: [], size: 0, quiet: 0, pre: a.quiet, lastPartial: 0, text: "", voiced: 0, ...(a.voice ? { voice: a.voice, score: a.score, rival: a.rival } : {}) };
+  s.active = { chunks: [], size: 0, quiet: 0, pre: a.quiet, lastPartial: 0, text: "", voiced: 0, ...(a.voice ? { voice: a.voice, score: a.score, rival: a.rival, threshold: a.threshold, closest: a.closest } : {}) };
   advance(s);
 }
 
 function finish(s: Session): void {
   if (s.active && s.print && !s.active.voice) judge(s, s.active); // a very short sound is judged when it ends
   if (s.active?.voice === "other") {
-    out({ ev: "ignored", why: "other_voice", score: s.active.score, rival: s.active.rival, ms: Math.round(s.active.voiced / rate * 1000) });
+    out({ ev: "ignored", why: "other_voice", score: s.active.score, rival: s.active.rival, threshold: s.active.threshold, closest: s.active.closest, ms: Math.round(s.active.voiced / rate * 1000) });
     s.active = undefined;
     flush(s);
     return;

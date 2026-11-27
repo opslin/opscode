@@ -226,6 +226,7 @@ export class AcpEngine implements Engine {
           const tc = rec(p.toolCall);
           const options = (Array.isArray(p.options) ? p.options : []).map((o) => rec(o));
           const mine = !!chiefToolOf(brain.tools, tc);
+          host.recordApproval?.(String(tc.kind ?? "tool"), commandOf(rec(tc.rawInput)) ?? undefined, mine ? "allow" : "deny", "auto");
           const o = options.find((x) => (mine ? x.kind === "allow_once" || x.kind === "allow_always" : x.kind === "reject_once" || x.kind === "reject_always"));
           return o ? { outcome: { outcome: "selected", optionId: String(o.optionId) } } : { outcome: { outcome: "cancelled" } };
         }
@@ -244,6 +245,7 @@ export class AcpEngine implements Engine {
           card({ ...tc, toolCallId: id, kind, title: tc.title ?? kind });
           if (command && guarded(host, command)) { const b = await guardBranch(host, id, command); if (b) return answer(b.allow); }
           const policy = permissionPolicy(host.mode(), kind, command, host.root, host.trusted?.() ?? false);
+          if (policy !== "ask") host.recordApproval?.(command ? "shell" : kind, command ?? undefined, policy, "auto");
           if (policy === "allow") return answer(true);
           if (policy === "deny") { host.toolEnd(id, { output: "Not allowed in read-only mode.", is_error: true, denied: true }); ended.add(id); return answer(false); }
           return answer(await host.askApproval(id));

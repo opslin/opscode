@@ -2,6 +2,8 @@
 // the scheduler. Agent and prompt steps run as real chats (one per attempt),
 // marked with their automation, so you can open one to watch it or approve.
 
+import { jot } from "../journal";
+import { approvalPrefix } from "../records";
 import { exec } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -94,7 +96,7 @@ export class AutomationRunner {
   private readonly runsFile: string;
   private flags: Record<string, { enabled: boolean; last_fire?: string }>;
   private runs: Run[];
-  private readonly live = new Map<string, { abort: AbortController; turn?: string; approve?: (ok: boolean) => void }>();
+  private readonly live = new Map<string, { abort: AbortController; turn?: string; approve?: (ok: boolean, who?: "user" | "auto") => void }>();
   private timer: NodeJS.Timeout | null = null;
 
   constructor(private readonly d: RunnerDeps) {
@@ -251,7 +253,7 @@ export class AutomationRunner {
     if (!l || !run) return false;
     l.abort.abort();
     if (l.turn) this.d.turns.interrupt(l.turn);
-    l.approve?.(false);
+    l.approve?.(false, "auto");
     return true;
   }
 
@@ -288,8 +290,18 @@ export class AutomationRunner {
       if (ok && step.approve) {
         sr.status = "waiting_approval";
         run.status = "waiting";
+        const askedAt = Date.now();
+        const waiting = new Promise<boolean>((resolve) => {
+          live.approve = (allow, who = "user") => {
+            live.approve = undefined;
+            const tool = step.run ? "shell" : `automation.${step.name}`;
+            jot({ kind: "approval", workspace_id: run.workspace_id, workspace: root, tool, prefix: approvalPrefix(tool, step.run ? fill(step.run, run.inputs, false) : undefined), decision: allow ? "allow" : "deny", who, seconds: (Date.now() - askedAt) / 1000 });
+            resolve(allow);
+          };
+        });
+        // Register before publishing: the approval can be answered as soon as save broadcasts it.
         this.save(run);
-        const yes = await new Promise<boolean>((resolve) => (live.approve = resolve));
+        const yes = await waiting;
         live.approve = undefined;
         run.status = "running";
         if (live.abort.signal.aborted) { sr.status = "cancelled"; break; }

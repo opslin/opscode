@@ -26,7 +26,7 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { JournalEvent, JournalKind, TurnEvent, ProofEvent, CommandEvent, RecallEvent, VoiceEvent, CrashEvent } from "./journalTypes";
 import { doneCheck, type CheckItem } from "./doneCheck";
-import { redact, unwrapCommand } from "./ledger";
+import { countsAsFailure, redact, unwrapCommand } from "./ledger";
 import { journalDir, readJournal, recallComplaint, repeatOf } from "./journal";
 import type { DailyReport, ReportAiItem, ReportAiSummary, ReportDayMetrics, ReportExample, ReportProblemGroup } from "../shared/protocol";
 
@@ -225,7 +225,7 @@ function rebuild(st: State, days: Set<string>, now: Date): Rebuilt {
 
     // Failing commands, and loops (the same failing command 3+ times in this chat on one day).
     const perDay = new Map<string, LCmd[]>();
-    for (const c of l.commands) if (!c.ok) { const k = `${localDay(c.at)}|${normCommand(c.cmd)}`; perDay.set(k, [...(perDay.get(k) ?? []), c]); }
+    for (const c of l.commands) if (!c.ok && countsAsFailure(c)) { const k = `${localDay(c.at)}|${normCommand(c.cmd)}`; perDay.set(k, [...(perDay.get(k) ?? []), c]); }
     for (const [, cs] of perDay) {
       for (const c of cs) {
         const tail = c.tail.split("\n").filter(Boolean).slice(-1)[0] ?? "";
@@ -280,7 +280,7 @@ async function recheck(st: State, items: Rebuilt["recheckable"], limit: number, 
     const end = turn.ended_at!;
     const cmds = l.commands.filter((c) => c.at <= end);
     // Still failing as of the end of the turn: a failing command with no later passing run of the same command.
-    const openErrors = cmds.filter((c, i) => !c.ok && !cmds.slice(i + 1).some((d) => d.ok && d.cmd === c.cmd)).map((c) => ({ cmd: c.cmd, exit: c.exit, tail: c.tail }));
+    const openErrors = cmds.filter((c, i) => !c.ok && countsAsFailure(c) && !cmds.slice(i + 1).some((d) => d.ok && d.cmd === c.cmd)).map((c) => ({ cmd: c.cmd, exit: c.exit, tail: c.tail }));
     let found: CheckItem[] = [];
     try {
       const run = doneCheck({ since: turn.at, root, commands: cmds, openErrors, changed: l.files_changed.filter((f) => f.at <= end), tools: (msg.parts ?? []).filter((p) => p.kind === "tool").map((p) => ({ tool: str(p.tool), summary: str(p.summary) })), reply: msg.text });
@@ -441,7 +441,7 @@ function createId(key: string): string {
 
 // ---- the report ---------------------------------------------------------------------------------------------------------
 
-const KINDS: JournalKind[] = ["turn", "proof", "command", "repeat", "recall", "voice", "worker", "crash", "upgrade"];
+const KINDS: JournalKind[] = ["turn", "proof", "command", "repeat", "recall", "voice", "worker", "crash", "upgrade", "handoff", "approval"];
 const REBUILT_KINDS = new Set<JournalKind>(["turn", "proof", "command", "repeat", "recall", "worker"]);
 
 /** A journal line as a report event. Proof lines hold check codes ("still_failing"): the example shown is the card's own text
@@ -450,7 +450,14 @@ function journalEv(st: State, e: JournalEvent): Ev {
   if (e.kind !== "proof" || !e.chat_id || !e.turn_id) return { ...e, src: "journal" };
   const card = st.transcript(e.chat_id).find((m) => m.role === "assistant" && m.turn_id === e.turn_id)?.parts?.find((p) => p.kind === "check");
   const texts = (card?.items ?? []).filter((x) => proofCode(x.text) !== "review");
-  const swap = (xs: string[], level: "fail" | "warn"): string[] => xs.map((x) => (PROOF_TITLE[x] ? texts.find((t) => t.level === level && proofCode(t.text) === x)?.text ?? x : x));
+  const swap = (xs: string[], level: "fail" | "warn"): string[] => {
+    const remaining = texts.filter((t) => t.level === level);
+    return xs.map((x) => {
+      if (!PROOF_TITLE[x]) return x;
+      const at = remaining.findIndex((t) => proofCode(t.text) === x);
+      return at < 0 ? x : remaining.splice(at, 1)[0]!.text;
+    });
+  };
   return { ...e, fails: swap(e.fails, "fail"), warns: swap(e.warns, "warn"), src: "journal" };
 }
 
@@ -491,14 +498,15 @@ export async function buildReport(stateDir: string, o: ReportOptions = {}): Prom
     const rebuiltDay = byDay.get(d) ?? [];
     const chosen: Ev[] = [];
     for (const k of KINDS) {
-      const fromJ = j ? j.filter((e) => e.kind === k && !(e.chat_id && st.chats.get(e.chat_id)?.hidden)).map((e) => journalEv(st, e)) : [];
+      const fromJ = j ? j.filter((e) => e.kind === k && !(e.chat_id && st.chats.get(e.chat_id)?.hidden && !(e.kind === "turn" && e.voice))).map((e) => journalEv(st, e)) : [];
       const before = REBUILT_KINDS.has(k) ? rebuiltDay.filter((e) => e.kind === k && (start === undefined || k === "worker" || e.at < start)) : [];
       chosen.push(...fromJ, ...before);
       if (d === date) used[k] = j && REBUILT_KINDS.has(k) && before.length && k !== "worker" ? "mixed" : j ? (k === "worker" ? "mixed" : "journal") : REBUILT_KINDS.has(k) ? "rebuilt" : "none";
     }
     // One event per turn for turns and proof, whatever the source.
     const seen = new Set<string>();
-    const dedup = chosen.filter((e) => { if ((e.kind !== "turn" && e.kind !== "proof") || !e.turn_id) return true; const k = `${e.kind}|${e.turn_id}`; if (seen.has(k)) return false; seen.add(k); return true; });
+    const filtered = chosen.map((e) => filterFalseFailures(st, e)).filter((e): e is Ev => !!e);
+    const dedup = filtered.filter((e) => { if ((e.kind !== "turn" && e.kind !== "proof") || !e.turn_id) return true; const k = `${e.kind}|${e.turn_id}`; if (seen.has(k)) return false; seen.add(k); return true; });
     metrics.push(metricsOf(d, dedup, runByDay.get(d) ?? 0, !!j));
     if (d === date) todayEvents = dedup;
   }
@@ -509,6 +517,7 @@ export async function buildReport(stateDir: string, o: ReportOptions = {}): Prom
   if (rechecked) notes.push(`${rechecked} finished turns had no saved proof card and were re-checked now (only the checks that do not depend on today's files).`);
   return {
     date, generated_at: now.toISOString(), today: metrics[0]!, prev7: average(metrics.slice(1)),
+    records: recordTotals(todayEvents),
     groups: groupProblems(st, todayEvents, o.maxGroups ?? 10),
     sources: { journal_days: journalDays, used, rechecked, undated: rebuilt.undated, notes },
   };
@@ -586,6 +595,14 @@ export function reportMarkdown(r: DailyReport, o: { chatLinks?: boolean } = {}):
   out.push(`- Workers stopped before finishing: ${vs(t.workers_stopped, a.workers_stopped)}`);
   out.push(`- Voice errors: ${vs(t.voice_errors, a.voice_errors)}; crashes: ${vs(t.crashes, a.crashes)}`);
   out.push(`- Average wait per turn: ${vs(secs(t.avg_wait_ms), secs(a.avg_wait_ms), " s")}`);
+  if (r.records) {
+    const n = r.records;
+    out.push(`- Tokens by role (fresh / cache read / cache write): ${Object.entries(n.tokens).map(([role, x]) => `${role} ${x.fresh}/${x.cache_read}/${x.cache_write}`).join("; ")}`);
+    out.push(`- Hand-offs: ${n.handoffs.switches} model switches, ${n.handoffs.questions} questions; answers: ${n.handoffs.quoted} quoted, ${n.handoffs.escalated} escalated, ${n.handoffs.not_found} not found`);
+    out.push(`- Approvals: ${n.approvals.total}, ${n.approvals.voice} from voice; median wait ${n.approvals.median_seconds ?? "n/a"} s; asked 3+ times: ${n.approvals.repeated.map((x) => `${x.prefix} (${x.count})`).join(", ") || "none"}`);
+    out.push(`- Ignored voice: ${n.ignored_voice.count}; median score ${n.ignored_voice.score ?? "n/a"} vs threshold ${n.ignored_voice.threshold ?? "n/a"}; false-reject guesses ${n.ignored_voice.false_rejects}`);
+    out.push(`- Screen timing: median first event ${n.timing.first_ms ?? "n/a"} ms; worst gap ${n.timing.longest_gap_ms ?? "n/a"} ms`);
+  }
   if (r.groups.length) {
     out.push("", "### Top problems");
     r.groups.slice(0, 5).forEach((g, i) => {
@@ -606,4 +623,56 @@ export function reportMarkdown(r: DailyReport, o: { chatLinks?: boolean } = {}):
   out.push("", `_Score = 50×finished share + 20×proven share + 15×(1 − repeats/turns) + 15×(1 − failing commands/commands run) − 5 per crash − 1 per voice error._`);
   if (r.sources.notes.length) out.push(`_${r.sources.notes.join(" ")}_`);
   return out.join("\n");
+}
+
+/** Old proof cards can name probes that the current ledger correctly treats as expected failures. */
+function filterFalseFailures(st: State, e: Ev): Ev | undefined {
+  if (e.kind === "command") return countsAsFailure({ cmd: e.cmd, tail: e.tail ?? "" }) ? e : undefined;
+  if (e.kind !== "proof") return e;
+  const keep = (text: string): boolean => {
+    if (proofCode(text) !== "still_failing") return true;
+    const cmd = text.match(/Still failing: `([^`]+)`/)?.[1];
+    if (cmd) {
+      const saved = st.ledgers.get(e.chat_id ?? "")?.commands.find((c) => c.cmd === cmd);
+      return countsAsFailure(saved ?? { cmd, tail: text });
+    }
+    // A code-only old card: only discard it when every recorded failure was a probe/blocked command.
+    const failures = st.ledgers.get(e.chat_id ?? "")?.commands.filter((c) => !c.ok && c.at <= e.at) ?? [];
+    return !failures.length || failures.some(countsAsFailure);
+  };
+  return { ...e, fails: e.fails.filter(keep), warns: e.warns.filter(keep) };
+}
+
+export function median(values: number[]): number | null {
+  const xs = values.filter(Number.isFinite).sort((a, b) => a - b);
+  return xs.length ? (xs[Math.floor((xs.length - 1) / 2)]! + xs[Math.floor(xs.length / 2)]!) / 2 : null;
+}
+
+function recordTotals(events: Ev[]): NonNullable<DailyReport["records"]> {
+  const tokens: NonNullable<DailyReport["records"]>["tokens"] = {};
+  for (const role of ["plan", "build", "fix", "chore", "voice"]) tokens[role] = { fresh: 0, cache_read: 0, cache_write: 0 };
+  const handoffs = { switches: 0, questions: 0, quoted: 0, escalated: 0, not_found: 0 };
+  const approvals = events.filter((e) => e.kind === "approval");
+  const prefixes = new Map<string, number>();
+  for (const e of approvals.filter((e) => e.who === "user" || e.who === "voice")) prefixes.set(e.prefix, (prefixes.get(e.prefix) ?? 0) + 1);
+  if (!events.some((e) => e.kind === "handoff" && e.what === "model_switch")) handoffs.switches = events.filter((e) => e.kind === "handoff" && e.what === "brief").length;
+  const ignored = events.filter((e): e is VoiceEvent & Ev => e.kind === "voice" && e.what === "ignored_voice");
+  const turns = events.filter((e) => e.kind === "turn");
+  for (const e of turns) {
+    const role = e.voice ? "voice" : e.role ?? "unknown";
+    const x = tokens[role] ??= { fresh: 0, cache_read: 0, cache_write: 0 };
+    x.fresh += e.fresh ?? 0; x.cache_read += e.cache_read ?? 0; x.cache_write += e.cache_write ?? 0;
+  }
+  for (const e of events) if (e.kind === "handoff") {
+    if (e.what === "model_switch") handoffs.switches++;
+    if (e.what === "question") handoffs.questions++;
+    if (e.what === "answer" && e.how) handoffs[e.how]++;
+  }
+  const gaps = turns.flatMap((e) => e.longest_gap_ms === undefined ? [] : [e.longest_gap_ms]);
+  return {
+    tokens, handoffs,
+    approvals: { total: approvals.length, voice: approvals.filter((e) => e.who === "voice").length, median_seconds: median(approvals.map((e) => e.seconds)), repeated: [...prefixes].filter(([, count]) => count >= 3).map(([prefix, count]) => ({ prefix, count })).sort((a, b) => b.count - a.count) },
+    ignored_voice: { count: ignored.length, score: median(ignored.flatMap((e) => e.score === undefined ? [] : [e.score])), threshold: median(ignored.flatMap((e) => e.threshold === undefined ? [] : [e.threshold])), false_rejects: events.filter((e) => e.kind === "voice" && e.what === "false_reject_guess").length },
+    timing: { first_ms: median(turns.flatMap((e) => e.first_ms === undefined ? [] : [e.first_ms])), longest_gap_ms: gaps.length ? Math.max(...gaps) : null },
+  };
 }

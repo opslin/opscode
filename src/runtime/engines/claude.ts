@@ -245,6 +245,7 @@ export class ClaudeCodeEngine implements Engine {
         const rid = m.request_id;
         if (req?.subtype === "can_use_tool" && chief) {
           // A Chief asks nobody: its own tools are pre-allowed, anything else is refused.
+          host.recordApproval?.(String(req.tool_name), undefined, "deny", "auto");
           send({ type: "control_response", response: { subtype: "success", request_id: rid, response: { behavior: "deny", message: "A Manager has only its own tools." } } });
         } else if (req?.subtype === "can_use_tool" && req.tool_name === "AskUserQuestion") {
           // Claude Code's own question tool: Opscode shows the question card and sends back the person's answers.
@@ -276,6 +277,7 @@ export class ClaudeCodeEngine implements Engine {
             }
           }
           const verdict = permissionFor(host.mode(), String(req.tool_name), (req.input ?? {}) as Record<string, unknown>, host.root, host.trusted?.() ?? false);
+          if (verdict !== "ask") host.recordApproval?.(String(req.tool_name), typeof (req.input as { command?: unknown })?.command === "string" ? (req.input as { command: string }).command : undefined, verdict, "auto");
           if (verdict === "allow") {
             send({ type: "control_response", response: { subtype: "success", request_id: rid, response: { behavior: "allow", updatedInput: req.input ?? {} } } });
             return;

@@ -89,6 +89,8 @@ t.check("the seen file is private (0600)", (statSync(join(stLed, "upgrade.json")
 // The cached report behind the LED.
 let builds = 0;
 const led = new U.UpgradeLed(stLed, 60_000, async () => { builds++; return r1; });
+const realNow = Date.now;
+Date.now = () => NOW.getTime();
 await led.status([]); await led.status([]);
 t.check("the LED's report is cached", builds === 1);
 await Promise.all([led.report(true), led.report(true)]);
@@ -97,6 +99,9 @@ led.invalidate(); await led.status([]);
 t.check("invalidate builds again", builds === 3);
 const ledChat = await led.status([{ id: id(7), upgrade: { day: DAY } }, { id: id(8) }]);
 t.check("status names today's Upgrade chat", ledChat.chat_id === id(7));
+await led.report(false, NOW.getTime() + 24 * 3600_000);
+t.check("a cached report is rebuilt when the day changes", builds === 4);
+Date.now = realNow;
 
 // ---- 3. one chat per day -------------------------------------------------------------------------------------------------
 const st = mkdtempSync(join(out, "state-"));
@@ -291,7 +296,7 @@ t.check("⌘U opens it", /key === "u" && !e\.shiftKey\) \{ e\.preventDefault\(\)
 t.check("the command palette has it", /label: state\.upgrade\?\.led \? `Upgrade Opscode:/.test(app) && /icon: "upgrade", hint: "⌘U", run: \(\) => void openUpgrade\(\)/.test(app));
 t.check("the LED is asked after start, on focus and every 10 minutes", /setTimeout\(\(\) => void refreshUpgrade\(\), 4000\)/.test(app) && /addEventListener\("focus"/.test(app) && /setInterval\(\(\) => void refreshUpgrade\(\), 10 \* 60_000\)/.test(app));
 t.check("chat links open the chat", /a\.op-chat/.test(app) && /selectChat\(a\.dataset\.chat\)/.test(app));
-t.check("the header and the sidebar row mark an Upgrade chat", /meta\?\.upgrade \? upgradeTag\(\)/.test(app) && /c\.upgrade \? h\("span", \{ class: "sb-voice sb-upg"/.test(src("src/renderer/sidebar.js")));
+t.check("the header and the sidebar row mark an Upgrade chat", /meta\?\.upgrade \? \[upgradeTag\(\)\]/.test(app) && /c\.upgrade \? h\("span", \{ class: "sb-voice sb-upg"/.test(src("src/renderer/sidebar.js")));
 t.check("Settings → General has the Upgrade chat model row", /row\("Upgrade chat model"/.test(src("src/renderer/settings.js")) && /upgrade_engine: v\.engine/.test(src("src/renderer/settings.js")));
 const css = src("src/renderer/styles.css");
 t.check("design: light hover is black with white inside, dark keeps the surface step", /\.sb-upgrade \{ --upg-bg-h: #000; --upg-fg-h: #fff;/.test(css) && /:root\[data-theme="dark"\] \.sb-upgrade \{ --upg-bg-h: hsl\(var\(--sidebar-accent\)\)/.test(css) && /:root:not\(\[data-theme\]\) \.sb-upgrade \{ --upg-bg-h/.test(css));

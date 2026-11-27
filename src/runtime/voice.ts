@@ -1,3 +1,4 @@
+import { helperCrashed } from "./records";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, rmSync, rmdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -192,8 +193,8 @@ export class VoiceService {
     p.on("close", (code, signal) => {
       if (this.proc !== p) return;
       this.proc = null;
-      // Not closed by Opscode (close() lets go of it first): the helper died.
-      jot({ kind: "crash", where: "helper", message: `voice helper exited (code ${code}${signal ? `, ${signal}` : ""})` });
+      // An idle helper can stop cleanly; only an abnormal exit is a crash.
+      if (helperCrashed(code, signal)) jot({ kind: "crash", where: "helper", message: `voice helper exited (code ${code}${signal ? `, ${signal}` : ""})` });
       for (const w of this.waiters.splice(0)) w.resolve({ ev: "error", code: "helper_exit", message: `The voice helper stopped (${code}).` });
       this.onEvent({ ev: "error", code: "helper_exit", message: "The voice helper stopped." });
     });

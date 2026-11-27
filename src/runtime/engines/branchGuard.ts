@@ -75,18 +75,18 @@ export const guarded = (host: { noShip?: boolean }, command: string): boolean =>
 
 /** null when the command creates no branch (and ships nothing in the Upgrade chat); otherwise the verdict (asking the person when the project's rule says ask). */
 export async function guardBranch(
-  host: { branch?: BranchHost; noShip?: boolean; askBranch?(callId: string, info: { names: string[]; current: string }): Promise<{ allow: boolean; remember?: "allow" | "current" }> },
+  host: { recordApproval?(tool: string, command: string | undefined, decision: "allow" | "deny", who: "rule"): void; branch?: BranchHost; noShip?: boolean; askBranch?(callId: string, info: { names: string[]; current: string }): Promise<{ allow: boolean; remember?: "allow" | "current" }> },
   callId: string,
   command: string,
 ): Promise<BranchVerdict | null> {
   // The Upgrade chat never ships: installing, packaging, restarting Opscode or writing under /Applications is refused outright.
-  if (host.noShip) { const why = shipBlocked(command); if (why) return { allow: false, message: shipRefusal(why) }; }
+  if (host.noShip) { const why = shipBlocked(command); if (why) { host.recordApproval?.("shell", command, "deny", "rule"); return { allow: false, message: shipRefusal(why) }; } }
   const names = branchCreations(command);
   if (!names.length || !host.branch) return null;
   const cur = host.branch.current();
   const rule = host.branch.policy();
-  if (rule === "allow") return { allow: true };
-  if (rule === "current") return { allow: false, message: stay(cur) };
+  if (rule === "allow") { host.recordApproval?.("shell", command, "allow", "rule"); return { allow: true }; }
+  if (rule === "current") { host.recordApproval?.("shell", command, "deny", "rule"); return { allow: false, message: stay(cur) }; }
   if (!host.askBranch) return null;
   const a = await host.askBranch(callId, { names, current: cur });
   if (a.remember) host.branch.remember(a.remember);

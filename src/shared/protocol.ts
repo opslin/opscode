@@ -634,6 +634,13 @@ export interface DailyReport {
   /** Ranked by count, at most 10. */
   groups: ReportProblemGroup[];
   sources: { journal_days: number; used: Partial<Record<string, "journal" | "rebuilt" | "mixed" | "none">>; rechecked: number; undated: number; notes: string[] };
+  records?: {
+    tokens: Record<string, { fresh: number; cache_read: number; cache_write: number }>;
+    handoffs: { switches: number; questions: number; quoted: number; escalated: number; not_found: number };
+    approvals: { total: number; voice: number; median_seconds: number | null; repeated: { prefix: string; count: number }[] };
+    ignored_voice: { count: number; score: number | null; threshold: number | null; false_rejects: number };
+    timing: { first_ms: number | null; longest_gap_ms: number | null };
+  };
   ai?: ReportAiSummary;
 }
 /** report.today { ai? } and report.day { date?: "YYYY-MM-DD", ai? } return this: the JSON and a short markdown version for a chat. */

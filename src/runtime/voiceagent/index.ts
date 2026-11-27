@@ -179,6 +179,7 @@ interface Worker {
 }
 
 interface Sess {
+  lastIgnoredAt?: number;
   id: string;
   workspaceId: string;
   workspaceName: string;
@@ -635,7 +636,7 @@ export class VoiceAgentService {
   // ---- the helper (microphone side) ---------------------------------------------------------------------------------------------
 
   /** Journal: a voice event of this talk (counted by the daily report). Never changes what voice mode does. */
-  private jotVoice(s: Sess, what: Extract<JournalInput, { kind: "voice" }>["what"], extra: { ms?: number; detail?: string } = {}): void {
+  private jotVoice(s: Sess, what: Extract<JournalInput, { kind: "voice" }>["what"], extra: { ms?: number; detail?: string; score?: number; threshold?: number; closest?: string } = {}): void {
     jot({ kind: "voice", what, workspace_id: s.workspaceId, chat_id: s.record, ...extra });
   }
 
@@ -673,7 +674,8 @@ export class VoiceAgentService {
         // Another voice (the TV, a person nearby): nothing was heard, nothing is said back.
         s.hearing = false;
         this.dropLive(s);
-        this.jotVoice(s, "ignored_voice", { ...(typeof e.ms === "number" ? { ms: e.ms } : {}), detail: String(e.why ?? "other_voice") });
+        s.lastIgnoredAt = Date.now();
+        this.jotVoice(s, "ignored_voice", { score: typeof e.score === "number" ? e.score : undefined, threshold: typeof e.threshold === "number" ? e.threshold : undefined, closest: typeof e.closest === "string" ? e.closest : undefined, ...(typeof e.ms === "number" ? { ms: e.ms } : {}), detail: String(e.why ?? "other_voice") });
         this.emit(s, "ignored", { why: e.why, score: e.score });
         this.setState(s, s.brainTurn ? "thinking" : s.playing ? "speaking" : "listening");
         break;
@@ -692,6 +694,11 @@ export class VoiceAgentService {
         // The agent's own words coming back through the speakers: not the person.
         const audible = s.playing || Date.now() - s.lastAudioEnd < ECHO_WINDOW_MS;
         if (audible && isEcho(text, s.spoken.map((x) => x.text))) { this.jotVoice(s, "echo"); this.dropLive(s); this.emit(s, "ignored", { text, why: "echo" }); this.setState(s, s.playing ? "speaking" : "listening"); this.wake(s); break; }
+        if (s.lastIgnoredAt !== undefined) {
+          const gap = Date.now() - s.lastIgnoredAt;
+          if (gap <= 10_000) this.jotVoice(s, "false_reject_guess", { ms: gap });
+          s.lastIgnoredAt = undefined;
+        }
         // Said again while the agent was still thinking and has not said a word: one message in two pieces, answered once.
         const more = !!s.brainTurn && !s.playing && !s.ttsOpen && !s.saidNow.trim() && !!s.lastHeard && Date.now() - s.lastHeardAt < JOIN_WINDOW_MS;
         if (this.busyTalking(s)) this.bargeIn(s);
@@ -865,7 +872,7 @@ export class VoiceAgentService {
   /** Approves without telling the agent (no tokens spent): self-approval, or a step the person already allowed. */
   private quietApprove(s: Sess, w: Worker, p: Approval): void {
     if (!w.turnId) return;
-    try { this.d.turns.approve(w.turnId, p.call_id, true); } catch { /* the turn ended */ }
+    try { this.d.turns.approve(w.turnId, p.call_id, true, undefined, undefined, "auto"); } catch { /* the turn ended */ }
     w.pending = w.pending.filter((x) => x.call_id !== p.call_id);
     this.emit(s, "worker", this.workerInfo(s, w));
     this.emit(s, "approval", { worker: w.id, call_id: p.call_id, allow: true, auto: true });
@@ -883,11 +890,11 @@ export class VoiceAgentService {
   }
 
   /** Answers a worker's approval (spoken yes/no, or the box's Allow/Deny) and tells the agent so it confirms in a few words. */
-  private resolveApproval(s: Sess, w: Worker, p: Approval, allow: boolean, why: string): void {
+  private resolveApproval(s: Sess, w: Worker, p: Approval, allow: boolean, why: string, who: "user" | "voice" = "voice"): void {
     if (!w.turnId) return;
     this.emit(s, "act", { kind: "visit", worker: w.id });
     let done = false;
-    try { done = this.d.turns.approve(w.turnId, p.call_id, allow).resolved; } catch { /* the turn ended */ }
+    try { done = this.d.turns.approve(w.turnId, p.call_id, allow, undefined, undefined, who).resolved; } catch { /* the turn ended */ }
     w.pending = w.pending.filter((x) => x.call_id !== p.call_id);
     this.emit(s, "worker", this.workerInfo(s, w));
     this.emit(s, "approval", { worker: w.id, call_id: p.call_id, allow });
@@ -901,7 +908,7 @@ export class VoiceAgentService {
     const s = this.require(session);
     for (const w of s.workers) {
       const p = w.pending.find((x) => x.call_id === callId);
-      if (p) { this.resolveApproval(s, w, p, allow, `The person pressed ${allow ? "Allow" : "Deny"} on the worker's box`); return { ok: true }; }
+      if (p) { this.resolveApproval(s, w, p, allow, `The person pressed ${allow ? "Allow" : "Deny"} on the worker's box`, "user"); return { ok: true }; }
     }
     return { ok: false };
   }
@@ -1596,7 +1603,7 @@ export class VoiceAgentService {
         if (!w || !w.turnId) throw new Error("No worker is waiting on that approval.");
         if (w.upgrade) throw new Error("Ask the person to say yes or no to the pending Upgrade approval, or use the approval card.");
         this.emit(s, "act", { kind: "visit", worker: w.id });
-        const r = this.d.turns.approve(w.turnId, callId, allow);
+        const r = this.d.turns.approve(w.turnId, callId, allow, undefined, undefined, "voice");
         return r.resolved ? (allow ? "Approved." : "Refused.") : "That approval had already been answered.";
       },
       workTrust: (on) => this.setTrust(s, on, on ? "the person told you to decide approvals yourself" : "the person wants to be asked again"),

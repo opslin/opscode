@@ -189,7 +189,7 @@ t.check("commands after the journal started come from the journal only", r2.toda
 t.check("voice errors: 2 voice events + 1 failed voice-brain turn; crashes 1", r2.today.voice_errors === 3 && r2.today.crashes === 1, `voice=${r2.today.voice_errors}`);
 t.check("a failed voice-brain turn is its own group", r2.groups.some((x) => x.title.startsWith("Voice agent turn failed") && /overloaded/.test(x.examples[0]?.line ?? "")));
 const jp = r2.groups.find((x) => x.kind === "proof" && x.title.startsWith("Said done while"));
-t.check("journal proof codes: titled by code, example is the saved card's text, one per reply", jp?.count === 1 && /^Still failing: `npm test`/.test(jp.examples[0]?.line ?? ""), JSON.stringify(jp));
+t.check("journal proof codes: titled by code, example is the saved card's text, one per reply", jp?.count === 1 && jp.examples.some((e) => /^Still failing: `npm test`/.test(e.line)) && jp.examples.some((e) => /^Still failing: `npm run lint`/.test(e.line)), JSON.stringify(jp));
 t.check("workers left with open plan steps still come from the ledger", r2.today.workers_stopped === 1 && r2.groups.some((x) => x.title === "Worker stopped before finishing"));
 t.check("journal 'blocked' worker is its own group", r2.groups.some((x) => x.title.startsWith("Worker blocked") && /Docker/.test(x.examples[0]?.line ?? "")));
 t.check("journal covers 2 days, noted", r2.sources.journal_days === 2 && r2.sources.notes.some((n) => /covers 2 of these 8 days/.test(n)));

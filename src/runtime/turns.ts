@@ -7,6 +7,8 @@
 // EchoEngine is a deliberate STUB so the streaming contract can be built and
 // tested now. Transcripts are in memory only for this phase.
 
+import { approvalPrefix, StreamTiming } from "./records";
+import type { ApprovalEvent } from "./journalTypes";
 import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { isAgentEngine, type AgentEngineId, type ApprovalChoice, type AskAnswer, type AskQuestion, type ChatMessage, type ChatMeta, type PermissionMode, type MessagePart, type RpcNotification, type TurnEvent, type TurnEventType, type Workspace } from "../shared/protocol";
@@ -19,7 +21,7 @@ import type { DeviceGrants } from "./devices/mcp";
 import { devicesNote } from "./engines/claude";
 import type { ChatStore } from "./chats";
 import { pathsOf, unwrapCommand, WRITE_TOOLS, type LedgerStore, type LedgerView } from "./ledger";
-import { riskOf } from "./engines/safety";
+import { riskOf, toolRisk } from "./engines/safety";
 import { answerQuestions, formatAnswers, parseQuestions, questionsAsk } from "./handoffTalk";
 import { buildPack, gitSummary, planHandoff, recentMessages, tokensOf, type HandoffPlan } from "./handoff";
 import { isLimitError, lastModelOn, type AutoSwitch } from "./autoswitch";
@@ -88,6 +90,7 @@ export interface EngineInput {
 
 /** What an engine can do besides streaming text: run tools and ask for approval. */
 export interface TurnHost {
+  recordApproval?(tool: string, command: string | undefined, decision: ApprovalEvent["decision"], who: ApprovalEvent["who"]): void;
   /** Absolute, verified project root. */
   root: string;
   workspaceName: string;
@@ -186,6 +189,9 @@ export class EchoEngine implements Engine {
 
 interface Running {
   turnId: string;
+  sentMs: number;
+  decider?: ApprovalEvent["who"];
+  approvalFailed?: boolean;
   controller: AbortController;
   /** Pending approval decisions by call id. */
   approvals: Map<string, (allowed: boolean, remember?: "allow" | "current") => void>;
@@ -336,6 +342,7 @@ export class TurnManager {
    * (creating one if there is none).
    */
   submit(workspaceId: string, chatId: string | undefined, text: string, opts: { engineText?: string; event?: boolean; images?: string[]; attachments?: string[]; attachNote?: string; limitFrom?: string; requestId?: string; routeSteps?: import("./ledger").PlanStep[] } = {}): { turn_id: string; chat_id: string; engine: string } {
+    const sentMs = Date.now();
     const workspace = this.deps.workspace(workspaceId);
     if (!workspace) throw fail.notFound("no such workspace");
     let chat: ChatMeta | undefined;
@@ -443,7 +450,7 @@ export class TurnManager {
     this.led((l) => l.turnStart(started.id, { turn_id: turnId, engine: engine.id, ...(started.model ? { model: started.model } : {}), ...(started.effort ? { effort: started.effort } : {}), text, root, ...(opts.event ? { event: true } : {}) }));
     this.chatsChanged();
 
-    const running: Running = { turnId, controller, approvals: new Map(), remembered: new Map(), chosen: new Map(), offered: new Map(), questions: new Map(), ...(planTurn ? { planTurn: true } : {}) };
+    const running: Running = { turnId, sentMs, controller, approvals: new Map(), remembered: new Map(), chosen: new Map(), offered: new Map(), questions: new Map(), ...(planTurn ? { planTurn: true } : {}) };
     // Stopping a turn denies anything still waiting for approval, and closes open questions.
     controller.signal.addEventListener("abort", () => {
       for (const resolve of running.approvals.values()) resolve(false);
@@ -464,7 +471,7 @@ export class TurnManager {
   }
 
   /** The user's decision on a tool call that asked for approval. */
-  approve(turnId: string, callId: string, allow: boolean, remember?: "allow" | "current", choice?: string): { resolved: boolean } {
+  approve(turnId: string, callId: string, allow: boolean, remember?: "allow" | "current", choice?: string, who: ApprovalEvent["who"] = "user"): { resolved: boolean } {
     const chatId = this.known.get(turnId);
     if (chatId === undefined) throw fail.notFound("no such turn");
     const r = this.running.get(chatId);
@@ -479,6 +486,7 @@ export class TurnManager {
     }
     r.offered.delete(callId);
     r.approvals.delete(callId);
+    r.decider = who;
     resolve(allow, remember);
     return { resolved: true };
   }
@@ -588,15 +596,21 @@ export class TurnManager {
     const { engine, workspace, chatId, root, running, turnId, text, history, reply, images } = o;
     const asks = o.event || !o.rawText ? [] : asksIn(o.rawText);
     const turnStartedAt = new Date().toISOString();
-    const turnStartedMs = Date.now();
+    const turnStartedMs = running.sentMs;
+    const timing = new StreamTiming(turnStartedMs);
     const usageAtStart = this.deps.chats.get(chatId)?.usage;
     const signal = running.controller.signal;
     const parts = (reply.parts ??= []);
     let seq = 0;
     const emit = (type: TurnEventType, extra: Partial<TurnEvent> = {}): void => {
       const params: TurnEvent = { turn_id: turnId, chat_id: chatId, workspace_id: workspace.id, seq: seq++, type, ...extra };
-      this.deps.broadcast({ method: "turn.event", params });
-      try { this.deps.observe?.(params); } catch (e) { this.deps.log(`turn observer failed: ${e instanceof Error ? e.message : String(e)}`); }
+      if (!["started", "completed", "failed", "interrupted"].includes(type)) timing.event(Date.now(), type === "delta" || type === "tool_start");
+      const deliver = (): void => {
+        this.deps.broadcast({ method: "turn.event", params });
+        try { this.deps.observe?.(params); } catch (e) { this.deps.log(`turn observer failed: ${e instanceof Error ? e.message : String(e)}`); }
+      };
+      // Voice may answer in the observer: register the resolver before publishing the request.
+      if (type === "approval_request") queueMicrotask(deliver); else deliver();
     };
     // The engine's plan, as a live checklist in this reply (every engine's plan ends in the task record).
     this.planSinks.set(chatId, (plan) => {
@@ -627,7 +641,11 @@ export class TurnManager {
         this.deps.log(`extra tools unavailable: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
+    const recordApproval = (tool: string, command: string | undefined, decision: ApprovalEvent["decision"], who: ApprovalEvent["who"], seconds = 0): void => {
+      jot({ kind: "approval", workspace_id: workspace.id, workspace: root, chat_id: chatId, turn_id: turnId, engine: engine.id, tool, prefix: approvalPrefix(tool, command), risk: /^(?:Bash|shell|run_command|exec_command|shell_command)$/i.test(tool) && command ? riskOf(command, root) : toolRisk(tool), decision, who, seconds });
+    };
     const host: TurnHost = {
+      recordApproval,
       root,
       workspaceName: workspace.name,
       mode: () => this.deps.chats.get(chatId)?.mode ?? "supervised",
@@ -765,12 +783,19 @@ export class TurnManager {
       },
       approve: (callId) =>
         new Promise<boolean>((resolve) => {
-          if (signal.aborted) return resolve(false);
+          if (signal.aborted) {
+            const card = toolPart(callId);
+            recordApproval(card?.tool ?? "tool", card?.detail ?? card?.summary, "deny", "auto");
+            return resolve(false);
+          }
           const askedAt = Date.now();
           running.approvals.set(callId, (allowed, remember) => {
             // Journal: an approval that waited more than 2 minutes (the work stood still).
             const waited = Date.now() - askedAt;
             if (waited > APPROVAL_WAIT_MS) jot({ kind: "worker", what: "approval_wait", workspace_id: workspace.id, chat_id: chatId, turn_id: turnId, engine: engine.id, ms: waited, detail: `${allowed ? "allowed" : "denied"}: ${toolPart(callId)?.summary ?? callId}` });
+            const card = toolPart(callId);
+            recordApproval(card?.tool ?? "tool", card?.detail ?? card?.summary, running.approvalFailed ? "failed" : allowed ? (remember === "allow" ? "always" : "allow") : "deny", running.decider ?? "auto", waited / 1000);
+            running.decider = undefined;
             if (remember) running.remembered.set(callId, remember);
             const part = toolPart(callId);
             if (part) part.status = allowed ? "running" : "denied";
@@ -788,6 +813,18 @@ export class TurnManager {
       planUpdated: (steps, explanation) => this.led((l) => l.setPlan(chatId, steps, explanation)),
       toolEnd: (callId, r) => {
         if (callId === running.planStopCall) return;
+        if (/Tool permission request failed:.*(?:AbortError|Stream closed)/i.test(r.output)) {
+          const pending = running.approvals.get(callId);
+          if (pending) {
+            running.approvals.delete(callId);
+            running.approvalFailed = true;
+            pending(false);
+            running.approvalFailed = false;
+          } else {
+            const card = toolPart(callId);
+            recordApproval(card?.tool ?? "tool", card?.detail ?? card?.summary, "failed", "auto");
+          }
+        }
         this.led((l) => l.toolEnd(chatId, callId, r));
         const part = toolPart(callId);
         const output = clip(r.output);
@@ -908,6 +945,10 @@ export class TurnManager {
       else {
         let message = e instanceof Error ? e.message : String(e);
         this.deps.log(`turn ${turnId} failed: ${message}`);
+        if (/Tool permission request failed:.*(?:AbortError|Stream closed)/i.test(message) && !running.approvals.size) {
+          const card = [...parts].reverse().find((p) => p.kind === "tool");
+          recordApproval(card?.tool ?? "tool", card?.detail ?? card?.summary, "failed", "auto");
+        }
         // "Not logged in" and the like: say where to fix it, and have the account list re-read who is signed in.
         const eid = engine.id;
         if (this.deps.accounts && isAgentEngine(eid) && isAuthError(message) && !isLimitError(message)) {
@@ -918,8 +959,11 @@ export class TurnManager {
         emit("failed", { error: message });
       }
     } finally {
+      running.approvalFailed = reply.status === "failed";
+      for (const resolve of running.approvals.values()) resolve(false);
+      running.approvals.clear();
       // Not the hidden review chats (second-model review, the daily report's summary): they are deleted and are not the person's work.
-      if (!meta?.review) this.journalTurn({ workspaceId: workspace.id, chatId, turnId, engineId: engine.id, reply, startedMs: turnStartedMs, usageAtStart, voice: !!meta?.voice });
+      if (!meta?.review) this.journalTurn({ workspaceId: workspace.id, chatId, turnId, engineId: engine.id, reply, startedMs: turnStartedMs, usageAtStart, voice: !!meta?.voice, timing: timing.end() });
       this.planSinks.delete(chatId);
       clearInterval(diskTimer);
       if (deviceToken) this.deps.devices?.grants.revoke(deviceToken);
@@ -981,6 +1025,7 @@ export class TurnManager {
       this.deps.chats.touch(chatId);
       this.deps.chats.save(chatId);
       this.chatsChanged();
+      setImmediate(() => this.flushContinue(chatId));
       if (reply.status === "complete") this.maybeContinue(workspace.id, chatId, engine.id, reply.text, parts);
       // H4: the turn failed on a plan limit: move the chat to the other engine and carry on there.
       if (reply.status === "failed") {
@@ -1090,7 +1135,7 @@ export class TurnManager {
   }
 
   /** Journal: one line per ended turn (how it ended, how long, engine, model, tokens). Never throws. */
-  private journalTurn(o: { workspaceId: string; chatId: string; turnId: string; engineId: string; reply: ChatMessage; startedMs: number; usageAtStart?: import("../shared/protocol").ChatUsage; voice: boolean }): void {
+  private journalTurn(o: { workspaceId: string; chatId: string; turnId: string; engineId: string; reply: ChatMessage; startedMs: number; usageAtStart?: import("../shared/protocol").ChatUsage; voice: boolean; timing: { first_ms?: number; longest_gap_ms: number } }): void {
     try {
       const chat = this.deps.chats.get(o.chatId);
       const st = o.reply.status === "complete" || o.reply.status === "interrupted" ? o.reply.status : "failed";
@@ -1112,7 +1157,12 @@ export class TurnManager {
         if (write !== undefined) tokens.cache_write = write;
       }
       const route = o.reply.parts?.find((p): p is Extract<MessagePart, { kind: "route" }> => p.kind === "route");
-      jot({ kind: "turn", workspace_id: o.workspaceId, chat_id: o.chatId, turn_id: o.turnId, engine: o.engineId, ...(chat?.model ? { model: chat.model } : {}), status, ms: Date.now() - o.startedMs, ...tokens, ...(route ? { role: route.role, tier: route.tier } : {}), ...(o.reply.error ? { error: o.reply.error } : {}), ...(o.voice ? { voice: true } : {}) });
+      const prior = this.deps.ledger?.get(o.chatId)?.turns.filter((t) => t.turn_id !== o.turnId).at(-1);
+      // A fresh session on the same model is a hand-off, but did not switch models.
+      if (prior && (prior.engine !== o.engineId || (prior.model && chat?.model && prior.model !== chat.model))) {
+        jot({ kind: "handoff", what: "model_switch", workspace_id: o.workspaceId, chat_id: o.chatId, turn_id: o.turnId, from: `${prior.engine}/${prior.model ?? ""}`, to: `${o.engineId}/${chat?.model ?? ""}` });
+      }
+      jot({ kind: "turn", workspace_id: o.workspaceId, chat_id: o.chatId, turn_id: o.turnId, engine: o.engineId, ...(chat?.model ? { model: chat.model } : {}), status, ms: Date.now() - o.startedMs, ...o.timing, ...tokens, ...(route ? { role: route.role, tier: route.tier } : {}), ...(o.reply.error ? { error: o.reply.error } : {}), ...(o.voice ? { voice: true } : {}) });
     } catch { /* the journal never breaks a turn */ }
   }
 
@@ -1121,8 +1171,24 @@ export class TurnManager {
    * ask anything: send one short note to carry on, at most `auto_continue` times per message of the person, and only while
    * the done steps keep going up (docs/master-plan.md).
    */
+  private readonly pendingContinues = new Map<string, () => void>();
+
+  private queueContinue(chatId: string, send: () => void): void {
+    if (this.pendingContinues.has(chatId)) return;
+    this.pendingContinues.set(chatId, send);
+    setImmediate(() => this.flushContinue(chatId));
+  }
+
+  private flushContinue(chatId: string): void {
+    if (this.running.has(chatId)) return;
+    const send = this.pendingContinues.get(chatId);
+    this.pendingContinues.delete(chatId);
+    if (send && this.deps.chats.get(chatId)) send();
+  }
+
   private maybeContinue(workspaceId: string, chatId: string, engineId: string, replyText: string, parts: readonly MessagePart[]): void {
     try {
+      if (this.pendingContinues.has(chatId)) return;
       const max = this.deps.autoContinue?.() ?? 0;
       const meta = this.deps.chats.get(chatId);
       // The Upgrade chat proposes a plan and waits for the person's OK: never pushed on by itself (upgrade.ts).
@@ -1149,7 +1215,7 @@ export class TurnManager {
         const bits = group.map((st) => `"${st.step.slice(0, 120)}"${st.done_when ? ` (done when: ${st.done_when.slice(0, 120)})` : ""}${st.risks?.length ? ` (handle and test: ${st.risks.slice(0, 4).join("; ").slice(0, 200)})` : ""}`).join("; ");
         const stepNote = `Next ${many ? "steps" : "step"} of your plan: ${bits}. Do only ${many ? "these" : "this one"}, mark ${many ? "them" : "it"} done with task_checkpoint, then stop and say what you did. The rest of the plan follows. If you are blocked or need a decision, ask with ask_user or say exactly what blocks you.`;
         this.deps.log(`auto-continue (by step) ${so.n + 1} in chat ${chatId}: ${group.length} of ${open.length} open steps, tier ${tier}`);
-        setImmediate(() => {
+        this.queueContinue(chatId, () => {
           try { this.submit(workspaceId, chatId, stepNote, { event: true, routeSteps: group }); }
           catch (e) { this.deps.log(`auto-continue failed: ${String(e)}`); }
         });
@@ -1157,7 +1223,7 @@ export class TurnManager {
       }
       const note = `Your plan still has ${open.length} open step${open.length === 1 ? "" : "s"}: ${list}${open.length > 5 ? ", ..." : ""}. Continue with them now and finish all of them. If you are blocked or need a decision from the user, ask with ask_user, or say exactly what blocks you, instead of stopping silently.`;
       this.deps.log(`auto-continue ${so.n + 1}/${max} in chat ${chatId}: ${open.length} open steps`);
-      setImmediate(() => {
+      this.queueContinue(chatId, () => {
         try { this.submit(workspaceId, chatId, note, { event: true }); }
         catch (e) { this.deps.log(`auto-continue failed: ${String(e)}`); }
       });
