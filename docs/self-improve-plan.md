@@ -1,6 +1,8 @@
 # Opscode improves Opscode: plan
 
-Status: parts 1, 2 and 3 built 2026-11-26 (1 and 2 installed, 3 not installed); parts 4-6 not started.
+Status: parts 1, 2 and 3 built 2026-11-26 (all three installed); parts 4-6 not started.
+
+> **2026-11-27 update:** a real-data audit found more problems and changed the order. See [quality-audit-2026-11-27.md](quality-audit-2026-11-27.md): new Part 1b (fix the measuring), Parts 4-5 with the restart/resume lessons, and new Parts 6-9 (permission taste, research-first and model policy, words and project facts, screen feel).
 
 ## What you asked for
 
@@ -81,7 +83,7 @@ Built from the journal, the ledger and the chats.
 - **One chat per day.** `ChatMeta.upgrade = { day }`, titled `Upgrade · YYYY-MM-DD`, in the person's default permission mode (never Full access: it becomes Auto, so Opscode is always asked). It is never auto-continued: a reply that ends with an open plan waits for the person. Its first message is the report (`reportMarkdown(r, { chatLinks: true })`). Each example chat is a link `opscode://chat/<id>`; clicking it opens the chat, and the agent reads the id from it. A second press the same day reuses the chat. If new problems came up since the last look, it first adds a "New since you last looked" message.
 - **LED.** It lights when today's report has a problem group that is new or whose count went up since the person last opened the chat. The "seen" state is stored in `runtime/upgrade.json`. The renderer asks 4 s after connecting, on window focus (at most every 2 min) and every 10 min.
 - **Button.** `src/renderer/upgrade.js`, styles `.sb-upgrade` in `styles.css`. It is neutral at rest. On hover it uses the notch pixel wave (a port of the gallery's `pxBurst`): pure black with white inside in light mode, the surface step in dark mode. The LED is a 7px ember square on the corner that blinks 3 times in steps, then holds. It respects reduced motion. Also ⌘U, a command palette entry, an icon on the chat's sidebar row and an "Upgrade" tag in its header.
-- **Agent.** `UPGRADE_PROMPT` goes first in the chat's brain, which every engine reads (Claude Code, Codex, ACP, API agent). The version carries `+upgrade-1`. The prompt tells the agent to:
+- **Agent.** `UPGRADE_PROMPT` goes first in the chat's brain, which every engine reads (Claude Code, Codex, ACP, API agent). Voice Mode started in Upgrade sends the user's words to the existing Upgrade chat and reads its results aloud. Voice Mode and Upgrade can search saved voice transcripts, read the app log and journal, and open linked worker ledgers. The prompt tells the agent to:
   - explain each problem with the real example and read the chat first;
   - find the cause in the code;
   - propose a short plan with the exact tests;
