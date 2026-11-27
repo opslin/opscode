@@ -24,7 +24,7 @@ export type MsgPart =
   | { kind: "text"; text: string }
   | { kind: "plan"; steps: PlanStepV[]; by?: string; missing?: string[] }
   | { kind: "check"; items: { level: "fail" | "warn"; text: string }[]; review?: { state: "running" | "done" | "failed"; by: string; count?: number; note?: string } }
-  | { kind: "route"; role: "plan" | "build" | "chore" | "fix"; tier: string; engine: string; model?: string; effort?: string; reasons: string[]; from?: { engine?: string; model?: string }; fresh?: boolean; note?: string }
+  | { kind: "route"; role: "plan" | "build" | "chore" | "fix"; tier: string; engine: string; model?: string; effort?: string; reasons: string[]; from?: { engine?: string; model?: string }; fresh?: boolean; note?: string; rule?: { id: string; label: string; off?: boolean } }
   | { kind: "tool"; call_id: string; tool: string; summary: string; detail?: string; status: "awaiting_approval" | "awaiting_answer" | "running" | "done" | "error" | "denied"; output?: string; branch?: { names: string[]; current: string }; choices?: { id: string; label: string; hint?: string }[]; permission?: PermissionOffer; questions?: AskQ[]; answers?: { id: string; picks: string[]; other?: string }[]; skipped?: boolean };
 interface PlanStepV { step: string; status: "pending" | "in_progress" | "done"; size?: "hard" | "normal" | "chore"; done_when?: string; risks?: string[] }
 interface AskQ { id: string; header?: string; question: string; options: { label: string; description?: string }[]; multi?: boolean }
@@ -40,6 +40,8 @@ export interface MsgHandlers {
   continue?(): void;
   retry?(): void;
   ship?(callId: string): void;
+  /** The route chip's "Not for this": stop using the person's model rule that chose this reply's model. */
+  ruleNotForThis?(): void;
   /** Opscode's markdown renderer: text -> a DOM node. */
   markdown(text: string): Node;
 }
@@ -89,12 +91,14 @@ const modelShort = (engine: string, model?: string): string => {
 };
 
 /** Auto model: which model this reply ran on and why (a small chip above the reply). */
-function RouteChip({ r }: { r: Extract<MsgPart, { kind: "route" }> }) {
+function RouteChip({ r, notForThis }: { r: Extract<MsgPart, { kind: "route" }>; notForThis?: () => void }) {
   const why = [...r.reasons, r.from ? `changed from ${modelShort(r.from.engine ?? r.engine, r.from.model)}` : "", r.fresh ? "started a fresh session with the hand-off, so nothing was re-read" : "", r.note ?? ""].filter(Boolean).join(". ");
   return (
     <div className="route-chip" data-slot="route-chip" title={why}>
       <b>{modelShort(r.engine, r.model)}</b>
       <span>{ROLE_NAME[r.role]}{r.effort ? ` · ${r.effort}` : ""}</span>
+      {r.rule ? <span data-slot="route-rule">{r.rule.off ? "rule not used here" : r.rule.label}</span> : null}
+      {r.rule && !r.rule.off && notForThis ? <button type="button" className="route-not pxwave" title="Do not use this rule in this chat" onClick={notForThis}>Not for this</button> : null}
     </div>
   );
 }
@@ -298,7 +302,7 @@ export function Message({ m, on }: { m: MsgSnap; on: MsgHandlers }) {
           onOpenChange={setOpen}
         />
       ) : null}
-      {route ? <RouteChip r={route} /> : null}
+      {route ? <RouteChip r={route} {...(on.ruleNotForThis ? { notForThis: on.ruleNotForThis } : {})} /> : null}
       {plan ? <PlanCard plan={plan} finished={m.status === "complete"} {...(on.continuePlan ? { onContinue: on.continuePlan } : {})} /> : null}
       {check ? <CheckCard items={check.items} {...(check.review ? { review: check.review } : {})} {...(on.fixChecks ? { onFix: () => on.fixChecks!(check.items) } : {})} /> : null}
       {gates.map((p) => <UpgradeGateCard key={p.call_id} p={p} ready={m.shipCallId === `${m.turnId}:${p.call_id}`} {...(on.ship ? { ship: (id: string) => on.ship!(`${m.turnId}:${id}`) } : {})} />)}

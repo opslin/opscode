@@ -20,6 +20,7 @@ import { FILE_KINDS, skillFor } from "./skills";
 import { shortTitle } from "./title";
 import { MODES, isMode, pickFor, type ModeId } from "./modes";
 import { bandOf, limitsLine, opusBlocked, route, usageOf, type Band, type Usage } from "./route";
+import { blockedCommand, blockedText } from "../envBlock";
 import { newStages, pipelineLines, slug, stageText, stageTitle, type Pipeline, type StageId } from "./pipeline";
 import type { EngineLimits } from "../engines/limits";
 import { ChiefStore, DEFAULT_SOUL, MODE_SOUL, newId, type Access, type ChiefProfile, type Item, type ItemChat, type StartSpec, type WorkerEngine, MASCOTS } from "./store";
@@ -53,6 +54,8 @@ export interface ChiefDeps {
     interrupt(turnId: string): { interrupted: boolean };
     deleteChat(chatId: string): boolean;
     history(chatId: string): ChatMessage[];
+    /** The chat's task record: a worker stopped by this computer's setup is not sent back. */
+    ledger?(chatId: string): { commands: { cmd: string; ok: boolean; tail: string; at: string }[] } | undefined;
   };
   workspaces(): Workspace[];
   /** Why an engine cannot be used right now, or undefined when it can. */
@@ -745,9 +748,13 @@ export class ChiefManager {
       ic.state = "idle";
       ic.report = report.text;
       ic.status = report.status ?? "done";
+      // A failure of this computer (Docker off, a missing tool): sending the worker back cannot pass.
+      const blocked = ic.role === "build" && !report.check ? blockedCommand(this.d.turns.ledger?.(chat.id)?.commands ?? [], ic.started_at) : undefined;
+      if (blocked) ic.status = "blocked";
       if (ic.role === "build") {
         item.detail = report.status === "question" ? `asked: ${clip(report.question ?? report.text, 200)}` : report.status === "blocked" ? `blocked: ${clip(report.text, 200)}` : clip(report.text, 240);
       }
+      if (blocked) item.detail = clip(blockedText(blocked), 240);
       const later = this.sendLater.get(chat.id);
       if (later?.length) {
         // The Chief's queued messages go first; it hears about this answer with the next one.
@@ -762,7 +769,7 @@ export class ChiefManager {
           : `[${p.name}] Your report has no Check line, so nothing proves the work. Run the check that proves the goal itself — the stated requirement, not a proxy like "it compiles" or "the file exists": the repo's own tests near your change, or the reproduce command from the brief. Fix what fails. Then report again with the Check line (what you ran and the result). If nothing here can prove it, say why in the Check line.`;
         setImmediate(() => { try { this.deliverTo(p, this.d.chats.get(chat.id) ?? chat, nudge); } catch (e) { this.d.log(`chief: finish check failed: ${String(e)}`); } });
       } else {
-        this.wake(p.id, `<chat_update ref="[[${item.ref}]]" item_id="${item.id}" chat_id="${chat.id}" title="${attr(chat.title)}" role="${ic.role}" engine="${ic.engine}" status="${ic.status}">${clip(report.text, 1500)}</chat_update>`);
+        this.wake(p.id, `<chat_update ref="[[${item.ref}]]" item_id="${item.id}" chat_id="${chat.id}" title="${attr(chat.title)}" role="${ic.role}" engine="${ic.engine}" status="${ic.status}">${blocked ? `${blockedText(blocked)}\n` : ""}${clip(report.text, 1500)}</chat_update>`);
       }
     } else if (ev.type === "failed") {
       ic.state = "failed";

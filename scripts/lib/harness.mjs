@@ -55,8 +55,9 @@ export async function startRuntime({ env = {}, stateDir: given, keepState = fals
   const token = randomBytes(32).toString("hex");
   const child = spawn(process.execPath, [join(ROOT, "dist/runtime/index.js")], {
     stdio: ["ignore", "pipe", "pipe", "pipe"],
-    // Tests never touch this machine's real Xcode simulators unless they pass a fake xcrun.
-    env: { ...process.env, OPSCODE_XCRUN: "none", ...env },
+    // Tests never touch this machine's real Xcode simulators unless they pass a fake xcrun, nor the real skills.sh
+    // registry (a specialised brief searches it) unless they pass a fake one.
+    env: { ...process.env, OPSCODE_XCRUN: "none", OPSCODE_SKILLS_API: "http://127.0.0.1:9/skills", ...env },
   });
   child.stdio[3].end(
     JSON.stringify({ host: "127.0.0.1", port, token, stateDir, appVersion: "0.0.1-test", parentPid: process.pid }) + "\n",

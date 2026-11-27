@@ -3,6 +3,7 @@
 // only the outcome. This module is the decision only (pure, so it can be tested alone); voiceagent/index.ts does the sending.
 
 import type { CheckCode, CheckItem } from "../doneCheck";
+import { blockedText, type Blocker } from "../envBlock";
 
 /** How many times Opscode sends a worker back by itself after one instruction from the agent. */
 export const VERIFY_ROUNDS = 2;
@@ -39,6 +40,8 @@ export interface VerifyInput {
   reply: string;
   /** Commands that still fail: their last output lines can name the blocker too. */
   tails?: string[];
+  /** A failure of this computer still standing (envBlock.ts): another round cannot pass. */
+  blocked?: Blocker;
   /** How many automatic rounds already happened. */
   round: number;
   max?: number;
@@ -49,6 +52,7 @@ const plain = (t: string): string => t.replace(/`/g, "").replace(/\s+/g, " ").tr
 export function verdictOf(i: VerifyInput): Verdict {
   const max = i.max ?? VERIFY_ROUNDS;
   const reasons = i.items.filter((x) => (x.code ? PUSH.has(x.code) : x.level === "fail")).map((x) => plain(x.text));
+  if (i.blocked) return { kind: "report", open: reasons.length ? reasons.slice(0, 4) : [plain(i.blocked.line)], blocker: blockedText(i.blocked) };
   const blocker = blockerIn(i.reply, i.tails ?? []);
   if (blocker && !reasons.length) reasons.push(`You reported a blocker: ${blocker}`);
   if (!reasons.length) return { kind: "ok" };

@@ -954,6 +954,7 @@ function voiceRows(s) {
     row("Voice", voiceEngine() === "sarvam" ? "Used by Voice Mode. This is the same voice as the picker in the Voice Mode chat box." : "Default voice for each language. The Agent voice picker can set a separate voice for Voice Mode.", voice),
     row("Read-aloud speed", "Playback speed for chat replies.", speed),
     modelControl("voice", "Whisper Large-v3 Turbo Q5"),
+    row("Say back before starting", "Before a worker starts on more than a small change, the voice agent says what it understood and waits for your yes.", toggle(s.voice_say_back !== false, (on) => patch({ voice_say_back: on }), "Say back before starting")),
     row("Listen in other apps", "Voice Mode pauses the microphone while another app is in front, so what you say to someone else or to another tool is not taken as a request. Turn this on to keep listening.", toggle(s.voice_background === true, (on) => patch({ voice_background: on }), "Listen in other apps")),
     row("Only my voice", "Voice Mode ignores the TV, people nearby and other voices. It compares each sentence with a voiceprint you record once; the voiceprint stays on this computer.", toggle(s.voice_only_me !== false, (on) => patch({ voice_only_me: on }), "Only my voice")),
     voicePrintControl(),

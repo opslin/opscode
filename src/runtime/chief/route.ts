@@ -45,6 +45,12 @@ export function opusBlocked(l: EngineLimits | undefined, now = Date.now()): bool
   return l.windows.some((w) => w.id === "seven_day_opus" && w.used_percent >= ENTER.hard);
 }
 
+/** Claude is at a plan limit that stops every model (not only Opus). */
+export function claudeOut(l: EngineLimits | undefined, now = Date.now()): boolean {
+  if (!l || l.state !== "ok" || now - Date.parse(l.checked_at) > FRESH_MS) return false;
+  return l.windows.some((w) => (w.id === "five_hour" || w.id === "seven_day") && w.used_percent >= 100);
+}
+
 export interface Decision {
   action: "launch" | "park";
   engine: StartSpec["engine"];

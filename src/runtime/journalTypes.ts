@@ -13,7 +13,8 @@ export type JournalKind =
   | "worker"        // voice-agent worker events (auto-continue, auto-verify, blocked, long approval wait)
   | "crash"         // runtime fatal, window error, helper exit
   | "upgrade"       // self-upgrade lifecycle (parts 4 and 5)
-  | "handoff";      // a model switch: the brief, the new worker's questions and the answers
+  | "handoff"       // a model switch: the brief, the new worker's questions and the answers; advice to a stuck worker
+  | "skill_used";   // a turn used a skill, and whether its proof check passed
 
 export interface JournalBase {
   /** ISO time. */
@@ -49,7 +50,7 @@ export interface CrashEvent extends JournalBase { kind: "crash"; where: "runtime
 export interface UpgradeEvent extends JournalBase { kind: "upgrade"; what: "built" | "tested" | "cleaned" | "shipped" | "healthy" | "rolled_back" | "failed"; version?: string; detail?: string; ok?: boolean }
 
 export interface HandoffEvent extends JournalBase {
-  kind: "handoff"; what: "model_switch" | "brief" | "question" | "answer" | "skipped" | "plan_stop";
+  kind: "handoff"; what: "model_switch" | "brief" | "question" | "answer" | "skipped" | "plan_stop" | "advice";
   from?: string; to?: string; tokens?: number;
   /** For an answer: quoted from the record, looked up by the second model, or not in the record. */
   how?: "quoted" | "escalated" | "not_found";
@@ -63,7 +64,10 @@ export interface ApprovalEvent extends JournalBase {
 
 export interface LessonEvent extends JournalBase { kind: "lesson"; what: "learned" | "merged" | "used" | "deleted" | "faded"; lesson_id: string; text?: string }
 
-export type JournalEvent = LessonEvent | ApprovalEvent | TurnEvent | ProofEvent | CommandEvent | RepeatEvent | RecallEvent | VoiceEvent | WorkerEvent | CrashEvent | UpgradeEvent | HandoffEvent;
+/** passed: the turn's proof check had no red item. Left out when the turn was not checked. */
+export interface SkillUsedEvent extends JournalBase { kind: "skill_used"; skill: string; passed?: boolean }
+
+export type JournalEvent = SkillUsedEvent | LessonEvent | ApprovalEvent | TurnEvent | ProofEvent | CommandEvent | RepeatEvent | RecallEvent | VoiceEvent | WorkerEvent | CrashEvent | UpgradeEvent | HandoffEvent;
 
 /** Text fields are clipped to this many characters before writing (no whole messages, no secrets). */
 export const JOURNAL_TEXT_MAX = 300;

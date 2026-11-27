@@ -178,7 +178,7 @@ const PROOF_TITLE_KEYS = { still_failing: 1, ui_unseen: 1, apk_no_env: 1, claime
 const PROOF_TITLE: Record<string, string> = {
   still_failing: "Said done while a command still failed", ui_unseen: "Screen changed but never looked at", apk_no_env: "APK built without its .env",
   claimed_untested: "Said \"tested\" with nothing run", tests_not_run: "Code changed, tests not run after the last edit", no_tests: "Code changed with no test",
-  swallowed_error: "An error swallowed in new code", removed_export: "Removed an export other files still use", plan_risk: "Planned risks not tested", other: "Proof check finding",
+  swallowed_error: "An error swallowed in new code", removed_export: "Removed an export other files still use", plan_risk: "Planned risks not tested", env_blocked: "Blocked by this computer's setup", other: "Proof check finding",
 };
 
 interface Rebuilt { events: Ev[]; undated: number; recheckable: { chatId: string; turn: LTurn; msg: Msg }[] }
@@ -441,7 +441,7 @@ function createId(key: string): string {
 
 // ---- the report ---------------------------------------------------------------------------------------------------------
 
-const KINDS: JournalKind[] = ["turn", "proof", "command", "repeat", "recall", "voice", "worker", "crash", "upgrade", "handoff", "approval"];
+const KINDS: JournalKind[] = ["turn", "proof", "command", "repeat", "recall", "voice", "worker", "crash", "upgrade", "handoff", "approval", "skill_used"];
 const REBUILT_KINDS = new Set<JournalKind>(["turn", "proof", "command", "repeat", "recall", "worker"]);
 
 /** A journal line as a report event. Proof lines hold check codes ("still_failing"): the example shown is the card's own text
@@ -601,6 +601,7 @@ export function reportMarkdown(r: DailyReport, o: { chatLinks?: boolean } = {}):
     out.push(`- Hand-offs: ${n.handoffs.switches} model switches, ${n.handoffs.questions} questions; answers: ${n.handoffs.quoted} quoted, ${n.handoffs.escalated} escalated, ${n.handoffs.not_found} not found`);
     out.push(`- Approvals: ${n.approvals.total}, ${n.approvals.voice} from voice; median wait ${n.approvals.median_seconds ?? "n/a"} s; asked 3+ times: ${n.approvals.repeated.map((x) => `${x.prefix} (${x.count})`).join(", ") || "none"}`);
     out.push(`- Ignored voice: ${n.ignored_voice.count}; median score ${n.ignored_voice.score ?? "n/a"} vs threshold ${n.ignored_voice.threshold ?? "n/a"}; false-reject guesses ${n.ignored_voice.false_rejects}`);
+    if (n.skills.length) out.push(`- Skills used: ${n.skills.map((s) => `${s.name} (${s.used} turn${s.used === 1 ? "" : "s"}${s.checked ? `, ${s.passed} of ${s.checked} checked passed` : ", not checked"})`).join("; ")}`);
     out.push(`- Screen timing: median first event ${n.timing.first_ms ?? "n/a"} ms; worst gap ${n.timing.longest_gap_ms ?? "n/a"} ms`);
   }
   if (r.groups.length) {
@@ -669,8 +670,14 @@ function recordTotals(events: Ev[]): NonNullable<DailyReport["records"]> {
     if (e.what === "answer" && e.how) handoffs[e.how]++;
   }
   const gaps = turns.flatMap((e) => e.longest_gap_ms === undefined ? [] : [e.longest_gap_ms]);
+  const skills = new Map<string, { name: string; used: number; checked: number; passed: number }>();
+  for (const e of events) if (e.kind === "skill_used") {
+    const x = skills.get(e.skill) ?? { name: e.skill, used: 0, checked: 0, passed: 0 };
+    x.used++; if (e.passed !== undefined) { x.checked++; if (e.passed) x.passed++; }
+    skills.set(e.skill, x);
+  }
   return {
-    tokens, handoffs,
+    tokens, handoffs, skills: [...skills.values()].sort((a, b) => b.used - a.used || a.name.localeCompare(b.name)).slice(0, 12),
     approvals: { total: approvals.length, voice: approvals.filter((e) => e.who === "voice").length, median_seconds: median(approvals.map((e) => e.seconds)), repeated: [...prefixes].filter(([, count]) => count >= 3).map(([prefix, count]) => ({ prefix, count })).sort((a, b) => b.count - a.count) },
     ignored_voice: { count: ignored.length, score: median(ignored.flatMap((e) => e.score === undefined ? [] : [e.score])), threshold: median(ignored.flatMap((e) => e.threshold === undefined ? [] : [e.threshold])), false_rejects: events.filter((e) => e.kind === "voice" && e.what === "false_reject_guess").length },
     timing: { first_ms: median(turns.flatMap((e) => e.first_ms === undefined ? [] : [e.first_ms])), longest_gap_ms: gaps.length ? Math.max(...gaps) : null },

@@ -823,6 +823,7 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
     if (!deps.permissions?.delete(p.id)) throw fail.notFound("no such permission rule");
     return { ok: true };
   }));
+  def("chat.route_not_this", method(true, object({ chat_id: id, turn_id: id }), (p) => deps.turns.ruleNotForThis(p.chat_id, p.turn_id)));
   def("lessons.list", method(true, object({ workspace_id: optional(id) }), (p) => ({ lessons: deps.lessons?.list(p.workspace_id) ?? [] })));
   def("lessons.delete", method(true, object({ id }), (p) => {
     if (!deps.lessons?.remove(p.id)) throw fail.notFound("no such lesson");

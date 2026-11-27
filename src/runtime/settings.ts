@@ -62,6 +62,10 @@ export function validateSettingsPatch(input: unknown): Result<Partial<Settings>>
         if (value !== "off" && value !== "auto" && value !== "always") return err("second_review must be off, auto or always");
         out.second_review = value;
         break;
+      case "voice_say_back":
+        if (typeof value !== "boolean") return err("voice_say_back must be a boolean");
+        out.voice_say_back = value;
+        break;
       case "done_check":
         if (typeof value !== "boolean") return err("done_check must be a boolean");
         out.done_check = value;

@@ -326,20 +326,20 @@ export function createVoiceMode(o) {
   function brainValue() {
     const s = state.settings ?? {};
     if (s.voice_brain_engine) return { engine: s.voice_brain_engine, ...(s.voice_brain_model ? { model: s.voice_brain_model } : {}), ...(s.voice_brain_effort ? { effort: s.voice_brain_effort } : {}) };
-    // Not chosen yet: a fast, cheap model (talking needs speed, not depth): Claude Haiku when Claude Code is here,
-    // else a fast model of the worker's engine, else the active API model, else the worker's own engine.
+    // Not chosen yet: Claude Sonnet when Claude Code is here (understanding and briefing is the deciding part), else a
+    // fast model of the worker's engine, else the active API model, else the worker's own engine.
     const w = o.getWorker();
     const cat = catalog();
     const fast = (engine) => cat.find((m) => m.engine === engine && /haiku|flash|mini|luna|fast/i.test(`${m.id} ${m.label}`));
-    const cc = fast("claude-code");
-    if (cc) return { engine: "claude-code", model: cc.id };
+    const sonnet = cat.find((m) => m.engine === "claude-code" && /sonnet/i.test(`${m.id} ${m.label}`));
+    if (sonnet) return { engine: "claude-code", model: sonnet.id };
     const mine = fast(w.engine);
     if (mine) return { engine: w.engine, model: mine.id };
     if ((state.providers ?? []).some((p) => p.active)) return { engine: "api" };
     if (BRAIN_ENGINES.includes(w.engine)) return { engine: w.engine, ...(w.model ? { model: w.model } : {}) };
     return { engine: "claude-code" };
   }
-  const chip = h("button", { class: "cmp-voice-model", type: "button", "aria-label": "Voice agent model", title: "VOICE: the model you talk to. It answers, searches the web in the Browser and briefs the worker. Pick a fast one." });
+  const chip = h("button", { class: "cmp-voice-model", type: "button", "aria-label": "Voice agent model", title: "VOICE: the model you talk to. It answers, searches the web in the Browser and briefs the worker." });
   function paintChip() {
     const v = brainValue();
     chip.replaceChildren(h("span", { class: "cmp-role" }, "Voice"), engineMark(v.engine, "icon em"), h("span", { class: "cmp-model-name" }, modelName({ engine: v.engine, model: v.model })), icon("chevron-down", "icon chip-caret"));

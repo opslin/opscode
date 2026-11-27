@@ -7,7 +7,7 @@ import { listDir, readFile } from "../files";
 
 /** What the tools need from the service (kept narrow so the tools can be tested alone). */
 /** How a new worker is set up: which project it works in and what it runs on (all optional: the defaults). */
-export interface WorkerSpec { project?: string; engine?: string; model?: string; effort?: string; /** Start it even though a worker already has similar work. */ separate?: boolean; /** A worker that may only read: it inspects and reports, it changes nothing. */ readonly?: boolean }
+export interface WorkerSpec { project?: string; engine?: string; model?: string; effort?: string; /** Start it even though a worker already has similar work. */ separate?: boolean; /** A worker that may only read: it inspects and reports, it changes nothing. */ readonly?: boolean; /** The person said yes to what the agent said back. */ confirmed?: boolean }
 
 export interface WorkerApi {
   root: string;
@@ -77,6 +77,7 @@ export function voiceTools(api: WorkerApi): Tool[] {
         effort: s("low, medium, high, xhigh or max, when the person chose one."),
         separate: { type: "boolean", description: "True only when the person clearly asked for a second, separate worker although one already has similar work." },
         readonly: { type: "boolean", description: "True for a worker that only inspects and reports (for example to write the project summary): it cannot edit files or run risky commands." },
+        confirmed: { type: "boolean", description: "true only when you said back what you understood and the person said yes in their latest words." },
       },
       ["brief"],
       (i) => `Brief the worker: ${clip(String(i.title ?? i.brief ?? ""), 60)}${typeof i.project === "string" && i.project ? ` in ${clip(i.project, 30)}` : ""}`,
@@ -88,6 +89,7 @@ export function voiceTools(api: WorkerApi): Tool[] {
         for (const [k, n] of [["project", 200], ["engine", 40], ["model", 120], ["effort", 20]] as const) { const v = opt(i[k], n); if (v) spec[k] = v; }
         if (i.separate === true) spec.separate = true;
         if (i.readonly === true) spec.readonly = true;
+        if (i.confirmed === true) spec.confirmed = true;
         return ok(api.workStart(brief, typeof i.title === "string" ? i.title : undefined, spec));
       }),
 

@@ -457,6 +457,17 @@ export function createChat(workspace, opts = {}) {
     finally { shipping = false; void refreshShip(); }
   }
 
+  // The route chip's "Not for this": that model rule is not used again in this chat.
+  async function ruleNotForThis(t) {
+    try {
+      const { route } = await state.client.call("chat.route_not_this", { chat_id: chatId, turn_id: t.turnId });
+      const at = t.parts.findIndex((p) => p.kind === "route");
+      if (at >= 0) t.parts[at] = route;
+      schedule(t);
+      toast("Okay. That rule is not used in this chat any more.");
+    } catch (e) { toast(e.message); }
+  }
+
   function ensureAssistant(turnId, parts = [], status = "streaming", error) {
     let t = turns.get(turnId);
     if (t) return t;
@@ -477,6 +488,7 @@ export function createChat(workspace, opts = {}) {
     // The reply itself is a React island of assistant-ui elements (src/islands/message.tsx).
     t.island = mountMessage(body, {
       ...(isUpgrade() && state.bridge?.ship ? { ship: (callId) => void ship(callId) } : {}),
+      ruleNotForThis: () => void ruleNotForThis(t),
       approve: (callId, allow, remember, choice) => { const part = toolPart(t, callId); if (part) void decide(t, part, allow, remember, choice); },
       openQuestion: (callId) => showAsk(t.turnId, toolPart(t, callId)),
       ...(opts.chief ? {} : { fixChecks: (items) => resend(`Before I accept this as done, please fix these:\n${items.map((x, i) => `${i + 1}. ${x.text}`).join("\n")}\nThen prove it (run it, check it on screen) and tell me what you checked.`) }),

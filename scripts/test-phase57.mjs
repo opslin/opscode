@@ -126,6 +126,8 @@ if (!rt.ready) process.exit(1);
 try {
   const C = await session(rt);
   const ok = async (m, p) => { const r = await C.call(m, p); if (r.error) throw new Error(`${m}: ${r.error.message}`); return r.result; };
+  // These flows start workers at once; the say-back before starting is checked in test-routing-split.mjs.
+  await ok("settings.set", { patch: { voice_say_back: false } });
   const ids = {};
   for (const [name, path] of [["Shopkart", shop], ["dealker-app", dApp], ["dealker-server", dSrv]]) ids[name] = (await ok("workspace.add", { path })).workspace.id;
   await ok("provider.set", { id: "anthropic", api_key: "sk-test-voice-5757", base_url: MOCK, model: "test-model" });

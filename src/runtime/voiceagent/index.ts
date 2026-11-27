@@ -36,6 +36,11 @@ import { decide, taskGrantAsked, taskGrantOnly, type PermissionStore } from "../
 import type { PermissionOffer } from "../../shared/protocol";
 import { riskOf, type Risk } from "../engines/safety";
 import { buildPack } from "../handoff";
+import { decide as routeWork } from "../router";
+import { blockedCommand } from "../envBlock";
+import { SKIP_SAY_BACK } from "../lessons";
+
+const ABOUT_STARTING = /\b(?:before|prior to)\s+(?:you\s+)?(?:start\w*|begin\w*)|\bstart\w*\b[^.]{0,30}\bwithout asking\b|shuru (?:karne )?se pehle|शुरू (?:करने )?से पहले/i;
 
 export type AgentState = "starting" | "listening" | "hearing" | "thinking" | "speaking";
 /** What the voice agent can run on: every engine that can take it over MCP (the model you talk to; the worker has its own). */
@@ -67,6 +72,8 @@ export interface VoiceAgentDeps {
   shipWord?(chatId: string, session: string, action: "ship" | "wait" | "now" | "cancel"): void;
   permissions?: PermissionStore;
   learnLessons?(workspaceId: string, chatId: string, text: string): void;
+  /** What was learned for a project, in words: "don't ask before starting" turns the say-back off there. */
+  lessonTexts?(workspaceId: string): string[];
   broadcast(n: RpcNotification): void;
   log(line: string): void;
   voice: VoiceService;
@@ -129,6 +136,8 @@ export function spokenAnswer(text: string): "yes" | "no" | null {
  * With it on, workers stop asking for anything but high-risk steps (deleting, migrations, database writes, push, deploy).
  */
 export function spokenTrust(text: string): "on" | "off" | null {
+  // "Don't ask me before starting" is about the say-back, not leave to approve risky steps.
+  if (ABOUT_STARTING.test(text)) return null;
   const hindi = hindiTrust(text);
   if (hindi) return hindi;
   const t = text.toLowerCase().replace(/[^a-z' -]+/g, " ").replace(/\s+/g, " ").trim();
@@ -370,7 +379,8 @@ export class VoiceAgentService {
     const set = d.settings();
     const def = d.defaultEngine();
     const engine = o.brain?.engine || set.voice_brain_engine || def.engine;
-    const model = o.brain?.model || set.voice_brain_model || (engine === def.engine ? def.model : undefined);
+    // Not chosen: understanding and briefing is the deciding part, so Claude Code runs it on Sonnet.
+    const model = o.brain?.model || set.voice_brain_model || (engine === "claude-code" ? "claude-sonnet-5-5" : engine === def.engine ? def.model : undefined);
     const effort = o.brain?.effort || set.voice_brain_effort || (engine === def.engine ? def.effort : undefined);
     if (!BRAIN_ENGINES.includes(engine)) throw new Error("Pick a model for the voice agent in the Voice button.");
     const problem = d.engineProblem(engine);
@@ -1274,8 +1284,13 @@ export class VoiceAgentService {
     const token = randomBytes(24).toString("hex");
     this.tokens.set(token, s.tools);
     s.tokens.add(token);
-    const system = voicePrompt({ project: s.workspaceName, today: new Date().toDateString(), memory: this.d.memory?.(s.workspaceId) ?? "", browser: s.tools.some((t) => t.def.name === "browser_search"), computer: s.tools.some((t) => t.def.name === "computer_see") ? "full" : s.tools.some((t) => t.def.name === "computer_open") ? "open" : undefined, screen: s.tools.some((t) => t.def.name === "computer_screenshot"), diagnostics: s.tools.some((t) => t.def.name === "opscode_chat"), upgrade: s.workers.some((w) => w.upgrade) });
+    const system = voicePrompt({ project: s.workspaceName, today: new Date().toDateString(), memory: this.d.memory?.(s.workspaceId) ?? "", browser: s.tools.some((t) => t.def.name === "browser_search"), computer: s.tools.some((t) => t.def.name === "computer_see") ? "full" : s.tools.some((t) => t.def.name === "computer_open") ? "open" : undefined, screen: s.tools.some((t) => t.def.name === "computer_screenshot"), diagnostics: s.tools.some((t) => t.def.name === "opscode_chat"), upgrade: s.workers.some((w) => w.upgrade), sayBack: this.saysBack(s.workspaceId) });
     return { system, tools: s.tools, mcp: { url: this.d.mcpUrl(), token } };
+  }
+
+  /** Say back what was understood, and wait for yes, before real work starts (Settings, and "don't ask" lessons). */
+  private saysBack(workspaceId: string): boolean {
+    return this.d.settings().voice_say_back === true && !(this.d.lessonTexts?.(workspaceId) ?? []).some((t) => SKIP_SAY_BACK.test(t));
   }
 
   /** Tools reachable with an MCP token. */
@@ -1380,7 +1395,8 @@ export class VoiceAgentService {
       // The person (or a queued message) sent the worker on while the check ran: that turn will report by itself.
       if (s.ended || w.turnId !== ev.turn_id || this.running(w)) { w.checking = undefined; return; }
       const tails = (this.d.turns.ledger(w.chatId)?.open_errors ?? []).slice(0, 3).map((c) => c.tail);
-      const v = verdictOf({ items, reply: w.text, tails, round: w.verifies });
+      const blocked = blockedCommand(this.d.turns.ledger(w.chatId)?.commands ?? [], w.chainStart);
+      const v = verdictOf({ items, reply: w.text, tails, round: w.verifies, ...(blocked ? { blocked } : {}) });
       if (v.kind === "retry") {
         w.verifies++;
         w.checking = `round ${w.verifies} of ${VERIFY_ROUNDS}: ${clip(v.reasons[0] ?? "not proven", 140)}`;
@@ -1679,6 +1695,11 @@ export class VoiceAgentService {
           const same = s.workers.find((w) => w.workspaceId === ws.id && w.status !== "none" && (this.running(w) || Date.now() - (w.endedAt ?? 0) < 3 * 3600_000) && sameWork(w.title, named));
           if (same) this.jotWorker(s, "duplicate_blocked", same, named);
           if (same) throw new Error(`${same.id} "${same.title}" already has this work (${this.stateOf(same)}). Send the follow-up to it with work_tell worker "${same.id}" instead of starting another. Call work_start again with separate true only if the person clearly asked for a second, separate worker.`);
+        }
+        // A small, easy change or a look-only worker starts at once; anything more is said back first.
+        const asked = routeWork({ text: s.lastHeard || title || "", openErrors: 0, lastCheckRed: false, hasHistory: false });
+        if (!spec.confirmed && !spec.readonly && this.saysBack(ws.id) && !(asked.role === "chore" && !asked.sensitive)) {
+          throw new Error("Not started yet. Say back in one short sentence what you understood and ask \"Shall I start?\". After a clear yes in their latest words, call work_start again with confirmed true.");
         }
         const pick = this.checkSpec(spec);
         const w = this.addWorker(s, this.newWorkerChat(s, ws, pick), title || brief.split("\n")[0].replace(/^Goal:\s*/i, ""), ws);

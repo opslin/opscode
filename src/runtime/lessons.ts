@@ -6,6 +6,8 @@ import type { Lesson, LessonKind, Note } from "../shared/protocol";
 import type { JournalEvent } from "./journalTypes";
 import { jot, localDay } from "./journal";
 import { correctionsIn, wordsOf } from "./memory";
+import { envBlocker } from "./envBlock";
+import { statesModelRule } from "./modelRules";
 import { ensurePrivateDir, readJson, writeJsonAtomic } from "./jsonFile";
 import { isRecord } from "./rpc";
 
@@ -21,6 +23,9 @@ function overlap(a: string, b: string): number {
   const shared = [...x].filter((w) => y.has(w)).length;
   return shared / (x.size + y.size - shared);
 }
+/** A wish to skip the voice agent's say-back: "don't ask before starting", "start without asking", "shuru karne se pehle mat puchho". */
+export const SKIP_SAY_BACK = /\b(?:don'?t|do not|never|no need to|stop)\s+(?:ask(?:ing)?(?: me)?|confirm(?:ing)?|say(?:ing)? (?:it )?back)\b[^.]{0,30}\b(?:before|to)\s+(?:you\s+)?(?:start(?:ing)?|work(?:ing)?|begin(?:ning)?)\b|\bstart(?: the)?(?: work)?(?: directly| straight away)? without asking\b|(?:shuru (?:karne )?se pehle|शुरू (?:करने )?से पहले)[^.]{0,20}(?:mat (?:puchho|pucho)|मत पूछो)/i;
+
 export function lessonKind(text: string): LessonKind {
   if (/\b(sonnet|codex|opus|haiku|terra|model)\b/i.test(text)) return "model";
   if (/\b(docker|sdk|fvm|flutter|disk|emulator|signing|debug key|path)\b/i.test(text)) return "env";
@@ -104,12 +109,20 @@ export class LessonStore {
     this.data.faded = this.data.faded.filter((id) => this.data.lessons.some((l) => l.id === id));
     if (changed) this.save();
   }
-  select(workspace: string, query: string, given: ReadonlySet<string> = new Set()): { ids: string[]; text: string } {
+  /** "Not for this": the lesson counts as having hurt once. Twice, and more than it helped, stops it being used. */
+  weaken(id: string): boolean {
+    const l = this.data.lessons.find((x) => x.id === id);
+    if (!l) return false;
+    l.hurt++; this.save();
+    return true;
+  }
+  /** `first`: kinds that matter most for this use (a worker's brief wants past mistakes first). */
+  select(workspace: string, query: string, given: ReadonlySet<string> = new Set(), first: readonly LessonKind[] = []): { ids: string[]; text: string } {
     const q = new Set(wordsOf(query));
     const match = (l: Lesson): number => [...new Set(wordsOf(l.text))].filter((w) => q.has(w)).length;
     const fact = (l: Lesson): number => Number(l.kind === "env" && l.workspaces.includes(workspace));
     const rows = this.list(workspace).filter((l) => !given.has(l.id) && !this.faded(l) && !(l.hurt >= 2 && l.hurt > l.helped))
-      .sort((a, b) => fact(b) - fact(a) || match(b) - match(a) || (b.helped - b.hurt) - (a.helped - a.hurt) || a.id.localeCompare(b.id));
+      .sort((a, b) => Number(first.includes(b.kind)) - Number(first.includes(a.kind)) || fact(b) - fact(a) || match(b) - match(a) || (b.helped - b.hurt) - (a.helped - a.hurt) || a.id.localeCompare(b.id));
     const ids: string[] = [], lines: string[] = [];
     let chars = OPEN.length + CLOSE.length;
     for (const l of rows) {
@@ -130,7 +143,7 @@ export class LessonStore {
     if (ids.length) this.save();
   }
   outcome(ids: string[], status: string, proofPassed: boolean | undefined): void {
-    for (const l of this.data.lessons) if (ids.includes(l.id)) {
+    for (const l of this.data.lessons) if (l.kind !== "model" && ids.includes(l.id)) {
       if (status === "complete" && proofPassed) l.helped++;
       else if (status === "failed" || status === "step_limit" || proofPassed === false && status === "complete") l.hurt++;
     }
@@ -139,12 +152,17 @@ export class LessonStore {
   learn(workspace: string, chatId: string, text: string): void {
     const example = { chat_id: chatId, at: new Date(this.now()).toISOString() };
     const sentences = new Set(correctionsIn(text));
-    for (const raw of text.split(/(?<=[.!?\n])\s+/)) if (/\b(?:use\s+(?:sonnet|codex|opus|haiku|terra)|(?:backend|normal work).*\buse\s+(?:sonnet|codex|opus|haiku|terra))\b/i.test(raw)) sentences.add(raw.trim());
-    for (const s of sentences) this.add({ workspace, example, text: s, kind: lessonKind(s) });
+    for (const raw of text.split(/(?<=[.!?\n])\s+/)) if (statesModelRule(raw) || SKIP_SAY_BACK.test(raw)) sentences.add(raw.trim());
+    for (const s of sentences) {
+      const kind = lessonKind(s);
+      // A question that only names a model ("why did you use Opus?") is not a rule.
+      if (kind !== "model" || statesModelRule(s)) this.add({ workspace, example, text: s, kind });
+    }
   }
   observe(e: JournalEvent): void {
     if (e.kind === "repeat" && e.chat_id) {
-      for (const l of this.data.lessons) if (this.recent.get(e.chat_id)?.includes(l.id)) l.hurt++;
+      // A model rule is the person's setting: failed work does not count against it (only "Not for this" does).
+      for (const l of this.data.lessons) if (l.kind !== "model" && this.recent.get(e.chat_id)?.includes(l.id)) l.hurt++;
       this.recent.delete(e.chat_id); this.save();
     }
     if (!e.workspace_id || !e.chat_id) return;
@@ -157,7 +175,7 @@ export class LessonStore {
     if (e.kind === "command" && e.tail) {
       for (const raw of e.tail.split(/\n/)) {
         const line = raw.trim();
-        if (/docker.*(?:not running|cannot connect)|cannot connect.*docker|command not found[:\s]|\w+: command not found|no space left|disk (?:is )?full|sdk.*(?:too old|requires|older)|no (?:available )?(?:emulator|device)/i.test(line)) this.add({ ...base, kind: "env", text: line });
+        if (envBlocker(line)) this.add({ ...base, kind: "env", text: line });
       }
     }
   }

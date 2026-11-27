@@ -159,6 +159,9 @@ try {
   await ok("provider.set", { id: "anthropic", api_key: "sk-test-voice-1234", base_url: MOCK, model: "test-model" });
   const ev = (type, session) => C.find("voiceagent.event", (p) => p.ev === type && (!session || p.session === session)).map((m) => m.params);
 
+  // These flows start workers at once; the say-back before starting is checked in test-routing-split.mjs.
+  await ok("settings.set", { patch: { voice_say_back: false } });
+
   // ---- status, start ----------------------------------------------------------------------------------------------------------
   const st = await ok("voiceagent.status", {});
   t.check("status: helper, recognizer, the voice installed", st.helper && st.available && st.voice_installed && st.running === null, JSON.stringify(st));

@@ -174,7 +174,7 @@ export type MessagePart =
   | {
       /** "Check before done": what Opscode found when the reply ended (a failing command, a screen never looked at, an APK without .env, "tested" with nothing run). */
       kind: "check";
-      items: { level: "fail" | "warn"; text: string }[];
+      items: { level: "fail" | "warn"; text: string; code?: string }[];
       /** A second model (the other family) reviews the finished work: running, then done (count = findings shown) or failed. */
       review?: { state: "running" | "done" | "failed"; by: string; count?: number; note?: string };
     }
@@ -192,6 +192,11 @@ export type MessagePart =
       /** The switch went through a fresh session with the hand-off pack (the chat was big). */
       fresh?: boolean;
       note?: string;
+      /** For a fix: the plan step it is on, and whether advice was asked for it (a stuck fix). */
+      step?: string;
+      advice?: boolean;
+      /** The person's own model rule that chose this model; off after "Not for this". */
+      rule?: { id: string; label: string; off?: boolean };
     }
   | {
       /** The engine's plan as a checklist (live, and kept in the chat). */
@@ -375,6 +380,8 @@ export interface Settings {
   second_review: "off" | "auto" | "always";
   /** When a reply ends, Opscode checks for proof (failing commands, screens never looked at, APKs without .env) and shows a card if something is missing. */
   done_check: boolean;
+  /** Voice mode says back what it understood, and waits for yes, before starting a worker on more than a small change. */
+  voice_say_back: boolean;
   /** Permission mode a new chat starts in. */
   default_mode: PermissionMode;
   /** Voice input language (BCP-47, e.g. "en-IN"), or "auto" = detect the spoken language. */
@@ -418,6 +425,7 @@ export const DEFAULT_SETTINGS: Settings = {
   tool_output_tokens: 8_000,
   auto_continue: 2,
   done_check: true,
+  voice_say_back: true,
   second_review: "auto",
   web_research: true,
   default_mode: "auto",
@@ -670,6 +678,7 @@ export interface DailyReport {
     approvals: { total: number; voice: number; median_seconds: number | null; repeated: { prefix: string; count: number }[] };
     ignored_voice: { count: number; score: number | null; threshold: number | null; false_rejects: number };
     timing: { first_ms: number | null; longest_gap_ms: number | null };
+    skills: { name: string; used: number; checked: number; passed: number }[];
   };
   ai?: ReportAiSummary;
 }
