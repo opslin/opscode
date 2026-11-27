@@ -534,13 +534,16 @@ async function runSmoke(win: BrowserWindow, sup: RuntimeSupervisor): Promise<voi
     const pagePort = (page.address() as { port: number }).port;
     try {
       // OPSCODE_SMOKE_FOCUS=voice: only the voice-mode steps (the part being changed), then stop.
-      if (process.env.OPSCODE_SMOKE_FOCUS === "voice") {
+      // OPSCODE_SMOKE_FOCUS=voice-type: only the text box of voice mode.
+      if (process.env.OPSCODE_SMOKE_FOCUS === "voice" || process.env.OPSCODE_SMOKE_FOCUS === "voice-type") {
         // The voice is normally downloaded by the read-aloud step; here it is installed first.
         await c.call("tts.install", {});
         for (const end = Date.now() + 20_000; Date.now() < end && !(await c.call<{ installed: boolean }>("tts.status", {})).installed; ) await pause(200);
+        // The typing run needs no one in front of the window: the microphone is not paused when it loses focus.
+        if (process.env.OPSCODE_SMOKE_FOCUS === "voice-type") await c.call("settings.set", { patch: { voice_background: true } });
         await voiceSteps();
         clearTimeout(watchdog);
-        await finish(0, "PASS (focus: voice mode only)");
+        await finish(0, `PASS (focus: ${process.env.OPSCODE_SMOKE_FOCUS} only)`);
         return;
       }
       await ev("document.querySelector('.sp:not([hidden]) .sp-tab-new').click()");
@@ -708,6 +711,44 @@ async function runSmoke(win: BrowserWindow, sup: RuntimeSupervisor): Promise<voi
       console.log("OPSCODE_SMOKE: voice: mic fills the box live (project word fixed), click finishes, Esc cancels; voice note keeps the recording as an attachment");
       console.log("OPSCODE_SMOKE: file links: reply paths are links; right-click menu (Open, Show in Finder, Copy, Attach); attach to message; project file opens in the File tab");
 
+      async function typingSteps(vc: string): Promise<void> {
+        // The text box on the voice stage, with real key events: a key opens it, Shift+Enter breaks the line, the voice
+        // shortcuts leave it alone, Esc leaves the box (not voice mode), Enter sends it like a spoken line.
+        const box = `document.querySelector('${vc} .vox-type-in')`;
+        const press = (keyCode: string, modifiers: ("shift" | "alt")[] = [], char?: string): void => {
+          win.webContents.sendInputEvent({ type: "keyDown", keyCode, modifiers });
+          if (char) win.webContents.sendInputEvent({ type: "char", keyCode: char, modifiers });
+          win.webContents.sendInputEvent({ type: "keyUp", keyCode, modifiers });
+        };
+        win.webContents.focus();
+        await ev(`document.activeElement?.blur()`);
+        await until(`!!${box} && ${box}.offsetHeight > 0 && !document.querySelector('${vc} .vox-typebtn').hidden`, "show the text box and the Type button on the voice stage");
+        press("h", [], "h");
+        await until(`document.activeElement === ${box} && ${box}.value === 'h'`, "focus the box on the first typed letter and keep the letter");
+        await win.webContents.insertText("ere is the file:");
+        press("Return", ["shift"], "\r");
+        await win.webContents.insertText("src/renderer/voicechat.js");
+        await until(`${box}.value === 'here is the file:\\nsrc/renderer/voicechat.js'`, "break the line with Shift+Enter");
+        press("Space", ["alt"]);
+        await pause(400);
+        await until(`document.querySelector('${vc} .vox-mute').getAttribute('aria-pressed') === 'false'`, "leave the microphone alone while typing (Option+Space in the box)");
+        await shot("05k-voice-typing");
+        const theme = await ev<string>("document.documentElement.dataset.theme || ''");
+        await ev(`document.documentElement.dataset.theme = '${theme === "light" ? "dark" : "light"}'`);
+        await shot("05k-voice-typing-other-theme");
+        await ev(`document.documentElement.dataset.theme = '${theme}'`);
+        press("Escape");
+        await pause(600);
+        await until(`document.activeElement !== ${box} && document.querySelector('${vc}').dataset.voice === 'on'`, "leave the box with Esc and stay in voice mode");
+        await ev(`document.querySelector('${vc} .vox-typebtn').click()`);
+        await until(`document.activeElement === ${box}`, "focus the box with the Type button");
+        press("Return", [], "\r");
+        await until(`${box}.value === '' && /src\\/renderer\\/voicechat\\.js/.test(document.querySelector('${vc} .vox-user').textContent) && [...document.querySelectorAll('${vc} .msg-voice-user')].some((m) => m.textContent.includes('src/renderer/voicechat.js') && !m.querySelector('.vc-mic'))`, "send with Enter and show it in the voice chat as a typed line", 15_000);
+        await pause(900);
+        await shot("05k-voice-typed");
+        console.log("OPSCODE_SMOKE: voice typing: a key opens the box, Shift+Enter, shortcuts ignored, Esc leaves the box only, Enter sends a typed line");
+      }
+
       async function voiceSteps(): Promise<void> {
         // Voice mode (renderer/voicechat.js + runtime/voiceagent; fake microphone helper, stand-in voice, fake Claude Code as
         // the front agent): the message box dissolves, the orb takes over, what you say is heard, the agent briefs the worker
@@ -730,6 +771,7 @@ async function runSmoke(win: BrowserWindow, sup: RuntimeSupervisor): Promise<voi
         const layout = await ev<Record<string, boolean | string>>(`(() => { const q = (s) => document.querySelector('${vc} ' + s); const d = (s) => q(s) ? getComputedStyle(q(s)).display : 'missing'; return { textareaGone: d('.composer textarea') === 'none', sendGone: d('.send') === 'none', micGone: d('.cmp-mic') === 'none', crewGone: d('.crew-switch') === 'none', voiceChip: d('.cmp-voice-model') !== 'none' && d('.cmp-voice-model') !== 'missing' && /Voice/.test(q('.cmp-voice-model').textContent), chipInfo: d('.cmp-voice-model') + '|' + (q('.cmp-voice-model') ? q('.cmp-voice-model').textContent : ''), plus: d('.composer-controls .cmp-icon[aria-label="Add files and more"]') !== 'none', under: !!q('.composer-under'), workerChip: d('.cmp-model') !== 'none' }; })()`);
         if (!Object.entries(layout).filter(([k]) => k !== 'chipInfo').every(([, v]) => v === true)) throw new Error(`voice mode layout: ${JSON.stringify(layout)}`);
         await shot("05k-voice-on");
+        if (process.env.OPSCODE_SMOKE_FOCUS === "voice-type") { await typingSteps(vc); return; }
         const va = (await c.call<{ running: string | null }>("voiceagent.status", {})).running;
         if (!va) throw new Error("voice mode did not start a session");
         const heard = (words: string): Promise<unknown> => c.call("voiceagent.audio", { session: va, pcm: Buffer.from(`SAY:${words}`, "latin1").toString("base64") });
@@ -827,6 +869,7 @@ async function runSmoke(win: BrowserWindow, sup: RuntimeSupervisor): Promise<voi
         await pause(300);
         await shot("05k-voice-browser");
         }
+        await typingSteps(vc);
         await ev(`document.querySelector('${vc} .vox-launch').click()`);
         await until(`!document.querySelector('${vc}').dataset.voice && document.querySelector('${vc} .vox').hidden && getComputedStyle(document.querySelector('${vc} .composer textarea')).display !== 'none' && getComputedStyle(document.querySelector('${vc} .cmp-mic')).display !== 'none'`, "end voice mode and bring the message box and the small mic back", 15_000);
         if ((await c.call<{ running: string | null }>("voiceagent.status", {})).running) throw new Error("the voice session did not end");

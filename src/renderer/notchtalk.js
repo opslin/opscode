@@ -272,11 +272,30 @@ export function createTalk(bridge, ui) {
       h("span", { class: "pc", html: ICON.chev }));
   }
 
-  const typed = h("input", { class: "talk-type", type: "text", placeholder: "Or type to it…", spellcheck: "false" });
+  const typed = h("textarea", { class: "talk-type", rows: "1", maxlength: "4000", placeholder: "Or type to it…", "aria-label": "Type to the voice agent (Enter sends, Shift+Enter new line)", spellcheck: "false" });
+  const sizeTyped = () => { typed.style.height = "24px"; typed.style.height = `${Math.min(72, Math.max(24, typed.scrollHeight))}px`; };
+  let composing = false; // a Hindi (or other) input method is building a word: the panel is not rebuilt under it
+  typed.addEventListener("compositionstart", () => { composing = true; });
+  typed.addEventListener("compositionend", () => { composing = false; ui.onChange(); });
+  typed.addEventListener("input", sizeTyped);
+  // Going into the box asks for the keyboard. Putting the cursor back after a repaint must not: you may be in another app.
+  let restoring = false;
+  typed.addEventListener("focus", () => { if (!restoring) bridge.act({ type: "focus", on: true }); });
   typed.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && typed.value.trim()) { bridge.act({ type: "talk_say", text: typed.value.trim() }); typed.value = ""; }
-    if (e.key === "Escape") typed.blur();
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      if (t.session && typed.value.trim()) { bridge.act({ type: "talk_say", text: typed.value.trim() }); typed.value = ""; sizeTyped(); }
+    }
+    // Esc leaves the box only: it does not close the panel or end the talk.
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); typed.blur(); }
   });
+
+  /** Rebuilding the panel moves the box, which drops the cursor: call before, run the result after. */
+  function holdTyping() {
+    if (document.activeElement !== typed) return () => {};
+    const { selectionStart: a, selectionEnd: b } = typed;
+    return () => { restoring = true; typed.focus({ preventScroll: true }); typed.setSelectionRange(a, b); restoring = false; };
+  }
 
   /** The talk panel (built fresh on each repaint; the bars canvas and the typing box are kept). */
   function view(fresh) {
@@ -321,7 +340,9 @@ export function createTalk(bridge, ui) {
     get state() { return t.state; },
     get speaking() { return t.state === "speaking"; },
     get waiting() { return [...t.workers.values()].some((w) => w.ask); },
+    get composing() { return composing && document.activeElement === typed; },
     level: () => Math.max(player.level(), t.muted ? 0 : t.micLevel),
-    start, stop, handle, view, peekLine, kick,
+    start, stop, handle, view, peekLine, kick, holdTyping,
+    type: () => typed.focus(),
   };
 }

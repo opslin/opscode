@@ -1,6 +1,7 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
-import { classifyCommand, commandParts, commandWords, isMigration, riskOf } from "./engines/safety";
+import { sshReadOnly } from "./engines/remoteRead";
+import { commandParts, commandWords, isMigration, riskOf } from "./engines/safety";
 
 export interface PermissionRequest {
   tool: string;
@@ -71,9 +72,15 @@ function shellFloor(raw: string, root: string | undefined, depth: number): boole
     if (i < 0) continue;
     const program = basename(tokens[i]!);
     const args = tokens.slice(i + 1);
+    // Looking at a server is not on the floor (it is an ordinary medium-risk step); everything else done over ssh is.
+    const looks = (program === "ssh" || program === "timeout") && sshReadOnly(part);
     // An SSH identity is used to log in. It is separate from paths in the remote command.
-    const inspected = program === "ssh" ? part.replace(/\s-i\s+(?:"[^"]*"|'[^']*'|\S+)/, "") : part;
+    const inspected = program === "ssh" || looks ? part.replace(/\s-i\s+(?:"[^"]*"|'[^']*'|\S+)/, "") : part;
     if (SECRET_PATH.test(inspected) || commandWords(inspected).some((word) => SECRET_PATH.test(word))) return true;
+    if (looks) continue;
+    // ssh that cannot be read: on its own, behind another program, or fed a password.
+    if (program === "ssh" || program === "sshpass" || (["env", "time", "timeout", "nice", "nohup", "exec", "xargs", "builtin", "eval", "caffeinate", "setsid", "stdbuf", "watch"].includes(program) &&
+        args.some((word) => /(?:^|\/)ssh(?:pass)?(?:$|\s)/.test(word)))) return true;
     const endOfFlags = args.indexOf("--");
     const options = endOfFlags < 0 ? args : args.slice(0, endOfFlags);
     const flags = options.filter((w) => w.startsWith("-"));
@@ -97,8 +104,6 @@ function shellFloor(raw: string, root: string | undefined, depth: number): boole
       const host = hostFlag >= 0 ? args[hostFlag + 1] : args.find((word) => word.startsWith("--host="))?.slice(7);
       if (host && !/^(?:localhost|127\.0\.0\.1|\[?::1\]?)$/.test(host)) return true;
     }
-    if (program === "ssh" && (classifyCommand(part, root, false) !== "safe" ||
-        /\b(?:env|printenv|security)\b/.test(args.join(" ")))) return true;
     if (["scp", "rsync", "sftp"].includes(program) &&
         (program === "sftp" || /^(?:[^/]+:|rsync:\/\/)/.test(targets.at(-1) ?? "") ||
           flags.some((w) => /^--(?:delete|remove-source-files)/.test(w)))) return true;

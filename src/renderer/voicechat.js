@@ -98,6 +98,29 @@ export function createVoiceMode(o) {
   const statusText = h("span", { class: "vox-status-text" }, "Getting ready…");
   const muteBtn = h("button", { class: "vox-mute", type: "button", hidden: true, title: "Mute or unmute the microphone (⌥Space)", "aria-pressed": "false" }, "Mute");
   const orbBtn = h("button", { class: "vox-orb", type: "button", "aria-label": "Mute the microphone", "aria-pressed": "false", title: "Click to mute. While it talks, click to cut it off." }, orb.el);
+  // Typing while talking: names, paths, code and links are easier typed than said. It goes the same way as speech.
+  const typeIn = h("textarea", { class: "vox-type-in", rows: "1", maxlength: "4000", spellcheck: "false", placeholder: "Or type it: a name, a path, code, a link…", "aria-label": "Type to the voice agent (Enter sends, Shift+Enter new line)" });
+  const typeSend = h("button", { class: "vox-type-send pxwave", type: "button", disabled: true, title: "Send (Enter)", "aria-label": "Send" }, icon("arrow-up"));
+  const typeRow = h("div", { class: "vox-type" }, typeIn, typeSend);
+  const typeBtn = h("button", { class: "vox-typebtn pxwave", type: "button", hidden: true, title: "Type instead of speaking (or just start typing)" }, "Type");
+  function sizeTypeBox() {
+    typeIn.style.height = "auto";
+    if (typeIn.value) typeIn.style.height = `${Math.min(96, typeIn.scrollHeight)}px`;
+    typeSend.disabled = !typeIn.value.trim() || !session;
+  }
+  function sendTyped() {
+    const text = typeIn.value.trim();
+    if (!text || !session) return;
+    typeIn.value = "";
+    sizeTypeBox();
+    void call("voiceagent.say", { session, text }).catch((e) => { if (!typeIn.value) { typeIn.value = text; sizeTypeBox(); } toast(e.message); });
+  }
+  typeIn.addEventListener("input", sizeTypeBox);
+  typeIn.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendTyped(); }
+  });
+  typeBtn.addEventListener("click", () => typeIn.focus());
+  typeSend.addEventListener("click", () => { sendTyped(); typeIn.focus(); });
   // Workers: a box each, left and right of the orb (w1 left, w2 right, …).
   const colL = h("div", { class: "vox-col vox-col-l", "aria-label": "Workers" });
   const colR = h("div", { class: "vox-col vox-col-r", "aria-label": "Workers" });
@@ -121,7 +144,8 @@ export function createVoiceMode(o) {
     h("div", { class: "vox-center" },
       h("div", { class: "vox-lines", "aria-live": "polite" }, userLine, agentLine),
       orbBtn,
-      h("div", { class: "vox-status" }, h("span", { class: "vox-dot" }), statusText, muteBtn),
+      h("div", { class: "vox-status" }, h("span", { class: "vox-dot" }), statusText, muteBtn, typeBtn),
+      typeRow,
       notice));
   const bot = createVoiceBot(el);
   bot.setHome(() => {
@@ -139,6 +163,8 @@ export function createVoiceMode(o) {
     muteBtn.textContent = muted ? "Unmute" : "Mute";
     muteBtn.setAttribute("aria-pressed", String(muted));
     muteBtn.hidden = phase !== "on";
+    typeBtn.hidden = phase !== "on";
+    typeSend.disabled = !typeIn.value.trim() || !session;
     statusText.textContent = SAY[s] ?? s;
     orbBtn.setAttribute("aria-pressed", String(muted));
     orbBtn.setAttribute("aria-label", muted ? "Unmute the microphone" : player.playing ? "Cut it off" : "Mute the microphone");
@@ -576,7 +602,7 @@ export function createVoiceMode(o) {
       case "worker": upsertWorker(v); mountSlots(v); break;
       case "act": act(v); break;
       case "approval": flash(v.auto ? "Allowed on its own (routine step)." : v.allow ? "Approved: it is going ahead." : "Refused: it will not do that."); break;
-      case "trust": flash(v.on ? "Self-approval on: only risky steps will ask you." : "Self-approval off: every approval asks you again."); break;
+      case "trust": flash(v.on ? "Self-approval on: risky steps and server changes still ask you." : "Self-approval off: every approval asks you again."); break;
       case "bind": o.bindChat(v.chat_id); break;
       case "error": toast(v.code === "mic_denied" ? micMessage({ name: "NotAllowedError" }) : v.message ?? "Voice mode had a problem.", 7000); break;
       case "ended": if (phase === "on" || phase === "entering") void finish(v.why !== "stopped"); break;
@@ -681,6 +707,8 @@ export function createVoiceMode(o) {
     agent = "starting";
     userLine.textContent = "";
     agentLine.textContent = "";
+    typeIn.value = "";
+    sizeTypeBox();
     workers.clear();
     colL.replaceChildren();
     colR.replaceChildren(screen);
@@ -736,6 +764,10 @@ export function createVoiceMode(o) {
   }
 
   function cleanup() {
+    // Words typed but not sent go back to the message box.
+    if (typeIn.value.trim() && !o.textarea.value.trim()) { o.textarea.value = typeIn.value; o.textarea.dispatchEvent(new Event("input", { bubbles: true })); }
+    typeIn.value = "";
+    sizeTypeBox();
     panel?.close();
     previewing = false;
     clearInterval(tick);
@@ -769,11 +801,21 @@ export function createVoiceMode(o) {
     await finish(false);
   }
 
+  // Question cards stay in the page while hidden: only one on screen counts.
+  const dialogShown = () => [...document.querySelectorAll(".overlay, [role=dialog], [role=alertdialog], [role=menu]")].some((d) => d.getClientRects().length > 0);
   function onKey(e) {
     if (phase !== "on" || !o.root.isConnected || !o.root.offsetParent) return;
+    // In the text box every key is for typing; Esc leaves the box, not voice mode.
+    if (e.target === typeIn) {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); if (!e.isComposing) typeIn.blur(); }
+      return;
+    }
     if (panel) return; // the voice panel is open: its own keys (Esc closes the panel, not voice mode)
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); void leave(); }
     else if (isMicChord(e)) { e.preventDefault(); e.stopPropagation(); setMuted(!muted); }
+    // Just start typing: the first letter lands in the box. Other fields, dialogs and menus keep their keys.
+    else if (e.key.length === 1 && e.key !== " " && !e.metaKey && !e.ctrlKey && !e.altKey && (e.target === document.body || o.root.contains(e.target)) &&
+      !e.target.closest?.("input, textarea, select, [contenteditable]:not([contenteditable=false])") && !dialogShown()) typeIn.focus();
   }
 
   return {

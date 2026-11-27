@@ -188,7 +188,7 @@ function setMode(next, why = "") {
     if (why === "hover" || why === "summon" || why === "click") play("open");
     markChange();
   }
-  if (mode !== "open" && document.activeElement === ta) ta.blur();
+  if (mode !== "open" && (document.activeElement === ta || document.activeElement?.classList.contains("talk-type"))) document.activeElement.blur();
   layout();
   if (mode === "open") requestAnimationFrame(() => layout());
 }
@@ -440,7 +440,10 @@ function render() {
   composer.hidden = talking;
   hint.hidden = talking;
   if (talking) {
+    if (talk.composing) return; // it repaints when the word is finished
+    const keepTyping = talk.holdTyping();
     list.replaceChildren(talk.view(fresh));
+    keepTyping();
     fresh = false;
     measureMarquees();
     return;
@@ -612,6 +615,8 @@ ta.addEventListener("keydown", (e) => {
   else if (e.key === "Escape") { e.preventDefault(); if (voice.on) return voiceCancel(); if (ta.value) { ta.value = ""; autosize(); renderComposer(); return; } summoned = false; ta.blur(); play("close"); setMode("closed"); }
 });
 window.addEventListener("keydown", (e) => { if (e.key === "Escape" && mode === "open" && document.activeElement !== ta) { summoned = false; setMode("closed"); } });
+// While talking, just start typing: the letters land in the talk box.
+window.addEventListener("keydown", (e) => { if (talk.on && mode === "open" && e.key.length === 1 && e.key !== " " && !e.metaKey && !e.ctrlKey && !e.altKey && !e.target.closest?.("input, textarea")) talk.type(); });
 send.addEventListener("click", (e) => { if (guarded(e)) submit(); });
 
 function submit() {

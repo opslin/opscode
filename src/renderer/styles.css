@@ -292,11 +292,11 @@ svg.icon { width: 16px; height: 16px; flex-shrink: 0; fill: none; stroke: curren
   box-shadow: var(--shadow-frame); transition: border-color 0.12s;
 }
 .composer:focus-within { border-color: hsl(var(--ring) / 0.7); }
-.composer textarea {
+.composer > textarea {
   display: block; width: 100%; min-height: 24px; max-height: 240px; resize: none; padding: 14px 16px 6px; border: 0; outline: none;
   background: transparent; font-size: 14px; line-height: 22px;
 }
-.composer textarea::placeholder { color: hsl(var(--subtle-foreground)); }
+.composer > textarea::placeholder { color: hsl(var(--subtle-foreground)); }
 .composer-foot { display: flex; align-items: center; gap: 4px; padding: 4px 8px 8px 8px; }
 .chip {
   display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px; border-radius: 6px;
@@ -606,8 +606,8 @@ html[data-density="compact"] .file { height: 26px; }
 
 /* ===== composer (box: text, then controls; under it: project · branch · this Mac · context) ===== */
 .composer { border-radius: 16px; }
-.composer textarea { min-height: 66px; padding: 14px 16px 4px; }
-.chat:not([data-empty="true"]) .composer textarea { min-height: 44px; }
+.composer > textarea { min-height: 66px; padding: 14px 16px 4px; }
+.chat:not([data-empty="true"]) .composer > textarea { min-height: 44px; }
 .composer-controls { display: flex; align-items: center; gap: 2px; padding: 4px 8px 8px; white-space: nowrap; }
 .cmp-icon { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; color: hsl(var(--muted-foreground)); }
 .cmp-icon:hover, .cmp-icon[aria-expanded="true"] { background: hsl(var(--accent)); color: hsl(var(--foreground)); }
@@ -2073,10 +2073,10 @@ a.op-file.op-file-code code { color: hsl(var(--file-link)); }
 
 /* The message box squeezes away; the orb takes its place. */
 .chat[data-voice] .composer { transition: border-color 0.38s, background-color 0.38s, box-shadow 0.38s; }
-.chat[data-voice] .composer textarea { transition: height 0.4s cubic-bezier(0.7, 0, 0.3, 1), min-height 0.4s cubic-bezier(0.7, 0, 0.3, 1), padding 0.4s, opacity 0.22s; overflow: hidden; }
+.chat[data-voice] .composer > textarea { transition: height 0.4s cubic-bezier(0.7, 0, 0.3, 1), min-height 0.4s cubic-bezier(0.7, 0, 0.3, 1), padding 0.4s, opacity 0.22s; overflow: hidden; }
 .chat[data-voice="entering"] .composer, .chat[data-voice="on"] .composer, .chat[data-empty="true"][data-voice="on"]:not(.chat-chief) .composer, .chat[data-empty="true"][data-voice="entering"]:not(.chat-chief) .composer { border-color: transparent; background: transparent; box-shadow: none; }
-.chat[data-voice="entering"] .composer textarea, .chat[data-voice="on"] .composer textarea { height: 0 !important; min-height: 0 !important; padding-top: 0; padding-bottom: 0; opacity: 0; pointer-events: none; }
-.chat[data-voice="on"] .composer textarea { display: none; }
+.chat[data-voice="entering"] .composer > textarea, .chat[data-voice="on"] .composer > textarea { height: 0 !important; min-height: 0 !important; padding-top: 0; padding-bottom: 0; opacity: 0; pointer-events: none; }
+.chat[data-voice="on"] .composer > textarea { display: none; }
 /* Left: + and the chips. The send arrow, permissions and the small mic are not needed while you talk. */
 .chat[data-voice] .composer-controls > :is(.send, .cmp-mic, .mic-timer, .cmp-mode, [aria-label="Chat settings"]) { display: none; }
 .cmp-voice-model { display: none; }
@@ -2311,6 +2311,19 @@ a.op-file.op-file-code code { color: hsl(var(--file-link)); }
 .vox[data-state="away"] .vox-dot { background: hsl(var(--muted-foreground)); }
 .vox[data-state="muted"] .vox-dot { background: hsl(var(--muted-foreground)); }
 @keyframes vox-blink { 50% { opacity: 0.25; } }
+/* The voice stage sits inside the composer: the composer's own box is styled as its direct child only. */
+.vox-typebtn { height: 18px; padding: 0 9px; border-radius: 4px; border: 1px solid hsl(var(--border)); background: hsl(var(--background) / 0.6); color: hsl(var(--foreground)); font: inherit; font-size: 11px; cursor: pointer; }
+.vox-typebtn[hidden] { display: none; }
+.vox-type { display: flex; align-items: flex-end; gap: 6px; box-sizing: border-box; width: 100%; max-width: 520px; padding: 4px 4px 4px 12px; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(var(--card)); transition: border-color 0.15s; }
+.vox-type:focus-within { border-color: hsl(var(--ring) / 0.7); }
+.vox-type-in { flex: 1; min-width: 0; height: 28px; box-sizing: border-box; margin: 0; padding: 4px 0; border: 0; outline: 0; resize: none; overflow-y: auto; background: transparent; color: hsl(var(--foreground)); font: inherit; font-size: 14px; line-height: 20px; }
+.vox-type-in::placeholder { color: hsl(var(--subtle-foreground)); }
+.vox-type-send { display: grid; place-items: center; flex-shrink: 0; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 6px; background: hsl(var(--foreground) / 0.9); color: hsl(var(--background)); cursor: pointer; }
+.vox-type-send:disabled { background: hsl(var(--accent)); color: hsl(var(--subtle-foreground)); cursor: default; }
+.vox-type-send svg { width: 14px; height: 14px; }
+:is(.vox-typebtn, .vox-type-send).pxwave { position: relative; isolation: isolate; overflow: hidden; }
+:is(.vox-typebtn, .vox-type-send) > canvas.pxfx { position: absolute; inset: 0; width: 100%; height: 100%; z-index: -1; pointer-events: none; border-radius: inherit; image-rendering: pixelated; }
+:is(.vox-typebtn:hover, .vox-type-send:hover:not(:disabled)) { background: #000; color: #fff; border-color: #000; }
 .vox-notice { margin: 0; font-size: 12.5px; color: hsl(var(--muted-foreground)); }
 .vox-notice[hidden] { display: none; }
 .vox-worker { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; height: 28px; padding: 0 12px; border-radius: 9999px; background: hsl(var(--accent)); font-size: 12.5px; color: hsl(var(--muted-foreground)); }
@@ -2328,7 +2341,7 @@ a.op-file.op-file-code code { color: hsl(var(--file-link)); }
 .vox-end:hover { background: hsl(var(--accent)); color: hsl(var(--foreground)); }
 .vox-end svg { width: 13px; height: 13px; }
 @media (prefers-reduced-motion: reduce) {
-  .chat[data-voice] .composer, .chat[data-voice] .composer textarea, .vox { transition: none; }
+  .chat[data-voice] .composer, .chat[data-voice] .composer > textarea, .vox { transition: none; }
   .vox-launch, .vl-bars i, .vox-orb::before, .vox-line { animation: none; }
 }
 .chat[data-voice] .crew-switch { display: none; }

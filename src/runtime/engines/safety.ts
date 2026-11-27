@@ -6,6 +6,8 @@
 //
 // Conservative by design: a command is "safe" only when every part of it is recognised as safe.
 
+import { sshReadOnly } from "./remoteRead";
+
 export type Verdict = "safe" | "ask";
 
 const SAFE_PROGRAMS = new Set([
@@ -134,6 +136,8 @@ function simpleSafe(seg: string, o: Opts, depth: number): boolean {
   const p = prog!.split("/").pop()!;
   const argline = rest.join(" ");
   if (p === "sudo" || p === "su" || p === "doas") return false;
+  // `timeout 20 ssh h '…'`: judge the ssh line as written (joining the words again would lose its quotes).
+  if (p === "timeout" && sshReadOnly(seg)) return simpleSafe(seg.slice(seg.search(/(?<![\w-])ssh(?=\s)/)), o, depth + 1);
   if (p === "time" || p === "timeout" || p === "nice" || p === "nohup") return simpleSafe(rest.slice(p === "timeout" ? 1 : 0).join(" "), o, depth + 1);
   if (p === "bash" || p === "sh" || p === "zsh") { const i = rest.indexOf("-c"); return i >= 0 && rest[i + 1] !== undefined ? safe(rest[i + 1]!, o, depth + 1) === "safe" : false; }
   if (p === "sed") return !rest.some((a) => a === "-i" || a.startsWith("-i") || a === "--in-place");
@@ -171,7 +175,8 @@ function simpleSafe(seg: string, o: Opts, depth: number): boolean {
     let k = 0;
     while (k < rest.length && rest[k]!.startsWith("-")) k += opts1.has(rest[k]!) ? 2 : 1;
     const remote = rest.slice(k + 1).join(" ");
-    return remote.trim() ? safe(remote, { projectWrites: false, remote: true }, depth + 1) === "safe" : false;
+    // The strict list decides whether it only looks (remoteRead.ts); this check decides whether it also needs no question.
+    return remote.trim() && sshReadOnly(seg) ? safe(remote, { projectWrites: false, remote: true }, depth + 1) === "safe" : false;
   }
   if (p === "docker" && rest[0] === "exec") {
     // docker exec [flags] container cmd...
@@ -268,6 +273,8 @@ function riskOne(seg: string, root: string | undefined, depth: number): Risk {
   const p = w[0]!.split("/").pop()!;
   const rest = w.slice(1);
   const args = rest.join(" ");
+  // Looking at another server: medium, so it asks unless self-approval is on. Checked before the wrapper below, which loses quotes.
+  if ((p === "ssh" || p === "timeout") && sshReadOnly(seg)) return classifyCommand(seg, root) === "safe" ? "low" : "medium";
   if (p === "time" || p === "timeout" || p === "nice" || p === "nohup" || p === "xargs") return riskOne(rest.slice(p === "timeout" ? 1 : 0).filter((a, i) => p !== "xargs" || !(i === 0 && a.startsWith("-"))).join(" "), root, depth + 1);
   if (p === "bash" || p === "sh" || p === "zsh") { const i = rest.indexOf("-c"); return i >= 0 && rest[i + 1] ? riskOf(rest[i + 1]!, root, depth + 1) : "medium"; }
   if (["sudo", "su", "doas", "mkfs", "dd", "diskutil", "fdisk", "shutdown", "reboot", "halt", "srm", "shred"].includes(p)) return "high";
@@ -302,7 +309,7 @@ function riskOne(seg: string, root: string | undefined, depth: number): Risk {
     const dest = targets[targets.length - 1] ?? "";
     return /^[^/\s]*@?[\w.-]+:/.test(dest) ? "high" : "medium";
   }
-  if (p === "ssh") return classifyCommand(seg, root) === "safe" ? "low" : "high";
+  if (p === "ssh") return "high"; // anything on a server that does more than look (the looking was answered above)
   if (p === "chmod" || p === "chown") return /-R\b/.test(args) || rest.some((a) => a.startsWith("/") && !(root && a.startsWith(root + "/"))) ? "medium" : "low";
   if (["kill", "pkill", "killall", "launchctl", "systemctl", "service", "crontab", "defaults", "security", "networksetup", "scutil", "osascript", "csrutil", "spctl", "pmset"].includes(p)) {
     if (p === "systemctl" && /^(status|is-active|list-units)\b/.test(args)) return "low";

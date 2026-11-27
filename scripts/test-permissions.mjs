@@ -53,6 +53,63 @@ try {
     'ssh -i k.pem ubuntu@host "docker exec api psql -U u -d db -c \'SELECT count(*) FROM exchange_programs\'"']) {
     t.check(`outside hard floor: ${cmd}`, !hardFloor(req(cmd), ws.root));
   }
+  // ---- looking at a server over ssh is an ordinary medium-risk step; anything else there stays on the floor ----------------
+  const plain = { ...ws, store: new PermissionStore(join(out, "ssh-off")) };
+  const sure = { ...ws, store: new PermissionStore(join(out, "ssh-on")) };
+  sure.store.setTrusted(ws.id, true);
+  const engines = ["claude", "codex", "acp", "api"];
+  const asProfile = (command, profile) => ({ tool: "Bash", command, profile, kind: "command" });
+  const on = (command) => engines.map((p) => decide(asProfile(command, p), sure, "auto"));
+  const off = (command) => engines.map((p) => decide(asProfile(command, p), plain, "auto"));
+  const LOOKS = [
+    "ssh vps 'docker compose -f /srv/app/compose.yaml ps --format \"{{.Name}} {{.Status}}\"; systemctl is-active nginx crm-web'",
+    "ssh vps 'curl -s -o /dev/null -w \"api %{http_code}\\n\" --max-time 5 http://localhost:4007/health'",
+    "ssh -o BatchMode=yes -o ConnectTimeout=10 -i k.pem root@10.0.0.5 'cat /etc/os-release; nproc; command -v certbot; nginx -t; ufw status; ip -brief addr'",
+    "ssh vps 'systemctl --no-pager -l status docker | head -15; journalctl -u nginx -n 50 --no-pager; ss -lntp | grep nginx'",
+    "ssh vps 'docker compose version; docker system df; docker stats --no-stream; getent ahostsv4 shop.example; dig +short shop.example'",
+    "ssh vps 'docker exec api-db psql -U app -d app -Atc \"SELECT count(*) FROM orders\"'",
+    "ssh vps \"dpkg-query -W -f='\\${Package} \\${Version}\\n' docker.io 2>/dev/null; apt-cache policy docker.io; apt list --installed\"",
+    "ssh vps 'sed -n 1,40p /etc/nginx/nginx.conf && grep -i error /var/log/nginx/error.log | tail -20 | awk \"{print \\$1, \\$2}\"'",
+    "timeout 20 ssh vps 'df -h; free -h; uptime'",
+    "ssh -i ~/.ssh/k.pem ubuntu@10.0.0.5 'ufw status'",
+    "/bin/zsh -lc \"ssh -o BatchMode=yes vps 'ufw status verbose; ls /etc/nginx/sites-enabled'\"",
+  ];
+  const wrongOn = LOOKS.filter((c) => on(c).some((v) => v !== "allow"));
+  // Two of these use only what already counted as harmless (cat, grep, df…): those stay free without self-approval, as before.
+  const harmless = (c) => c.includes("sed -n 1,40p") || c.startsWith("timeout 20");
+  const wrongOff = LOOKS.filter((c) => off(c).some((v) => v !== (harmless(c) ? "allow" : "ask")));
+  t.check("read-only server checks are allowed with self-approval in Auto", !wrongOn.length, wrongOn.join(" | "));
+  t.check("…and still ask without it (medium risk)", !wrongOff.length, wrongOff.join(" | "));
+  t.check("…Supervised still asks, read-only mode does not widen", LOOKS.every((c) => decide(asProfile(c, "claude"), sure, "supervised") === "ask") && decide(asProfile(LOOKS[0], "claude"), sure, "read") === "deny");
+  t.check("the simplest ones stay free, as before", ["ssh vps 'docker ps'", "ssh vps 'ls /srv'", "timeout 20 ssh vps \"docker ps; df -h\""].every((c) => on(c).every((v) => v === "allow") && off(c).every((v) => v === "allow")));
+  const WRITES = [
+    // named by the person
+    "docker compose down", "docker compose up -d", "docker compose pull", "docker compose -f /srv/c.yaml down", "docker rm -f api", "docker stop api", "docker run alpine", "rm -rf /srv/x", "rm /srv/x", "mv /srv/a /srv/b", "cp /srv/a /etc/a",
+    "systemctl restart nginx", "systemctl --no-pager stop nginx", "systemctl enable nginx", "systemctl reload nginx", "apt install nginx", "apt-get -y upgrade", "yum install x", "chmod 777 /etc/x", "chown root /srv/x",
+    "sed -i s/a/b/ /etc/x", "echo x > /etc/x", "echo x >> notes.txt", "psql -c \"DELETE FROM orders\"", "mysql -e \"UPDATE t SET a=1\"", "sudo docker ps", "sudo ls",
+    // what today's old check let through
+    "awk \"BEGIN{system(\\\"rm -rf /srv/x\\\")}\"", "journalctl --vacuum-size=1M", "find /srv -fls /etc/x", "sort -o /etc/hosts /tmp/x", "sort --outp=/etc/hosts /tmp/x", "uniq /tmp/a /etc/b", "xxd -r /tmp/a /etc/b", "date -s 2020-01-01",
+    "hostname newname", "yq -i .a=1 /etc/x.yml", "npm test", "ss -K dst 10.0.0.1", "tar -tf x --to-command=sh", "curl -o /tmp/x https://a.example/x", "rg --pre sh x",
+    // tricks
+    "find /srv -delete", "find /srv {-delete,}", "find /srv -name x -exec rm {} +", "ls; reboot", "ls && rm x", "ls || rm x", "ls | sh", "ls & rm x", "ls\nrm x", "echo $(rm x)", "echo `rm x`", "(rm x)", "{ rm x; }", "FOO=1 ls", "/tmp/ls", "env rm x", "xargs rm", "bash -s",
+    "curl -d a=1 http://localhost/x", "curl -X DELETE http://localhost/x", "curl -K /tmp/c http://localhost/", "curl -w \"@/etc/x\" http://localhost/", "curl dict://localhost:6379/flushall", "curl http://169.254.169.254/latest/meta-data/",
+    "docker exec api sh -c \"rm x\"", "docker exec api rm x", "docker exec -d api ls", "docker compose exec api ls", "docker compose config", "docker inspect -f \"{{.Config.Env}}\" api", "docker system prune -f", "docker volume rm data", "docker stats",
+    "psql -f x.sql", "psql -c \"SELECT pg_terminate_backend(1)\"", "psql -c \"SELECT * INTO copy FROM t\"", "psql -c \"\\\\! rm x\"", "psql -o /etc/x -c \"SELECT 1\"", "printf -v PATH /tmp", "awk \"{print \\\"\\\\\\\"\\\"; system(\\\"id\\\")}\"", "awk -f /tmp/x.awk", "awk \"{print > \\\"/etc/x\\\"}\"", "nginx -s reload", "ufw disable", "ip link set eth0 down", "ip route del default", "iptables -F", "fuser -k 80/tcp",
+    "crontab -r", "kill 1", "reboot", "tee /etc/x", "git pull", "python3 x.py", "node -e 1", "pm2 restart api",
+    // secrets
+    "cat /srv/app/.env", "cat /srv/app/.e*", "cat /etc/shadow", "cat /proc/1/environ", "head /root/.ssh/id_ed25519", "grep -r password /srv", "env", "printenv", "ps eww", "ps auxe", "cat /opt/app/api-key.txt", "jq -n env",
+  ];
+  const wrap = (r) => `ssh vps '${r.replaceAll("'", "'\\''")}'`;
+  const leaked = WRITES.map(wrap).filter((c) => !hardFloor(req(c), ws.root) || on(c).some((v) => v !== "ask") || off(c).some((v) => v !== "ask") || decide(req(c), sure, "full") !== "ask");
+  t.check(`all ${WRITES.length} server writes, tricks and secret reads stay on the floor (self-approval on or off, Full too)`, !leaked.length, leaked.join(" | "));
+  const SHAPES = [
+    "scp file vps:/srv/", "rsync -a . vps:/srv/", "cat a | ssh vps 'cat > /tmp/x'", "ssh vps", "ssh vps bash -s <<'E'\nrm x\nE", "ssh vps 'ls' > /etc/hosts", "ssh vps 'ls' > .git/hooks/pre-commit", "ssh vps \"cat $(rm x)\"",
+    "ssh -i ~/.ssh/k.pem vps 'rm x'", "ssh -o ProxyCommand=evil vps ls", "ssh -o PermitLocalCommand=yes -o LocalCommand=evil vps ls", "ssh vps -oProxyCommand=evil ls", "ssh -F /tmp/cfg vps ls", "ssh -L 80:localhost:80 vps ls", "ssh -J 'a;evil' vps ls", "ssh -E /etc/x vps ls", "LD_PRELOAD=x ssh vps ls",
+    "sshpass -p x ssh vps 'rm x'", "xargs ssh vps ls", "env ssh vps 'rm x'", "timeout 5 ssh vps 'docker ps && docker compose down'", "nohup ssh vps 'rm x'", "ssh vps 'ls' && rm -rf ~", "ssh vps docker ps \\; rm -rf /srv",
+  ];
+  const open = SHAPES.filter((c) => !hardFloor(req(c), ws.root) || decide(req(c), sure, "auto") !== "ask" || decide(req(c), sure, "full") !== "ask");
+  t.check("other ways of reaching a server stay on the floor", !open.length, open.join(" | "));
+
   const r = { pattern: ["git", "push"], target: "command", label: "Always allow git push in Shop", suggested: false };
   store.save(ws.id, r, "You said yes in chat X.");
   t.check("whole words and arguments", decide(req("git push origin branch"), ws, "supervised") === "allow" &&
@@ -253,6 +310,21 @@ try {
     t.check(`${name} keeps the hard floor above the shared rule`, asks === start + 1);
   }
   t.check("all four adapters increment the very same rule", shared.list()[0].uses === 4);
+  // Through each engine's own approval request: Auto with self-approval stored looks at a server without a card; a change asks.
+  const trusting = new PermissionStore(join(out, "ssh-engines"));
+  trusting.setTrusted(ws.id, true);
+  const autoHost = { ...host, permissions: { ...ws, store: trusting }, mode: () => "auto" };
+  for (const [name, run] of adapterChecks) {
+    const start = asks;
+    await run(autoHost, "ssh -o BatchMode=yes vps 'ufw status; systemctl --no-pager status nginx'");
+    const looked = asks === start;
+    await run(autoHost, "ssh vps 'docker compose down'");
+    const asked = asks === start + 1;
+    trusting.setTrusted(ws.id, false);
+    await run(autoHost, "ssh vps 'ufw status; systemctl --no-pager status nginx'");
+    trusting.setTrusted(ws.id, true);
+    t.check(`${name}: a server look needs no card with self-approval on, a change does, and without it the look asks too`, looked && asked && asks === start + 2, JSON.stringify([looked, asked, asks - start]));
+  }
   writeFileSync(join(ws.root, ".env"), "FAKE_SECRET=only-a-fixture");
   symlinkSync(".env", join(ws.root, "alias.txt"));
   const beginRead = asks;

@@ -123,7 +123,7 @@ export function voiceTools(api: WorkerApi): Tool[] {
       }),
 
     tool("work_trust",
-      "Self-approval. on=true when the person tells you to handle approvals yourself (\"allow it yourself\", \"you decide\", \"don't ask me\"): what is waiting is approved, and from then on Opscode answers routine requests without you; only deleting, migrations, database writes, push and deploy still reach the person. on=false when they want to be asked again.",
+      "Self-approval. on=true when the person tells you to handle approvals yourself (\"allow it yourself\", \"you decide\", \"don't ask me\", \"self approval on\", in any language): what is waiting is approved, and from then on Opscode answers routine requests without you; risky steps (deleting, migrations, database writes, push, deploy, changes on other servers) still reach the person. It is refused unless their latest words asked for it. on=false when they want to be asked again.",
       { on: { type: "boolean", description: "true = decide yourself, false = ask the person again." } },
       ["on"],
       (i) => (i.on === false ? "Ask the person about approvals again" : "Approve routine worker requests myself"),

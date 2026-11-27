@@ -15,7 +15,8 @@ import { listDir } from "../files";
 import { KITTEN_LANGUAGES } from "../tts/kitten";
 import { sameWork } from "./similar";
 import { jot, repeatOf, type JournalInput } from "../journal";
-import { hindiAnswer, hindiTrust, replyGuide, spokenKind, voiceHint, type Spoken } from "./language";
+import { hindiAnswer, replyGuide, spokenKind, voiceHint, type Spoken } from "./language";
+import { askedForTrust, spokenTrust } from "./trust";
 import { SentenceStream } from "../tts/speakable";
 import type { TtsService } from "../tts";
 import type { ChiefBrain, TurnManager } from "../turns";
@@ -44,7 +45,6 @@ import type { GateEvent } from "../selfchange";
 import type { UpgradeTalk } from "../upgradeTalk";
 import { shipWords, UpgradeConversation, type ShipAction } from "./upgradeVoice";
 
-const ABOUT_STARTING = /\b(?:before|prior to)\s+(?:you\s+)?(?:start\w*|begin\w*)|\bstart\w*\b[^.]{0,30}\bwithout asking\b|shuru (?:karne )?se pehle|शुरू (?:करने )?से पहले/i;
 
 export type AgentState = "starting" | "listening" | "hearing" | "thinking" | "speaking";
 /** What the voice agent can run on: every engine that can take it over MCP (the model you talk to; the worker has its own). */
@@ -137,24 +137,7 @@ export function spokenAnswer(text: string): "yes" | "no" | null {
   if (/^(yes|yeah|yep|yup|ok|okay|sure|go ahead|go for it|do it|approve|approved|allow|allowed|confirm|confirmed|fine|alright|all right|right now do|please do|proceed)\b/.test(t)) return "yes";
   return null;
 }
-/**
- * "Allow it yourself" / "you decide" / "don't ask me" turns self-approval on; "ask me first" turns it off. null: neither.
- * With it on, workers stop asking for anything but high-risk steps (deleting, migrations, database writes, push, deploy).
- */
-export function spokenTrust(text: string): "on" | "off" | null {
-  // "Don't ask me before starting" is about the say-back, not leave to approve risky steps.
-  if (ABOUT_STARTING.test(text)) return null;
-  const hindi = hindiTrust(text);
-  if (hindi) return hindi;
-  const t = text.toLowerCase().replace(/[^a-z' -]+/g, " ").replace(/\s+/g, " ").trim();
-  if (!t) return null;
-  if (/\b(ask me (first|before|each time|every ?time|again)|stop (auto[- ]?approving|approving (it |things )?yourself)|(don't|dont|do not) (allow|approve|decide) (it |that |things )?(by )?yourself|turn off auto[- ]?(approve|allow))\b/.test(t)) return "off";
-  if (/\b(don't|dont|do not) (want|let) you\b/.test(t)) return null;
-  if (/\b(allow|approve|decide|handle|accept|permit|grant)( it| that| this| them| those| everything| all| the permissions?| permissions?)?( by)? (yourself|your own)\b/.test(t)) return "on";
-  if (/\b(you (can |may |should )?(decide|allow it|approve it|handle (it|the permissions?|approvals?)))\b/.test(t)) return "on";
-  if (/\b((don't|dont|do not|no need to|stop) ask(ing)? me|auto[- ]?(approve|allow)|(allow|approve) (everything|all)( of (it|them))?)\b/.test(t)) return "on";
-  return null;
-}
+export { spokenTrust } from "./trust";
 
 /** How risky a waiting approval looks from its card (the engines already let low-risk steps through in auto mode). */
 export function approvalRisk(p: { tool: string; summary: string; detail?: string }): Risk {
@@ -263,6 +246,10 @@ interface Sess {
   looked: Set<string>;
   /** The person's latest words (a risky step on the Mac needs a yes in them). */
   lastHeard: string;
+  /** The person's latest final line, spoken or typed, whatever answered it: what work_trust checks. */
+  latestWords: string;
+  /** The latest line was typed: a spoken piece after it is its own message. */
+  lastTyped?: boolean;
   /** When the agent last got words from the person: a new piece soon after, before any answer, belongs to the same message. */
   lastHeardAt: number;
   /** What the person last spoke, read from the words: Hindi, English or a mix. */
@@ -456,7 +443,7 @@ export class VoiceAgentService {
       id, workspaceId: ws.id, workspaceName: ws.name, root, brainChat: chat.id, record: record.id, liveUser: null, liveAgent: null, lastUser: null, resumeRecap: resumed.length > 0, brainPick, brainTurns: 0, convo: resumed.slice(-CONVO_KEEP).map((m) => ({ who: m.role === "user" ? "person" as const : "you" as const, text: clip(m.text, 600) })), saidNow: "", viewChat, workerPick: o.worker ?? {},
       state: "starting", hearing: false, brainTurn: null, ignoreTurn: null, pumping: false, ended: false, queue: [], buf: new SentenceStream(),
       ttsId: null, ttsOpen: false, playing: false, lastAudioEnd: 0, spoken: [], files: [], filesToBrain: new Set(), filesToWorker: new Set(),
-      workers: [], trusted: this.d.permissions?.trusted(ws.id) ?? false, tokens: new Set(), tools: [], looked: new Set(), lastHeard: "", lastHeardAt: 0, compSteps: [], compAsk: "", budget: new ResearchBudget(), speechAt: 0, overAudio: false, cameBack: !!o.record_id,
+      workers: [], trusted: this.d.permissions?.trusted(ws.id) ?? false, tokens: new Set(), tools: [], looked: new Set(), lastHeard: "", latestWords: "", lastHeardAt: 0, compSteps: [], compAsk: "", budget: new ResearchBudget(), speechAt: 0, overAudio: false, cameBack: !!o.record_id,
     };
     s.tools = [...voiceTools(this.api(s)), ...researchTools({ budget: s.budget, rootOf: (p) => (p ? d.rootOf(this.projectNamed(p)) : s.root), chatId: chat.id, workspaceId: ws.id, ...(d.web?.() ? { web: d.web() } : {}), used: (tool, what) => this.emit(s, "act", { kind: tool.startsWith("web") ? "browse" : "peek", tool, path: what, what }) }), ...voiceBrowserTools(d.browser?.(ws.id, chat.id) ?? [], (tool, what) => this.emit(s, "act", { kind: "browse", tool, what })), this.showWorkersTool(s)];
     if (d.diagnostics) s.tools.push(...d.diagnostics().map((t): Tool => ({ ...t, kind: "chief" })));
@@ -658,7 +645,7 @@ export class VoiceAgentService {
     if (!t) return;
     this.interrupt(session);
     s.heardLanguage = undefined;
-    if (!this.permissionByVoice(s, t)) this.heard(s, t, { typed: true });
+    if (!this.permissionByVoice(s, t, { typed: true })) this.heard(s, t, { typed: true });
   }
 
   /** The agent is answering: thinking, or its voice is being made or played. */
@@ -789,8 +776,8 @@ export class VoiceAgentService {
         // The agent's own words coming back through the speakers: not the person.
         const audible = s.playing || Date.now() - s.lastAudioEnd < ECHO_WINDOW_MS;
         if (audible && isEcho(text, s.spoken.map((x) => x.text))) { this.jotVoice(s, "echo"); this.dropLive(s); this.emit(s, "ignored", { text, why: "echo" }); this.setState(s, s.playing ? "speaking" : "listening"); this.wake(s); break; }
-        // A word that fixes or ships is too short for the check above: heard over the agent's own voice saying it, it does not count.
-        if (s.talk?.isCommand(text, this.shipQuestion === s.id) && this.ownVoice(s, text)) {
+        // A word that fixes, ships or turns self-approval on is too short or too risky for the check above: heard over the agent's own voice saying it, it does not count.
+        if ((s.talk?.isCommand(text, this.shipQuestion === s.id) || spokenTrust(text) === "on") && this.ownVoice(s, text)) {
           this.jotVoice(s, "echo");
           this.dropLive(s);
           this.emit(s, "ignored", { text, why: "echo" });
@@ -804,7 +791,7 @@ export class VoiceAgentService {
           s.lastIgnoredAt = undefined;
         }
         // Said again while the agent was still thinking and has not said a word: one message in two pieces, answered once.
-        const more = !!s.brainTurn && !s.playing && !s.ttsOpen && !s.saidNow.trim() && !!s.lastHeard && Date.now() - s.lastHeardAt < JOIN_WINDOW_MS;
+        const more = !!s.brainTurn && !s.playing && !s.ttsOpen && !s.saidNow.trim() && !!s.lastHeard && !s.lastTyped && Date.now() - s.lastHeardAt < JOIN_WINDOW_MS;
         if (this.busyTalking(s)) this.bargeIn(s);
         if (this.shipAction(s, text)) { this.heard(s, text); break; }
         if (this.permissionByVoice(s, text)) break;
@@ -876,9 +863,11 @@ export class VoiceAgentService {
   /** The final words of the person: the live line becomes the message (or joins the one before it). */
   private emitHeard(s: Sess, text: string, o: { join?: boolean; typed?: boolean } = {}): void {
     this.emit(s, "heard", { text });
+    s.latestWords = text;
     const lang = spokenKind(text);
-    const live = s.liveUser;
-    s.liveUser = null;
+    // Typed while a sentence is still being heard: that live line stays for the spoken words.
+    const live = o.typed ? null : s.liveUser;
+    if (!o.typed) s.liveUser = null;
     const prev = s.lastUser;
     if (o.join && prev && this.d.chats.transcript(s.record).includes(prev)) {
       // A second piece said before any answer: one message.
@@ -961,11 +950,25 @@ export class VoiceAgentService {
     this.d.permissions?.setTrusted(s.workspaceId, on);
     s.trusted = on;
     this.emit(s, "trust", { on });
-    if (on) for (const w of s.workers) for (const p of this.openApprovals(w)) {
+    if (!on) return `Self-approval is off in ${s.workspaceName}.`;
+    for (const w of s.workers) for (const p of this.openApprovals(w)) {
       if (this.relayAllows(s, w, p)) this.quietApprove(s, w, p);
     }
-    return on ? `Self-approval is on in ${s.workspaceName}. In Auto mode, medium-risk actions can go ahead. High-risk actions still ask.`
-      : `Self-approval is off in ${s.workspaceName}.`;
+    const left = s.workers.reduce((n, w) => n + this.openApprovals(w).length, 0);
+    const waiting = !left ? "" : ` ${left === 1 ? "One step is" : `${left} steps are`} still waiting for your yes.`;
+    // Say only what happens: the hard floor (permissionFloor.ts) still asks, also for most commands on another server.
+    return `Self-approval is on in ${s.workspaceName}. In Auto mode, everyday steps go ahead. Risky steps and changes on other servers still ask you.${waiting}`;
+  }
+
+  /** Self-approval for the session's project: the saved choice, which survives a restart. */
+  private selfApproval(s: Sess): boolean { return this.d.permissions?.trusted(s.workspaceId) ?? s.trusted; }
+
+  /** The agent's work_trust tool: off at any time; on only when the person's own latest words asked for it. */
+  private workTrust(s: Sess, on: boolean): string {
+    if (on && !this.selfApproval(s) && !askedForTrust(s.latestWords)) {
+      throw new Error('Self-approval is still off: the person\'s latest words did not ask for it. Do not say it is on. Ask them to say or type "self approval on". There is no Settings switch for it.');
+    }
+    return this.setTrust(s, on);
   }
 
   private relayAllows(s: Sess, w: Worker, p: Approval): boolean {
@@ -980,7 +983,7 @@ export class VoiceAgentService {
       ...(this.d.permissions ? { store: this.d.permissions } : {}) }, mode, !this.d.permissions && s.trusted) === "allow";
   }
 
-  private permissionByVoice(s: Sess, text: string): boolean {
+  private permissionByVoice(s: Sess, text: string, o: { typed?: boolean } = {}): boolean {
     const upgrade = s.workers.some((w) => w.upgrade);
     if (!upgrade && this.d.permissions && taskGrantAsked(text)) {
       let note: string;
@@ -994,7 +997,7 @@ export class VoiceAgentService {
         this.d.log(`permission grant failed: ${String(e)}`);
         note = "Could not save the task grant. Approvals still ask.";
       }
-      this.permissionReply(s, text, note);
+      this.permissionReply(s, text, note, o);
       // A longer message can carry the task in addition to the grant.
       return taskGrantOnly(text);
     }
@@ -1002,16 +1005,15 @@ export class VoiceAgentService {
     if (!upgrade && always) {
       const a = this.askedApproval(s);
       if (!a?.p.permission) {
-        this.permissionReply(s, text, "There is no single rule to save. Use the approval card to answer the request.");
+        this.permissionReply(s, text, "There is no single rule to save. Use the approval card to answer the request.", o);
       } else {
-        this.emitHeard(s, text);
+        this.emitHeard(s, text, o);
         this.remember(s, "person", text);
         this.resolveApproval(s, a.w, a.p, true, `The person chose ${a.p.permission.label}`, "voice", "allow");
       }
       return true;
     }
-    const mentionsPermission = /^\s*(?:["“`]|(?:what|why|how|explain|if|when|suppose|imagine|repeat|quote)\b)/i.test(text);
-    const trust = upgrade || mentionsPermission ? null : spokenTrust(text);
+    const trust = upgrade ? null : spokenTrust(text);
     if (trust) {
       let note: string;
       try { note = this.setTrust(s, trust === "on"); }
@@ -1019,14 +1021,20 @@ export class VoiceAgentService {
         this.d.log(`project self-approval save failed: ${String(e)}`);
         note = "Could not save self-approval.";
       }
-      this.permissionReply(s, text, note);
-      return text.trim().split(/\s+/).length <= 14;
+      // A short line is only about this: Opscode answers it. A longer one goes on to the agent too, which says the note
+      // itself, so the line is written down once.
+      if (text.trim().split(/\s+/).length > 14) {
+        s.queue.push({ kind: "note", text: `<self_approval>Opscode already did this: ${note} Tell the person in a few words, then answer the rest of what they said.</self_approval>` });
+        return false;
+      }
+      this.permissionReply(s, text, note, o);
+      return true;
     }
-    return this.answerByVoice(s, text);
+    return this.answerByVoice(s, text, o);
   }
 
-  private permissionReply(s: Sess, text: string, note: string): void {
-    this.emitHeard(s, text);
+  private permissionReply(s: Sess, text: string, note: string, o: { typed?: boolean }): void {
+    this.emitHeard(s, text, o);
     this.remember(s, "person", text);
     this.sayNow(s, [note]);
     this.closeVoice(s);
@@ -1043,13 +1051,13 @@ export class VoiceAgentService {
   }
 
   /** A plain spoken yes/no to the approval the agent just asked about: answered at once, the agent only confirms. */
-  private answerByVoice(s: Sess, text: string): boolean {
+  private answerByVoice(s: Sess, text: string, o: { typed?: boolean } = {}): boolean {
     const a = this.askedApproval(s);
     const said = a ? spokenAnswer(text) : null;
     if (!a || !said) return false;
     // With an unread card, a bare answer is deliberate. A new instruction may start with "yes" too.
     if (!a.p.asked && !/^(?:yes|no|approve|approved|deny|allow|go ahead|yes go ahead|do it|refuse|proceed)[.!]?$/i.test(text.trim())) return false;
-    this.emitHeard(s, text);
+    this.emitHeard(s, text, o);
     this.remember(s, "person", text);
     this.resolveApproval(s, a.w, a.p, said === "yes", `The person said "${clip(text, 120)}"`);
     return true;
@@ -1143,6 +1151,7 @@ export class VoiceAgentService {
     this.emitHeard(s, text, o);
     s.lastHeard = text;
     s.lastHeardAt = Date.now();
+    s.lastTyped = !!o.typed;
     const upgrade = s.workers.find((w) => w.upgrade);
     if (upgrade) {
       this.remember(s, "person", text);
@@ -1583,9 +1592,10 @@ export class VoiceAgentService {
 
   /** One line the agent sees with everything the person says. */
   private workerLine(s: Sess): string {
-    if (!s.workers.length) return `<workers>none yet. Nothing has been handed over.</workers>`;
+    const mark = this.selfApproval(s) ? "[self-approval on] " : "";
+    if (!s.workers.length) return `<workers>${mark}none yet. Nothing has been handed over.</workers>`;
     const shown = s.workers.filter((w, i) => w.status === "running" || w.pending.length || i >= s.workers.length - 4);
-    return `<workers>${s.trusted ? "[self-approval on] " : ""}${shown.map((w) => { const f = this.filesChanged(w).length; return `${w.id} "${w.title}"${w.workspaceId !== s.workspaceId ? ` [${w.project}]` : ""}: ${this.stateOf(w)}${f ? ` · ${f} file${f === 1 ? "" : "s"} changed` : ""}`; }).join(" | ")}</workers>`;
+    return `<workers>${mark}${shown.map((w) => { const f = this.filesChanged(w).length; return `${w.id} "${w.title}"${w.workspaceId !== s.workspaceId ? ` [${w.project}]` : ""}: ${this.stateOf(w)}${f ? ` · ${f} file${f === 1 ? "" : "s"} changed` : ""}`; }).join(" | ")}</workers>`;
   }
 
   /** The full picture of one worker for work_status. */
@@ -1878,8 +1888,7 @@ export class VoiceAgentService {
         const r = this.d.turns.approve(turnId, a.p.call_id, allow, undefined, undefined, "auto");
         return r.resolved ? (allow ? "Approved." : "Refused.") : "That approval had already been answered.";
       },
-      workTrust: (on) => this.d.permissions ? `Self-approval is ${this.d.permissions.trusted(s.workspaceId) ? "on" : "off"} in this project.`
-        : this.setTrust(s, on),
+      workTrust: (on) => this.workTrust(s, on),
       budget: () => s.budget.take(),
       projectHistory: (project, count, savedChats, query) => {
         const ws = project ? this.projectNamed(project) : this.d.workspace(s.workspaceId);
