@@ -103,7 +103,7 @@ try {
   llm.script.push({ sse: sse(textEv("ok")) });
   turn = await run("pinned?");
   await waitFor(() => finished(turn), 8000);
-  t.check("pinning a draft loads it", system().includes("snake_case"));
+  t.check("pinning a draft adds it to the message without changing the system", !system().includes("snake_case") && JSON.stringify(llm.requests.at(-1).messages.at(-1).content).includes("snake_case"));
   await C.call("memory.update", { id: draftId, pinned: false, state: "draft" });
   res = await C.call("memory.update", { id: draftId, body: "Agent guess: prefers camelCase." });
   t.check("editing a draft keeps it", res.result?.note?.state === "kept" && res.result.note.body.includes("camelCase"), why(res));

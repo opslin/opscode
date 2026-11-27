@@ -238,6 +238,8 @@ export interface TurnEvent {
 }
 
 export interface ChatMessage {
+  /** Context delivered with this message, kept out of the visible chat text. */
+  reminder?: string;
   role: "user" | "assistant";
   text: string;
   turn_id: string;
@@ -468,6 +470,8 @@ export interface ChatMeta {
   engine_session?: string;
   /** The version of the project brain this chat was last given (a changed rules file is sent once). */
   brain?: string;
+  /** Lessons already sent in this chat, also across runtime restarts. */
+  lessons_given?: string[];
   /** Each engine's own session in this chat, kept when the chat moves to another engine, so coming back resumes it. */
   engine_sessions?: Partial<Record<AgentEngineId, string>>;
   /** The account each engine runs on in this chat ("default" = the Mac's own sign-in), set on the first message and kept. */
@@ -645,3 +649,20 @@ export interface DailyReport {
 }
 /** report.today { ai? } and report.day { date?: "YYYY-MM-DD", ai? } return this: the JSON and a short markdown version for a chat. */
 export interface ReportResult { report: DailyReport; markdown: string }
+
+// Learned lessons: lessons.list { workspace_id? }, lessons.delete { id }, lessons.reflect { workspace_id? }.
+export type LessonKind = "env" | "taste" | "avoid" | "permission" | "model";
+export interface Lesson {
+  id: string;
+  text: string;
+  kind: LessonKind;
+  workspaces: string[];
+  all: boolean;
+  example: { chat_id: string; at: string };
+  seen: number;
+  used: number;
+  helped: number;
+  hurt: number;
+  created: string;
+  last_used: string | null;
+}

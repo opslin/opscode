@@ -88,6 +88,8 @@ export interface MethodDeps {
   brain: { compile(root: string): import("./brain").Brain; tasteGet(): string; tasteSet(text: string): void };
   providers: ProviderStore;
   memory: MemoryStore;
+  lessons?: import("./lessons").LessonStore;
+  reflectLessons?(workspaceId?: string, force?: boolean): Promise<number>;
   chats: ChatStore;
   plugins: PluginStore;
   skillset: SkillSet;
@@ -371,6 +373,7 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
       conflicts: brain.conflicts,
       budget_tokens: Math.round(BRAIN_BUDGET_CHARS / 4),
       taste: deps.brain.tasteGet(),
+      learned: deps.lessons?.list(w.id) ?? [],
       memory: (() => {
         const all = deps.memory.list().filter((n) => n.scope === "global" || n.scope === w.id);
         return {
@@ -525,6 +528,7 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
       workspaces: deps.workspaces,
       chats: deps.chats,
       report: () => upgradeLed.report(true),
+      lessonsText: () => deps.lessons?.todayText() ?? "Learned 0 new lessons today.",
       mode: deps.settings.get().default_mode,
       pick: () => upgradePick(deps.settings.get(), { claudeInstalled: (() => { const c = es.claudePath(); return !!c && existsSync(c); })(), claudeModels: CLAUDE_MODELS, def: { engine: d.default_engine, ...(d.default_model ? { model: d.default_model } : {}), ...(d.default_effort ? { effort: d.default_effort } : {}) } }),
     }).catch((e: unknown) => { throw fail.conflict(e instanceof Error ? e.message : String(e)); });
@@ -778,6 +782,12 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
   // ---- memory ---------------------------------------------------------------
   const noteScope = str({ min: 1, max: 128 });
   const noteState = oneOf("kept", "draft");
+  def("lessons.list", method(true, object({ workspace_id: optional(id) }), (p) => ({ lessons: deps.lessons?.list(p.workspace_id) ?? [] })));
+  def("lessons.delete", method(true, object({ id }), (p) => {
+    if (!deps.lessons?.remove(p.id)) throw fail.notFound("no such lesson");
+    return { ok: true };
+  }));
+  def("lessons.reflect", method(true, object({ workspace_id: optional(id) }), async (p) => ({ learned: await deps.reflectLessons?.(p.workspace_id, true) ?? 0 })));
   def("memory.list", method(true, object({}), () => ({ notes: deps.memory.list() })));
   def(
     "memory.add",

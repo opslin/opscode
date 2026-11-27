@@ -3,6 +3,7 @@
 // Changes, Agents, Computer, or one file). The open tabs, the active tab and
 // the width are remembered per project on this computer.
 
+import { learnedRows } from "./learned.js";
 import { h, append } from "./dom.js";
 
 /** replaceChildren that skips null/false (h() children rules). */
@@ -370,6 +371,7 @@ function overviewSurface(ctx) {
           h("p", { class: "ov-note" }, "Given to each engine (what it doesn't already read by itself):"),
           ...kn.engines.map((e) => row("sliders", ENG[e.engine] ?? e.engine, e.tokens ? `${shortNum(e.tokens)} tokens` : "reads it all itself", { title: e.skipped.length ? `Reads by itself: ${e.skipped.join(", ")}` : "" })),
           ...memoryRows,
+          ...learnedRows(h, kn.learned ?? [], ctx.ws.id, call),
           taste, h("div", { class: "ov-actions" }, suggest, saveTaste)));
 
     // Connectors: what the engine of this chat can actually call.

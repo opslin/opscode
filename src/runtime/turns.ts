@@ -96,7 +96,7 @@ export interface TurnHost {
   workspaceName: string;
   /** Notes to put in the system prompt ("" when none or memory is off). */
   memory: string;
-  /** The lines of `memory` this chat has not been given yet (for engines that keep a session: added to a later message). */
+  /** Recalled note lines this chat has not been given yet; delivered in the user message. */
   memoryNew?: string;
   /** The chat's permission mode right now (it can change mid-turn). */
   mode(): PermissionMode;
@@ -215,6 +215,8 @@ interface Running {
 interface LateCard { turnId: string; chatId: string; workspaceId: string; questions: AskQuestion[] }
 
 export interface TurnDeps {
+  lessons?: import("./lessons").LessonStore;
+  lessonsOn?(): boolean;
   /** Chosen per turn from the chat's engine, so a change applies to the next message. */
   engine(chat: ChatMeta): Engine;
   workspace(id: string): Workspace | undefined;
@@ -222,8 +224,10 @@ export interface TurnDeps {
   defaultMode(): PermissionMode;
   /** Memory notes for the prompt, and a way for the agent to save a draft. */
   memory?: {
+    enabled?(): boolean;
     /** The notes a chat is given; with a query, pinned notes, rules and taste plus the ones that match the message best. */
     prompt(workspaceId: string, query?: string): string;
+    stable?(workspaceId: string): string;
     saveDraft(workspaceId: string, title: string, body: string): void;
     /** A rule the person stated in their message ("from now on…") becomes a draft note to keep or forget. */
     learn?(workspaceId: string, chatId: string, text: string): void;
@@ -298,6 +302,8 @@ export class TurnManager {
   setTrusted(chatId: string, on: boolean): void { if (on) this.trustedChats.add(chatId); else this.trustedChats.delete(chatId); }
   private readonly done = new Map<string, { status: string; text: string; error?: string }>();
   /** Note lines each chat was already given (so a session-keeping engine never gets the same note twice). */
+  private readonly givenLessons = new Map<string, Set<string>>();
+  private readonly fixedNotes = new Map<string, string>();
   private readonly givenNotes = new Map<string, Set<string>>();
   /** Auto-continues of a chat since the person's last message: how many, and the done steps at the last one. */
   private readonly autoContinues = new Map<string, { n: number; done: number }>();
@@ -417,9 +423,9 @@ export class TurnManager {
       transcript.splice(0, transcript.length - keep);
     }
     this.deps.chats.touch(chat.id, opts.event ? undefined : text);
-    if (!opts.event) this.autoContinues.delete(chat.id);
+    if (!opts.event) { this.autoContinues.delete(chat.id); this.pendingContinues.delete(chat.id); }
     if (!opts.event && !chat.chief && !chat.origin && !chat.voice) {
-      try { this.deps.memory?.learn?.(workspaceId, chat.id, text); } catch (e) { this.deps.log(`memory learn failed: ${String(e)}`); }
+      try { if (this.deps.lessonsOn?.() ?? true) this.deps.lessons?.learn(workspaceId, chat.id, text); this.deps.memory?.learn?.(workspaceId, chat.id, text); } catch (e) { this.deps.log(`memory learn failed: ${String(e)}`); }
     }
     this.deps.chats.save(chat.id);
     const started = chat;
@@ -558,6 +564,10 @@ export class TurnManager {
   /** Stops the chat's turn (if any) and deletes it. */
   deleteChat(chatId: string): boolean {
     this.running.get(chatId)?.controller.abort();
+    this.fixedNotes.delete(chatId);
+    this.givenNotes.delete(chatId);
+    this.givenLessons.delete(chatId);
+    this.pendingContinues.delete(chatId);
     const ok = this.deps.chats.remove(chatId);
     if (ok) { this.led((l) => l.remove(chatId)); this.chatsChanged(); try { this.deps.chatDeleted?.(chatId); } catch (e) { this.deps.log(`chat delete hook failed: ${String(e)}`); } }
     return ok;
@@ -641,6 +651,12 @@ export class TurnManager {
         this.deps.log(`extra tools unavailable: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
+    const lessonGiven = this.givenLessons.get(chatId) ?? new Set<string>(meta?.lessons_given ?? []);
+    const memoryEnabled = this.deps.memory?.enabled?.() !== false;
+    let lessonPack = { ids: [] as string[], text: "" };
+    try { if (memoryEnabled && !meta?.review && this.deps.lessonsOn?.() !== false) lessonPack = this.deps.lessons?.select(workspace.id, o.rawText ?? text, lessonGiven) ?? lessonPack; }
+    catch (e) { this.deps.log(`lesson recall failed: ${String(e)}`); }
+    let lessonIds: string[] = [];
     const recordApproval = (tool: string, command: string | undefined, decision: ApprovalEvent["decision"], who: ApprovalEvent["who"], seconds = 0): void => {
       jot({ kind: "approval", workspace_id: workspace.id, workspace: root, chat_id: chatId, turn_id: turnId, engine: engine.id, tool, prefix: approvalPrefix(tool, command), risk: /^(?:Bash|shell|run_command|exec_command|shell_command)$/i.test(tool) && command ? riskOf(command, root) : toolRisk(tool), decision, who, seconds });
     };
@@ -651,14 +667,18 @@ export class TurnManager {
       mode: () => this.deps.chats.get(chatId)?.mode ?? "supervised",
       trusted: () => this.trustedChats.has(chatId),
       ...(() => {
-        const memory = this.deps.memory?.prompt(workspace.id, text) ?? "";
+        const recalled = memoryEnabled ? this.deps.memory?.prompt(workspace.id, text) ?? "" : "";
+        if (memoryEnabled && !this.fixedNotes.has(chatId)) this.fixedNotes.set(chatId, this.deps.memory?.stable?.(workspace.id) ?? "");
+        // Settings beat the cached prefix, even in a chat that already received notes.
+        const memory = memoryEnabled ? this.fixedNotes.get(chatId) ?? "" : "";
         // Journal: how many notes this message was given, and "I told you before" in the person's own words.
         if (!o.event && meta && !meta.voice && !meta.origin && !meta.review && !chief && !this.deps.noAsk?.(meta) && o.rawText !== undefined) {
           const complaint = recallComplaint(o.rawText);
-          jot({ kind: "recall", workspace_id: workspace.id, chat_id: chatId, turn_id: turnId, engine: engine.id, recalled: memory.split("\n").filter((l) => l.startsWith("- ")).length, ...(complaint ? { complaint } : {}) });
+          jot({ kind: "recall", workspace_id: workspace.id, chat_id: chatId, turn_id: turnId, engine: engine.id, recalled: recalled.split("\n").filter((l) => l.startsWith("- ")).length, ...(complaint ? { complaint } : {}) });
         }
         const given = this.givenNotes.get(chatId) ?? new Set<string>();
-        const fresh = memory.split("\n").filter((l) => l.trim() && !given.has(l));
+        const fixed = new Set(memory.split("\n"));
+        const fresh = recalled.split("\n").filter((l) => l.trim() && !fixed.has(l) && !given.has(l));
         for (const l of fresh) given.add(l);
         this.givenNotes.set(chatId, given);
         if (this.givenNotes.size > 500) this.givenNotes.delete(this.givenNotes.keys().next().value as string);
@@ -877,8 +897,10 @@ export class TurnManager {
           handoffInput = {
             kind: o.handoff.kind,
             text: buildPack(l, chatId, o.handoff, { git, withMessages: true, ...(o.handoff.reset ? { reset: resetExtras(history, l.notes?.text) } : {}) }),
-            bare: buildPack(l, chatId, o.handoff, { git, withMessages: false }),
-            messages: o.handoff.kind === "full" ? recentMessages(history) : [],
+            // A reset needs all of the person's messages, not just recentMessages.
+            // Codex injects `bare` as history, so give it the same reset extras as the message fallback.
+            bare: buildPack(l, chatId, o.handoff, { git, withMessages: !!o.handoff.reset, ...(o.handoff.reset ? { reset: resetExtras(history, l.notes?.text) } : {}) }),
+            messages: o.handoff.kind === "full" && !o.handoff.reset ? recentMessages(history) : [],
           };
           this.deps.log(`hand-off ${o.handoff.kind} ${o.handoff.from} -> ${o.handoff.to}: ~${tokensOf(handoffInput.text)} tokens`);
         }
@@ -929,7 +951,23 @@ export class TurnManager {
         if (talk.notes) message = `${talk.notes}\n\n${text}`;
         if (talk.delivered) pack = undefined;
       }
-      if (!signal.aborted) await engine.run({ text: message, history, signal, ...(images?.length ? { images } : {}), ...(pack ? { handoff: pack } : {}) }, say, host);
+      const reminders = [host.memoryNew ? `<system-reminder>\nNotes recalled for this message:\n${host.memoryNew}\n</system-reminder>` : "", lessonPack.text].filter(Boolean).join("\n\n");
+      delete host.memoryNew; // Delivered here for every engine, including API and worker chats.
+      if (reminders) message = `${message}\n\n${reminders}`;
+      if (!signal.aborted) {
+        for (const id of lessonPack.ids) lessonGiven.add(id);
+        this.givenLessons.set(chatId, lessonGiven);
+        lessonIds = lessonPack.ids;
+        try {
+          if (lessonIds.length) this.deps.chats.setLessonsGiven(chatId, [...lessonGiven]);
+          this.deps.lessons?.used(chatId, lessonIds);
+        } catch (e) { this.deps.log(`lesson use failed: ${String(e)}`); }
+        // Stateless engines read prior reminders as history; they are not new recall.
+        const user = this.deps.chats.transcript(chatId).find((m) => m.turn_id === turnId && m.role === "user");
+        if (user && reminders) user.reminder = reminders;
+      }
+      const engineHistory = history.map((m) => m.role === "user" && m.reminder && memoryEnabled ? { ...m, text: `${m.text}\n\n${m.reminder}` } : m);
+      if (!signal.aborted) await engine.run({ text: message, history: engineHistory, signal, ...(images?.length ? { images } : {}), ...(pack ? { handoff: pack } : {}) }, say, host);
       if (running.planStopped) finishPlan();
       else if (signal.aborted) {
         reply.status = "interrupted";
@@ -997,6 +1035,7 @@ export class TurnManager {
       if (this.done.size > 200) this.done.delete(this.done.keys().next().value as string);
       for (const w of this.waiters.get(turnId) ?? []) w(result);
       this.waiters.delete(turnId);
+      let lessonProofPassed: boolean | undefined;
       // Proof before done: look at what this reply did, locally (no model), and show a card when something is missing.
       if (reply.status === "complete" && !chief && !meta?.voice && !meta?.origin && !meta?.review && (this.deps.doneCheckOn?.() ?? true)) {
         try {
@@ -1007,6 +1046,7 @@ export class TurnManager {
               tools: parts.filter((p): p is Extract<MessagePart, { kind: "tool" }> => p.kind === "tool").map((p) => ({ tool: p.tool, summary: p.summary })),
               reply: reply.text, ...(l.plan?.steps?.length ? { plan: l.plan.steps } : {}),
             });
+            lessonProofPassed = !items.some((x) => x.level === "fail");
             jot({ kind: "proof", workspace_id: workspace.id, chat_id: chatId, turn_id: turnId, engine: engine.id, fails: items.filter((x) => x.level === "fail").map((x) => x.code ?? x.text), warns: items.filter((x) => x.level === "warn").map((x) => x.code ?? x.text) });
             if (items.length) {
               const part: Extract<MessagePart, { kind: "check" }> = { kind: "check", items };
@@ -1017,6 +1057,8 @@ export class TurnManager {
           }
         } catch (e) { this.deps.log(`done check failed: ${e instanceof Error ? e.message : String(e)}`); }
       }
+      try { this.deps.lessons?.outcome(lessonIds, STEP_LIMIT.test(reply.text.slice(-300)) ? "step_limit" : reply.status ?? "failed", lessonProofPassed); }
+      catch (e) { this.deps.log(`lesson outcome failed: ${String(e)}`); }
       // A second model from the other family reviews finished work (in the background; the reply is already complete).
       if (reply.status === "complete" && !chief && !meta?.voice && !meta?.origin && !meta?.review) {
         const checks = (parts.find((p): p is Extract<MessagePart, { kind: "check" }> => p.kind === "check")?.items ?? []).map((x) => x.text);
@@ -1060,7 +1102,7 @@ export class TurnManager {
     let reply = "";
     // The same tools as the real turn (another tool list would miss the cache), but nothing is shown and nothing risky is allowed.
     const quiet: TurnHost = {
-      ...o.host, mode: () => "supervised", trusted: () => false, toolStart: () => {}, toolEnd: () => {}, planUpdated: () => {},
+      ...o.host, memoryNew: undefined, mode: () => "supervised", trusted: () => false, toolStart: () => {}, toolEnd: () => {}, planUpdated: () => {},
       approve: async () => false, askApproval: async () => false, askBranch: async () => ({ allow: false }),
       askUser: async () => ({ skipped: true, reason: "Put the question in a Q: line." }),
       handoffSent: (via, chars) => { sent = true; o.host.handoffSent?.(via, chars); },
@@ -1077,7 +1119,6 @@ export class TurnManager {
     const delivered = sent && !!chat?.engine_session;
     // The real turn resumes the session the questions ran in.
     o.host.chat = delivered ? { ...(chat as ChatMeta) } : before;
-    if (delivered) delete o.host.memoryNew; // the questions turn already got this message's notes
     if (o.signal.aborted) return { delivered };
     try {
       const questions = parseQuestions(reply);
@@ -1100,8 +1141,8 @@ export class TurnManager {
   }
 
   /** The librarian's second model: one question prompt in a hidden read-only chat that is deleted after (like the review). */
-  private async askLibrarian(workspaceId: string, of: string, prompt: string, signal: AbortSignal): Promise<string | undefined> {
-    const rc = this.deps.chats.create(workspaceId, "read", { engine: "claude-code", model: "claude-sonnet-5-5", effort: "low" });
+  async askLibrarian(workspaceId: string, of: string, prompt: string, signal: AbortSignal, model = "claude-sonnet-5-5"): Promise<string | undefined> {
+    const rc = this.deps.chats.create(workspaceId, "read", { engine: "claude-code", model, effort: "low" });
     let turn: string | undefined;
     const stop = (): void => { if (turn) this.interrupt(turn); };
     let timer: NodeJS.Timeout | undefined;

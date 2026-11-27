@@ -148,6 +148,7 @@ export class ClaudeCodeEngine implements Engine {
       // Opscode's browser (and later simulators) over MCP. Opscode decides modes and approvals for these
       // tools itself, so Claude Code is told they are allowed and does not ask a second time.
       if (host.devices) args.push("--mcp-config", JSON.stringify({ mcpServers: { [DEVICES_MCP]: { type: "http", url: host.devices.url, headers: { Authorization: `Bearer ${host.devices.token}` } } } }), "--allowedTools", `mcp__${DEVICES_MCP}`);
+      // TurnManager snapshots fixed notes; per-message recall and lessons arrive in input.text.
       const notes = [host.brain?.text ?? "", host.memory ? `Notes the user keeps for this work (follow them as the user's own words):\n${host.memory}` : "", "When the user writes @path, they mean that file or folder in this project.", FILE_LINK_NOTE, STEP_NOTE, repoNote(host.root), host.devices?.note ?? "", skillsNote(host.skillFiles ?? [])].filter(Boolean).join("\n\n");
       args.push("--append-system-prompt", notes);
     }

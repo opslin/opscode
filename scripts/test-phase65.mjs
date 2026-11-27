@@ -1,6 +1,6 @@
 // Opscode memory (docs/memory-and-skills-plan.md, Part A): notes with kinds; pinned notes, rules and taste always given;
 // the other kept notes only when they match the message (at most 5); the same notes for every engine; a running Codex
-// chat gets a newly matching note once; a rule stated in a message becomes a draft that no engine sees until kept;
+// chat gets a newly matching note once, in its message; a lasting rule becomes an active lesson;
 // notes not confirmed for 60 days are shown as "still true?".
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -86,20 +86,21 @@ try {
   let res = await add("x", { kind: "nonsense" });
   t.check("an unknown note kind is refused", !!res.error, JSON.stringify(res.error));
 
-  // Codex: a fresh thread gets rules + the matching note in its instructions.
+  // Codex: fixed rules in instructions, matching notes in the user reminder.
   const cx = await newChat("codex");
   writeFileSync(logFile, "");
   await say(cx.id, "the server deploy fails, please check");
   const dev = L().find((l) => l.method === "thread/start")?.params?.developerInstructions ?? "";
-  t.check("Codex: the rule and the matching note are in its instructions; a note that doesn't match is not", dev.includes("[rule] Never change the brand colours") && dev.includes("Server login") && !dev.includes("DM Sans"), dev.slice(0, 300));
+  const t1 = L().find((l) => l.bin === "codex" && l.turn_input)?.turn_input.text ?? "";
+  t.check("Codex: fixed rule in instructions; recalled note in the message", dev.includes("[rule] Never change the brand colours") && !dev.includes("Server login") && !dev.includes("DM Sans") && t1.includes("<system-reminder>") && t1.includes("Server login") && !t1.includes("DM Sans"), dev.slice(0, 300));
   writeFileSync(logFile, "");
   await say(cx.id, "now update the fonts of the headings");
   const t2 = L().find((l) => l.bin === "codex" && l.turn_input)?.turn_input.text ?? "";
-  t.check("Codex, a later message: only the newly matching note is added (not the rule or the earlier note again)", t2.includes("Notes from your project memory") && t2.includes("DM Sans") && !t2.includes("brand colours") && !t2.includes("Server login"), t2.slice(0, 300));
+  t.check("Codex, a later message: only the newly matching note is added (not the rule or the earlier note again)", t2.includes("Notes recalled for this message") && t2.includes("DM Sans") && !t2.includes("brand colours") && !t2.includes("Server login"), t2.slice(0, 300));
   writeFileSync(logFile, "");
   await say(cx.id, "fonts again please");
   const t3 = L().find((l) => l.bin === "codex" && l.turn_input)?.turn_input.text ?? "";
-  t.check("and not a second time", !t3.includes("Notes from your project memory"), t3.slice(0, 200));
+  t.check("and not a second time", !t3.includes("Notes recalled for this message"), t3.slice(0, 200));
 
   // Claude: the same notes for the same message.
   const cc = await newChat("claude-code");
@@ -107,29 +108,32 @@ try {
   await say(cc.id, "the server deploy fails, please check");
   const argv = L().find((l) => l.bin === "claude" && l.argv)?.argv ?? [];
   const sys = argv[argv.indexOf("--append-system-prompt") + 1] ?? "";
-  t.check("Claude gets the same notes as Codex for the same message", sys.includes("[rule] Never change the brand colours") && sys.includes("Server login") && !sys.includes("DM Sans"), sys.slice(0, 300));
+  const claudeMessage = L().find((l) => l.bin === "claude" && l.prompt)?.prompt ?? "";
+  t.check("Claude gets the same fixed rule and recalled note as Codex", sys.includes("[rule] Never change the brand colours") && !sys.includes("Server login") && !sys.includes("DM Sans") && claudeMessage.includes("<system-reminder>") && claudeMessage.includes("Server login"), sys.slice(0, 300));
 
-  // A rule stated in a message becomes a draft; no engine sees it until it is kept.
+  // Lasting rules become active lessons, with no Keep gate; deletion is permanent.
   const cx2 = await newChat("codex");
   writeFileSync(logFile, "");
   await say(cx2.id, "Fix the cart. From now on, always run flutter analyze before saying done.");
   let notes = (await C.call("memory.list", {})).result.notes;
-  const draft = notes.find((n) => n.body.includes("flutter analyze"));
-  t.check("the stated rule is saved as a draft from this chat", draft?.state === "draft" && draft.kind === "rule" && draft.source?.chat_id === cx2.id, JSON.stringify(draft));
-  t.check("a memory.changed push tells the screen", C.find("memory.changed").length > 0);
+  let lessons = (await C.call("lessons.list", { workspace_id: wid })).result.lessons;
+  const lesson = lessons.find((l) => l.text.includes("flutter analyze"));
+  t.check("the stated rule is an active lesson from this chat", lesson?.seen === 1 && lesson.example.chat_id === cx2.id && lesson.workspaces.includes(wid), JSON.stringify(lesson));
+  t.check("a lasting rule does not create a draft", !notes.some((n) => n.body.includes("flutter analyze")));
   let g = (await C.call("brain.get", { workspace_id: wid })).result;
-  t.check("the Knowledge view lists the draft", g.memory.drafts.some((d) => d.body.includes("flutter analyze") && d.from_chat), JSON.stringify(g.memory));
+  t.check("the Knowledge view lists the learned rule", g.learned.some((l) => l.id === lesson.id), JSON.stringify(g.learned));
   const cx3 = await newChat("codex");
   writeFileSync(logFile, "");
   await say(cx3.id, "build the cart");
-  t.check("a draft is not given to any engine", !(L().find((l) => l.method === "thread/start")?.params?.developerInstructions ?? "").includes("flutter analyze"));
-  await C.call("memory.update", { id: draft.id, state: "kept" });
+  const given = L().find((l) => l.bin === "codex" && l.turn_input)?.turn_input.text ?? "";
+  t.check("every new chat gets the lesson in its message at once", given.includes("flutter analyze") && given.includes("<system-reminder>") && !(L().find((l) => l.method === "thread/start")?.params?.developerInstructions ?? "").includes("flutter analyze"));
+  await C.call("lessons.delete", { id: lesson.id });
   const cx4 = await newChat("codex");
   writeFileSync(logFile, "");
   await say(cx4.id, "build the cart");
-  t.check("after Keep, every new chat gets it", (L().find((l) => l.method === "thread/start")?.params?.developerInstructions ?? "").includes("flutter analyze"));
+  t.check("a deleted lesson is not given to a new chat", !(L().find((l) => l.bin === "codex" && l.turn_input)?.turn_input.text ?? "").includes("flutter analyze"));
   g = (await C.call("brain.get", { workspace_id: wid })).result;
-  t.check("Knowledge counts kept and always-given notes", g.memory.kept === 4 && g.memory.always === 2 && g.memory.drafts.length === 0, JSON.stringify(g.memory));
+  t.check("Knowledge keeps manual notes separate from learned rules", g.memory.kept === 3 && g.memory.always === 1 && g.memory.drafts.length === 0 && !g.learned.some((l) => l.id === lesson.id), JSON.stringify(g.memory));
 
   // Memory off in Settings: nothing is given, nothing is learned.
   await C.call("settings.set", { patch: { memory_enabled: false } });
@@ -137,7 +141,8 @@ try {
   writeFileSync(logFile, "");
   await say(cx5.id, "Never use red. the server deploy fails");
   notes = (await C.call("memory.list", {})).result.notes;
-  t.check("with memory off: no notes given, nothing learned", !(L().find((l) => l.method === "thread/start")?.params?.developerInstructions ?? "").includes("brand colours") && !notes.some((n) => n.body.includes("Never use red")));
+  lessons = (await C.call("lessons.list", { workspace_id: wid })).result.lessons;
+  t.check("with memory off: no notes given, nothing learned", !(L().find((l) => l.method === "thread/start")?.params?.developerInstructions ?? "").includes("brand colours") && !notes.some((n) => n.body.includes("Never use red")) && !lessons.some((l) => l.text.includes("Never use red")));
   C.close();
 } finally {
   await rt.stop();

@@ -259,6 +259,14 @@ export class ChatStore {
     return { ...c };
   }
 
+  /** Persist delivery separately from the visible transcript and the engine session. */
+  setLessonsGiven(id: string, ids: string[]): void {
+    const c = this.get(id);
+    if (!c) return;
+    c.lessons_given = [...ids];
+    this.saveMeta();
+  }
+
   /** Bumps recency; names an unnamed chat after its first message. */
   touch(id: string, firstText?: string): ChatMeta | undefined {
     const c = this.get(id);

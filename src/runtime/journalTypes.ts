@@ -2,6 +2,7 @@
 // One JSON object per line in runtime/journal/YYYY-MM-DD.jsonl (local date), kept 30 days. Written with no AI.
 
 export type JournalKind =
+  | "lesson"
   | "approval"
   | "turn"          // a turn ended
   | "proof"         // doneCheck result for a reply
@@ -60,7 +61,9 @@ export interface ApprovalEvent extends JournalBase {
   decision: "allow" | "deny" | "always" | "failed"; who: "user" | "voice" | "auto" | "rule"; seconds: number;
 }
 
-export type JournalEvent = ApprovalEvent | TurnEvent | ProofEvent | CommandEvent | RepeatEvent | RecallEvent | VoiceEvent | WorkerEvent | CrashEvent | UpgradeEvent | HandoffEvent;
+export interface LessonEvent extends JournalBase { kind: "lesson"; what: "learned" | "merged" | "used" | "deleted" | "faded"; lesson_id: string; text?: string }
+
+export type JournalEvent = LessonEvent | ApprovalEvent | TurnEvent | ProofEvent | CommandEvent | RepeatEvent | RecallEvent | VoiceEvent | WorkerEvent | CrashEvent | UpgradeEvent | HandoffEvent;
 
 /** Text fields are clipped to this many characters before writing (no whole messages, no secrets). */
 export const JOURNAL_TEXT_MAX = 300;

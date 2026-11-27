@@ -69,6 +69,13 @@ export function _stopJournal(): void { state = undefined; }
 /** Whether the journal is started in this process. */
 export const journalOn = (): boolean => !!state;
 
+const listeners = new Set<(event: JournalEvent) => void>();
+/** Learning uses the same signals as the report, including voice and automation approvals. */
+export function watchJournal(listener: (event: JournalEvent) => void): () => void {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
 /** Records one event. A no-op before initJournal; never throws, whatever happens. */
 export function jot(ev: JournalInput): void {
   const s = state;
@@ -78,7 +85,9 @@ export function jot(ev: JournalInput): void {
     if (now < s.pausedUntil) return;
     const day = localDay(new Date(now));
     if (day !== s.day) { s.day = day; pruneJournal(join(s.dir, "..")); }
-    const line = JSON.stringify(clean({ ...ev, at: ev.at ?? new Date(now).toISOString() } as Record<string, unknown>));
+    const event = clean({ ...ev, at: ev.at ?? new Date(now).toISOString() } as Record<string, unknown>);
+    for (const listener of listeners) { try { listener(event as unknown as JournalEvent); } catch { /* learning cannot break the journal */ } }
+    const line = JSON.stringify(event);
     try {
       append(join(s.dir, `${day}.jsonl`), `${line}\n`);
       s.warned = false;

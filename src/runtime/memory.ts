@@ -153,6 +153,9 @@ export class MemoryStore {
     return { text: lines.join("\n"), shown: lines.length, total: mine.length };
   }
 
+  /** Fixed notes only: message-specific recall belongs in the user message. */
+  stablePrompt(workspaceId: string): string { return this.recall(workspaceId, "").text; }
+
   remove(id: string): boolean {
     const i = this.notes.findIndex((n) => n.id === id);
     if (i < 0) return false;

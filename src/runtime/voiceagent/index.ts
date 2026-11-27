@@ -60,6 +60,7 @@ export interface VoiceComputer {
 }
 
 export interface VoiceAgentDeps {
+  learnLessons?(workspaceId: string, chatId: string, text: string): void;
   broadcast(n: RpcNotification): void;
   log(line: string): void;
   voice: VoiceService;
@@ -280,7 +281,7 @@ export class VoiceAgentService {
   private readonly unsubscribeTts?: () => void;
 
   constructor(private readonly d: VoiceAgentDeps) {
-    this.unsubscribeTts = d.tts.onProblem?.((problem) => {
+    this.unsubscribeTts = d.tts?.onProblem?.((problem) => {
       const s = this.s;
       if (!s || s.ended || s.ttsId !== problem.session) return;
       s.ttsProblem = true; s.ttsOpen = false; s.playing = false; s.lastAudioEnd = 0;
@@ -918,6 +919,7 @@ export class VoiceAgentService {
   private heard(s: Sess, text: string, o: { join?: boolean; typed?: boolean } = {}): void {
     // Journal: the person had to say it again (close to one of their last 5 lines in this talk, or "phir se", "नहीं"…).
     try {
+      this.d.learnLessons?.(s.workspaceId, s.record, text);
       const rp = repeatOf(text, s.convo.filter((c) => c.who === "person").map((c) => c.text));
       if (rp) jot({ kind: "repeat", workspace_id: s.workspaceId, chat_id: s.record, text, ...rp });
     } catch { /* never breaks voice */ }

@@ -142,6 +142,7 @@ export interface OpenDeps {
   chats: UpgradeChats;
   /** Today's report (no AI step: the chat's own agent does the thinking). */
   report(): Promise<DailyReport>;
+  lessonsText?(): string;
   pick(): EnginePick;
   mode: PermissionMode;
   candidates?: string[];
@@ -159,7 +160,8 @@ export async function openUpgrade(d: OpenDeps, now = new Date()): Promise<OpenRe
   const day = report.date || localDay(now);
   const seen = readSeen(d.stateDir);
   const fresh = newProblems(report, seen);
-  const md = reportMarkdown(report, { chatLinks: true });
+  const learned = d.lessonsText?.();
+  const md = [reportMarkdown(report, { chatLinks: true }), learned].filter(Boolean).join("\n\n");
   let chat = todaysChat(d.chats.list(workspace.id), workspace.id, day);
   let created = false;
   let added = false;
@@ -173,7 +175,7 @@ export async function openUpgrade(d: OpenDeps, now = new Date()): Promise<OpenRe
     d.chats.save(chat.id);
     created = true;
     added = true;
-  } else if (fresh.length) {
+  } else if (fresh.length || learned && !d.chats.transcript(chat.id).some((m) => m.turn_id.startsWith("upgrade-report-") && m.text.includes(learned))) {
     d.chats.transcript(chat.id).push(reportMessage(md, `upgrade-report-${day}-${now.getTime()}`, true, now));
     d.chats.save(chat.id);
     added = true;
@@ -204,12 +206,14 @@ export class UpgradeLed {
 // ---- what the Upgrade chat's agent is told ----------------------------------------------------------------------------------
 
 /** Bumped when the text changes (the brain version carries it, so a session-keeping engine is told once). */
-export const UPGRADE_PROMPT_VERSION = "upgrade-2";
+export const UPGRADE_PROMPT_VERSION = "upgrade-3";
 
 export const UPGRADE_PROMPT = `<upgrade_chat>
 This is the Upgrade chat. You are Opscode's own engineer. This project folder is Opscode's source code (an Electron app: src/main, src/runtime, src/renderer; tests are scripts/test-*.mjs). The person uses Opscode every day; here they tell you what went wrong and what they want next. They may write in Hindi, English or a mix: answer in the same language, in plain, short words.
 
-The first message is today's report "What Opscode missed today" (numbers and example chats). Call opscode_report when asked what happened today or when the report is absent from context. Use the chat id in an opscode://chat link to read the actual conversation.
+The first message is today's report "What Opscode missed today" (numbers and example chats). Call opscode_report when asked what happened today or when the report is absent from context. When the person asks to reflect now or learn from past work, call opscode_reflect. It uses a small read-only model chat and saves short lessons.
+
+Use the chat id in an opscode://chat link to read the actual conversation.
 
 For "last voice session," list saved voice chats with opscode_chat (voice_only: true); filter by project, or set search_messages: true and search for one distinctive word such as Chrome. Then read or search the matched chat by id. Use opscode_journal with that id for voice events. Use opscode_journal with source: "app" and a date or keyword for the desktop app log. Read the ledger of each linked worker chat for what it ran and found. A voice conversation may have no ledger of its own. These tools work even if the other project's folder is gone. Journal counts show what the app classified, and cannot tell you what discarded speech said.
 
@@ -273,6 +277,8 @@ export interface UpgradeToolDeps {
   workspaceName(id: string): string;
   /** Today's date (tests). */
   today?(): string;
+  reflectLessons?(workspaceId?: string): Promise<number>;
+  lessonsText?(): string;
 }
 
 const clip = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n)}\n… (${s.length - n} more characters)` : s);
@@ -322,7 +328,7 @@ export function upgradeTools(d: UpgradeToolDeps, _scope?: ToolScope): Tool[] {
       async run(i) {
         if (i.date !== undefined && (typeof i.date !== "string" || !DATE_RE.test(i.date))) return { output: "date must be YYYY-MM-DD", is_error: true };
         const r = await buildReport(d.stateDir, { date: day(i.date, d) });
-        return { output: clip(reportMarkdown(r, { chatLinks: true }), 14_000), is_error: false };
+        return { output: clip([reportMarkdown(r, { chatLinks: true }), d.lessonsText?.()].filter(Boolean).join("\n\n"), 14_000), is_error: false };
       },
     },
     {
@@ -335,7 +341,7 @@ export function upgradeTools(d: UpgradeToolDeps, _scope?: ToolScope): Tool[] {
             source: { type: "string", enum: ["journal", "app"], description: "Defaults to journal. App uses only from, query and max." },
             from: { type: "string", description: "First day YYYY-MM-DD (default today)" },
             to: { type: "string", description: "Last day YYYY-MM-DD (default = from)" },
-            kind: { type: "string", enum: ["turn", "proof", "command", "repeat", "recall", "voice", "worker", "crash", "upgrade", "approval", "handoff"] },
+            kind: { type: "string", enum: ["turn", "proof", "command", "repeat", "recall", "voice", "worker", "crash", "upgrade", "approval", "handoff", "lesson"] },
             chat_id: { type: "string" },
             query: { type: "string", description: "Words that must all appear in the event" },
             max: { type: "number", description: "At most this many events, newest first (default 40, max 200)" },
@@ -422,5 +428,15 @@ export function upgradeTools(d: UpgradeToolDeps, _scope?: ToolScope): Tool[] {
         return { output: clip(JSON.stringify(l, null, 1), 16_000), is_error: false };
       },
     },
+    ...(d.reflectLessons ? [{
+      def: { name: "opscode_reflect", description: "Learn short lessons from recent journal signals now. Use when the person asks to reflect or learn from past work. No project files are changed.", schema: { type: "object", properties: { workspace_id: { type: "string" } } } },
+      kind: "read" as const,
+      describe: () => ({ summary: "Learn from recent work" }),
+      run: async (i: Record<string, unknown>) => {
+        if (i.workspace_id !== undefined && typeof i.workspace_id !== "string") return { output: "workspace_id must be a project id", is_error: true };
+        const n = await d.reflectLessons!(i.workspace_id as string | undefined);
+        return { output: `Learned ${n} lessons.\n${d.lessonsText?.() ?? ""}`, is_error: false };
+      },
+    }] : []),
   ];
 }
