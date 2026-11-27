@@ -1,5 +1,7 @@
 import { ResumeStore } from "./resume";
 import { RestartControl } from "./restartControl";
+import { UpgradeTalk } from "./upgradeTalk";
+import { buildReport } from "./report";
 // Runtime entry. Started by main with a JSON bootstrap on fd 3 (never argv/env):
 // reads it, opens the settings store, starts the session server on loopback,
 // prints READY_LINE, and exits cleanly on SIGTERM or if its parent disappears.
@@ -273,6 +275,14 @@ async function main(): Promise<void> {
       // Upgrade can read diagnostics and manage an isolated copy of its source.
       const selfChange = new SelfChange(boot.stateDir, (id) => turns?.isRunning(id) ?? false, (id) => { chats.forgetSession(id, true); });
       for (const w of workspaces.list().filter((w) => isOpscodeRepo(w.path))) selfChange.cleanup(w.path);
+      // The live Upgrade conversation (voice and text): summary, approved fixes, readiness to ship, cleanup by talk.
+      const upgradeTalk = new UpgradeTalk({
+        stateDir: boot.stateDir, version: boot.appVersion, chats, selfChange, lessons, permissions,
+        projectName: (id) => workspaces.get(id)?.name ?? id,
+        repoOf: (chat) => { const ws = workspaces.get(chat.workspace_id); if (!ws) throw new Error("The Opscode project is gone."); return rootOf(ws); },
+        report: () => buildReport(boot.stateDir, { recheck: false }),
+      });
+      selfChange.onGate = (chatId, event) => voiceAgent?.upgradeGate(chatId, event);
       const upgradeToolDeps: UpgradeToolDeps = { selfChange, reflectLessons: (wid) => reflectLessons(wid), lessonsText: () => lessons.todayText(), permissionsText: () => permissions.cleanupText((id) => workspaces.get(id)?.name ?? id), stateDir: boot.stateDir, appLogDir: join(dirname(boot.stateDir), "logs"), chats, ledger: (id) => ledger.get(id), workspaceName: (id) => workspaces.get(id)?.name ?? "?" };
       // The base tools every chat gets (browser, simulators, skills, checkpoints, images).
       const baseTools = (scope: ToolScope): Tool[] => [...(devices.available() ? browserTools(devices, scope) : []), ...(sims?.hasDevices() ? [iosTool(sims, scope)] : []), ...skillFinderTools(skillFinder, scope), checkpointTool(ledger, scope), imageTool(imageGen), askTool(), historyTool((id) => chats.transcript(id), scope), ...codeTools(scope), ...webTools(scope, webHost), ...(chats.get(scope.chatId)?.upgrade ? upgradeTools(upgradeToolDeps, scope) : [])];
@@ -305,7 +315,7 @@ async function main(): Promise<void> {
         return [...own, ...baseTools(scope), ...userMcpTools(false)];
       };
       const memoryOn = (): boolean => settings.get().memory_enabled;
-      turns = new TurnManager({ resume, selfChange, permissions, lessons, lessonsOn: memoryOn, ledger, secondReview: () => settings.get().second_review, autoModel: { codexModelIds: () => engines.codexModelIds(), codexInstalled: () => !!engines.codexPath(), opusBlocked: () => opusBlocked(limits.all().find((l) => l.engine === "claude-code")), claudeOut: () => claudeOut(limits.all().find((l) => l.engine === "claude-code")) }, skillSearch: (term, wid) => skillFinder.suggest(term, wid, skillset.list(wid).map((x) => x.name)), skillUsed: (name) => skillFinder.used(name), briefedWorker: (c) => !!voiceAgent?.isWorkerChat(c.id), freshSessionTokens: () => settings.get().fresh_session_tokens, toolOutputTokens: () => settings.get().tool_output_tokens, autoContinue: () => settings.get().auto_continue, doneCheckOn: () => settings.get().done_check, brainSource: (root) => compileBrain(root, { tasteFile: join(boot.stateDir, "taste.md") }), noAsk: (c) => (voiceAgent?.isWorkerChat(c.id) ? "Nobody can answer now: the person is talking with the voice agent, which reads your reply. Put the open question at the end of your reply." : undefined), accounts: { resolve: (e, c) => accounts.resolve(e, c), touch: (e, id) => accounts.touch(e, id), authFailed: (e, id) => void accounts.invalidate(e, id) }, autoSwitch: new AutoSwitch({ enabled: () => engines.settings().auto_switch, installed: (e) => !!(e === "claude-code" ? engines.claudePath() : engines.codexPath()), limits: () => limits.all(), limitsFor: (e, id) => limits.forAccount(e, id ?? "default"), accountOf: (e, c) => accounts.resolve(e, c) }), branches: branchRules, turnEnded: (chatId) => { skillFinder.touch(chatId); }, chatDeleted: (chatId) => { skillFinder.chatGone(chatId); }, agents: { catalog: (wid) => agentSet.list(wid).map((x) => ({ name: x.name, description: x.description })), get: (wid, name) => { const a = agentSet.get(wid, name); return a ? { name: a.def.name, access: a.def.access, body: a.def.body } : undefined; } }, skills: { catalog: (wid) => skillset.list(wid).map((x) => ({ name: x.name, description: x.description })), read: (wid, name) => skillset.get(wid, name)?.body, files: (wid) => skillset.files(wid) }, chats, defaultMode: () => settings.get().default_mode, extraTools: mcpTools, devices: { tools: deviceTools, grants: deviceGrants, url: () => `http://127.0.0.1:${boot.port}${DEVICES_MCP_PATH}` }, memory: {
+      turns = new TurnManager({ localReply: (chatId, text) => upgradeTalk.cleanup(chatId, text), resume, selfChange, permissions, lessons, lessonsOn: memoryOn, ledger, secondReview: () => settings.get().second_review, autoModel: { codexModelIds: () => engines.codexModelIds(), codexInstalled: () => !!engines.codexPath(), opusBlocked: () => opusBlocked(limits.all().find((l) => l.engine === "claude-code")), claudeOut: () => claudeOut(limits.all().find((l) => l.engine === "claude-code")) }, skillSearch: (term, wid) => skillFinder.suggest(term, wid, skillset.list(wid).map((x) => x.name)), skillUsed: (name) => skillFinder.used(name), briefedWorker: (c) => !!voiceAgent?.isWorkerChat(c.id), freshSessionTokens: () => settings.get().fresh_session_tokens, toolOutputTokens: () => settings.get().tool_output_tokens, autoContinue: () => settings.get().auto_continue, doneCheckOn: () => settings.get().done_check, brainSource: (root) => compileBrain(root, { tasteFile: join(boot.stateDir, "taste.md") }), noAsk: (c) => (voiceAgent?.isWorkerChat(c.id) ? "Nobody can answer now: the person is talking with the voice agent, which reads your reply. Put the open question at the end of your reply." : undefined), accounts: { resolve: (e, c) => accounts.resolve(e, c), touch: (e, id) => accounts.touch(e, id), authFailed: (e, id) => void accounts.invalidate(e, id) }, autoSwitch: new AutoSwitch({ enabled: () => engines.settings().auto_switch, installed: (e) => !!(e === "claude-code" ? engines.claudePath() : engines.codexPath()), limits: () => limits.all(), limitsFor: (e, id) => limits.forAccount(e, id ?? "default"), accountOf: (e, c) => accounts.resolve(e, c) }), branches: branchRules, turnEnded: (chatId) => { skillFinder.touch(chatId); }, chatDeleted: (chatId) => { skillFinder.chatGone(chatId); }, agents: { catalog: (wid) => agentSet.list(wid).map((x) => ({ name: x.name, description: x.description })), get: (wid, name) => { const a = agentSet.get(wid, name); return a ? { name: a.def.name, access: a.def.access, body: a.def.body } : undefined; } }, skills: { catalog: (wid) => skillset.list(wid).map((x) => ({ name: x.name, description: x.description })), read: (wid, name) => skillset.get(wid, name)?.body, files: (wid) => skillset.files(wid) }, chats, defaultMode: () => settings.get().default_mode, extraTools: mcpTools, devices: { tools: deviceTools, grants: deviceGrants, url: () => `http://127.0.0.1:${boot.port}${DEVICES_MCP_PATH}` }, memory: {
         enabled: memoryOn,
         stable: (wid) => memoryOn() ? memory.stablePrompt(wid) : "",
         prompt: (wid, query) => (memoryOn() ? (query === undefined ? memory.promptFor(wid) : memory.recall(wid, query).text) : ""),
@@ -326,6 +336,7 @@ async function main(): Promise<void> {
         ...(boot.shipKey && process.send ? { shipWord: (chatId, session, action) => {
           if (process.connected) process.send?.({ type: "ship-word", chatId, session, action }, () => {});
         } } : {}),
+        upgrade: upgradeTalk,
         permissions, learnLessons: (wid, chatId, text) => { if (memoryOn()) lessons.learn(wid, chatId, text); },
         lessonTexts: (wid) => (memoryOn() ? lessons.list(wid).map((l) => l.text) : []),
         broadcast: hub.broadcast, log, voice, tts, turns: tm, chats,
@@ -500,6 +511,7 @@ async function main(): Promise<void> {
       const reflectStart = setTimeout(reflectDaily, 60_000); reflectStart.unref();
       restart = new RestartControl({
         onStarted: startTimed,
+        shipped: (result) => upgradeTalk.shipped(result),
         key: boot.shipKey, startupPending: boot.shipStartup === true, turns: tm, resume, chats, selfChange, voiceAgent, voice,
         root: (chatId) => {
           const chat = chats.get(chatId);
@@ -512,7 +524,7 @@ async function main(): Promise<void> {
           ledger.flush();
         },
       });
-      return buildMethods({ restart, permissions, lessons, reflectLessons, stateDir: boot.stateDir, brain: { compile: (root) => compileBrain(root, { tasteFile: join(boot.stateDir, "taste.md") }), tasteGet: () => { try { return readFileSync(join(boot.stateDir, "taste.md"), "utf8"); } catch { return ""; } }, tasteSet: (text) => writeFileSync(join(boot.stateDir, "taste.md"), text, { mode: 0o600 }) }, branches: branchRules, version: boot.appVersion, settings, workspaces, terminals: t, turns, providers, memory, chats, plugins, skillset, agents: agentSet, actions: new ActionStore(boot.stateDir), engines: { store: engines, codex: codexEngine, acp: acpEngines, refresher: engineRefresher, limits, accounts }, imageGen, usage, library, leads, automations: () => automations as AutomationRunner, chief: () => chief as ChiefManager, mcp, computer, hands: { hands, replays, ready: handsReady, askAccess, known: (ok: boolean) => { axKnown = { ok, at: Date.now() }; }, steps: chatSteps, act: (p: Record<string, unknown>) => broadcastAct(p) }, voice, tts, sarvam, voiceAgent: () => voiceAgent as VoiceAgentService, devices: () => devicesRef as DeviceBridge, ios: () => simsRef, broadcast: hub.broadcast });
+      return buildMethods({ upgradeTalk, restart, permissions, lessons, reflectLessons, stateDir: boot.stateDir, brain: { compile: (root) => compileBrain(root, { tasteFile: join(boot.stateDir, "taste.md") }), tasteGet: () => { try { return readFileSync(join(boot.stateDir, "taste.md"), "utf8"); } catch { return ""; } }, tasteSet: (text) => writeFileSync(join(boot.stateDir, "taste.md"), text, { mode: 0o600 }) }, branches: branchRules, version: boot.appVersion, settings, workspaces, terminals: t, turns, providers, memory, chats, plugins, skillset, agents: agentSet, actions: new ActionStore(boot.stateDir), engines: { store: engines, codex: codexEngine, acp: acpEngines, refresher: engineRefresher, limits, accounts }, imageGen, usage, library, leads, automations: () => automations as AutomationRunner, chief: () => chief as ChiefManager, mcp, computer, hands: { hands, replays, ready: handsReady, askAccess, known: (ok: boolean) => { axKnown = { ok, at: Date.now() }; }, steps: chatSteps, act: (p: Record<string, unknown>) => broadcastAct(p) }, voice, tts, sarvam, voiceAgent: () => voiceAgent as VoiceAgentService, devices: () => devicesRef as DeviceBridge, ios: () => simsRef, broadcast: hub.broadcast });
     },
     log,
   );

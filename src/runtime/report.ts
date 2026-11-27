@@ -650,6 +650,27 @@ export function median(values: number[]): number | null {
   return xs.length ? (xs[Math.floor((xs.length - 1) / 2)]! + xs[Math.floor(xs.length / 2)]!) / 2 : null;
 }
 
+/** Tokens by model and Auto level (the person's turns), biggest first, with the usual kind of turn and the router's usual reason. */
+function modelUse(turns: Ev[]): NonNullable<NonNullable<DailyReport["records"]>["models"]> {
+  const by = new Map<string, { model: string; level?: string; tokens: number; turns: number; roles: Map<string, number>; reasons: Map<string, number> }>();
+  const add = (m: Map<string, number>, key: string | undefined, n: number): void => { if (key) m.set(key, (m.get(key) ?? 0) + n); };
+  for (const e of turns) {
+    if (e.kind !== "turn" || e.voice || !e.model) continue;
+    const tokens = (e.tokens_in ?? (e.fresh ?? 0) + (e.cache_read ?? 0) + (e.cache_write ?? 0)) + (e.tokens_out ?? 0);
+    if (!tokens) continue;
+    const key = `${e.level ?? ""}|${e.model}`;
+    const x = by.get(key) ?? { model: e.model, ...(e.level ? { level: e.level } : {}), tokens: 0, turns: 0, roles: new Map(), reasons: new Map() };
+    x.tokens += tokens; x.turns++;
+    add(x.roles, e.role, tokens); add(x.reasons, e.reason, tokens);
+    by.set(key, x);
+  }
+  const top = (m: Map<string, number>): string | undefined => [...m].sort((a, b) => b[1] - a[1])[0]?.[0];
+  return [...by.values()].sort((a, b) => b.tokens - a.tokens).slice(0, 8).map(({ roles, reasons, ...x }) => {
+    const role = top(roles), reason = top(reasons);
+    return { ...x, ...(role ? { role } : {}), ...(reason ? { reason } : {}) };
+  });
+}
+
 function recordTotals(events: Ev[]): NonNullable<DailyReport["records"]> {
   const tokens: NonNullable<DailyReport["records"]>["tokens"] = {};
   for (const role of ["plan", "build", "fix", "chore", "voice"]) tokens[role] = { fresh: 0, cache_read: 0, cache_write: 0 };
@@ -681,6 +702,7 @@ function recordTotals(events: Ev[]): NonNullable<DailyReport["records"]> {
     skills.set(e.skill, x);
   }
   return {
+    models: modelUse(turns),
     tokens, handoffs, search, skills: [...skills.values()].sort((a, b) => b.used - a.used || a.name.localeCompare(b.name)).slice(0, 12),
     approvals: { total: approvals.length, voice: approvals.filter((e) => e.who === "voice").length, median_seconds: median(approvals.map((e) => e.seconds)), repeated: [...prefixes].filter(([, count]) => count >= 3).map(([prefix, count]) => ({ prefix, count })).sort((a, b) => b.count - a.count) },
     ignored_voice: { count: ignored.length, score: median(ignored.flatMap((e) => e.score === undefined ? [] : [e.score])), threshold: median(ignored.flatMap((e) => e.threshold === undefined ? [] : [e.threshold])), false_rejects: events.filter((e) => e.kind === "voice" && e.what === "false_reject_guess").length },

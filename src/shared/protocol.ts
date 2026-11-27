@@ -681,6 +681,8 @@ export interface DailyReport {
     ignored_voice: { count: number; score: number | null; threshold: number | null; false_rejects: number };
     timing: { first_ms: number | null; longest_gap_ms: number | null };
     skills: { name: string; used: number; checked: number; passed: number }[];
+    /** Tokens by model and Auto level, biggest first; role and reason: what most of those tokens were for. */
+    models?: { model: string; level?: string; tokens: number; turns: number; role?: string; reason?: string }[];
     search: { used: number; saved_tokens: number };
   };
   ai?: ReportAiSummary;

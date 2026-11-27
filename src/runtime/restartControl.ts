@@ -17,6 +17,8 @@ export interface RestartControlDeps {
   voice: VoiceService;
   root(chatId: string): string | undefined;
   flush(): void;
+  /** How an update ended: voice mode in Upgrade says it once. */
+  shipped?(result: ShipResult): void;
   /** Starts timed work (automations, Conductors) that was held back while an update was being checked. */
   onStarted?(): void;
 }
@@ -90,6 +92,7 @@ export class RestartControl {
     const newResult = !!chat && !!id && !this.d.chats.transcript(chat.id).some((m) => m.turn_id === id);
     if (result && chat?.upgrade && id) {
       this.openChat = chat.id;
+      if (newResult) try { this.d.shipped?.(result); } catch { /* the chat still shows the result */ }
       this.announce(chat.id, result.message, id);
     }
     this.d.turns.resumeCutTurns();

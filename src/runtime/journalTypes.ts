@@ -35,6 +35,8 @@ export interface TurnEvent extends JournalBase {
   fresh?: number; cache_read?: number; cache_write?: number;
   /** With Auto model: what the message was routed as, and the tier. */
   role?: string; tier?: string;
+  /** With Auto model: the chat's level, and the router's reason for the model. */
+  level?: string; reason?: string;
   first_ms?: number; longest_gap_ms?: number;
 }
 export interface ProofEvent extends JournalBase { kind: "proof"; fails: string[]; warns: string[] }

@@ -33,7 +33,12 @@ export interface GateResult {
   steps: GateStep[];
   counts: { script: string; before: number; after: number }[];
   summary: string;
+  /** Passed checks in the new test scripts (they have no "before"). */
+  added?: number;
 }
+
+/** The test gate began or ended (result undefined: it threw before finishing). */
+export type GateEvent = { phase: "start" } | { phase: "end"; result?: GateResult };
 
 const DAY_MS = 86_400_000;
 const git = (cwd: string, ...args: string[]): string => execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args], {
@@ -48,6 +53,8 @@ export class SelfChange {
   private readonly file: string;
   private readonly worktrees: Record<string, SelfChangeWorktree>;
   private readonly testing = new Set<string>();
+  /** Voice mode says the gate's start and outcome (set by the runtime). */
+  onGate?: (chatId: string, event: GateEvent) => void;
 
   constructor(stateDir: string, private readonly inUse: (chatId: string) => boolean = () => false, private readonly onRemoved: (chatId: string) => void = () => {},
     private readonly runGate: typeof gate = gate) {
@@ -135,7 +142,10 @@ export class SelfChange {
   async gate(w: SelfChangeWorktree, chatId: string, signal?: AbortSignal, callId?: string): Promise<GateResult> {
     if (this.testing.has(w.path)) throw new Error("The test gate is already running.");
     this.testing.add(w.path);
+    const tell = (event: GateEvent): void => { try { this.onGate?.(chatId, event); } catch { /* telling never breaks the gate */ } };
+    let done: GateResult | undefined;
     try {
+      tell({ phase: "start" });
       delete w.gate;
       this.save();
       const tree = callId ? sourceTree(w.path) : undefined;
@@ -145,8 +155,13 @@ export class SelfChange {
         this.save();
       }
       jot({ kind: "upgrade", what: "tested", ok: result.ok, chat_id: chatId, detail: w.branch });
+      done = result;
       return result;
-    } finally { this.testing.delete(w.path); }
+    } finally {
+      this.testing.delete(w.path);
+      // A cancelled gate recorded nothing, so it must not be announced as passed.
+      tell({ phase: "end", result: signal?.aborted ? undefined : done });
+    }
   }
 
 }
@@ -224,6 +239,7 @@ export async function gate(w: SelfChangeWorktree, options: {
       return false;
     }
   };
+  let added = 0;
   const finish = (): GateResult => {
     const ok = steps.length === names.length && steps.every((s) => s.status !== "fail");
     const rows = [...steps, ...names.slice(steps.length).map((name): GateStep => ({ name, status: "skip", output: "Stopped at the first failure." }))];
@@ -232,7 +248,7 @@ export async function gate(w: SelfChangeWorktree, options: {
       ...(counts.length ? ["\nPassed checks before → after", ...counts.map((c) => `- ${c.script}: ${c.before} → ${c.after}`)] : []),
       ...rows.filter((s) => s.output).map((s) => `\n${s.name} output\n\n${s.output.slice(-950).split("\n").map((line) => `    ${line}`).join("\n")}`),
     ].join("\n");
-    return { ok, steps: rows, counts, summary };
+    return { ok, steps: rows, counts, summary, ...(added ? { added } : {}) };
   };
 
   if (!await step(names[0]!, () => command(root, npm, "run", "typecheck"))) return finish();
@@ -330,6 +346,7 @@ export async function gate(w: SelfChangeWorktree, options: {
       const r = await test(root, script);
       output.push(`${script}\n${r.output}`);
       if (!r.ok) return { ok: false, output: output.join("\n") };
+      added += passCount(r);
     }
     return { ok: true, skip: !addedTests.length, output: output.join("\n") || "Existing test scripts ran in Changed files." };
   });

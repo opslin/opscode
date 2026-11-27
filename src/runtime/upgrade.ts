@@ -145,6 +145,8 @@ export interface OpenDeps {
   report(): Promise<DailyReport>;
   lessonsText?(): string;
   permissionsText?(): string;
+  /** The short opening words, built from the report (upgradeSummary.ts). */
+  summary?(report: DailyReport, chatId: string): string;
   pick(): EnginePick;
   mode: PermissionMode;
   candidates?: string[];
@@ -174,7 +176,8 @@ export async function openUpgrade(d: OpenDeps, now = new Date()): Promise<OpenRe
     d.chats.setEngine(base.id, pick);
     d.chats.setUpgrade(base.id, { day });
     chat = d.chats.rename(base.id, upgradeTitle(day)) ?? base;
-    d.chats.transcript(chat.id).push(reportMessage(md, `upgrade-report-${day}`, false, now));
+    const opening = d.summary?.(report, chat.id);
+    d.chats.transcript(chat.id).push(reportMessage(opening ? `${opening}\n\n${md}` : md, `upgrade-report-${day}`, false, now));
     d.chats.save(chat.id);
     created = true;
     added = true;
@@ -212,12 +215,12 @@ export class UpgradeLed {
 // ---- what the Upgrade chat's agent is told ----------------------------------------------------------------------------------
 
 /** Bumped when the text changes (the brain version carries it, so a session-keeping engine is told once). */
-export const UPGRADE_PROMPT_VERSION = "upgrade-4";
+export const UPGRADE_PROMPT_VERSION = "upgrade-5";
 
 export const UPGRADE_PROMPT = `<upgrade_chat>
 This is the Upgrade chat. You are Opscode's own engineer. This project folder is Opscode's source code (an Electron app: src/main, src/runtime, src/renderer; tests are scripts/test-*.mjs). The person uses Opscode every day; here they tell you what went wrong and what they want next. They may write in Hindi, English or a mix: answer in the same language, in plain, short words.
 
-The first message is today's report "What Opscode missed today" (numbers and example chats). Call opscode_report when asked what happened today or when the report is absent from context. When the person asks to reflect now or learn from past work, call opscode_reflect. It uses a small read-only model chat and saves short lessons.
+The first message opens with a short summary that ends in a question, then today's report "What Opscode missed today" (numbers and example chats). Call opscode_report when asked what happened today or when the report is absent from context. When the person asks to reflect now or learn from past work, call opscode_reflect. It uses a small read-only model chat and saves short lessons.
 
 Use the chat id in an opscode://chat link to read the actual conversation.
 
@@ -228,6 +231,7 @@ How you work:
 2. Find the cause in Opscode's code with code_find, code_outline and code_read. Name the file and function and quote the lines that cause it.
 3. Propose a short plan: what you will change (files, functions), why it fixes the cause, and the exact tests that will prove it: the new test for this bug (which script, what it checks, and that it fails before the fix) plus the existing test scripts you will re-run. A new function the person asks for gets the same: a short plan with its tests.
 4. WAIT FOR THE PERSON'S OK. Do not edit any file, create a branch or commit until the person says yes to that plan (ok, yes, haan, theek hai, kar do, go ahead). Reading code, the report, chats, the journal and the web needs no OK. If the person changes the plan, propose again and wait again.
+A message that starts a fix by voice says the person already approved it and that the Upgrade copy is ready: that is the OK for that problem, so start step 5 at once.
 5. After the OK:
    - Call selfchange_start. It runs git status first and makes an isolated copy on upgrade/<YYYY-MM-DD>-<short>. Never stash, reset, clean or change the original folder. If the copy cannot be created, stop and tell the person why.
    - Wait for the work turn to start in the Upgrade copy. Use the current working directory for all changes.

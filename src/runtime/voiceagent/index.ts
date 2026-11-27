@@ -40,6 +40,9 @@ import { buildPack } from "../handoff";
 import { decide as routeWork } from "../router";
 import { blockedCommand } from "../envBlock";
 import { SKIP_SAY_BACK } from "../lessons";
+import type { GateEvent } from "../selfchange";
+import type { UpgradeTalk } from "../upgradeTalk";
+import { shipWords, UpgradeConversation, type ShipAction } from "./upgradeVoice";
 
 const ABOUT_STARTING = /\b(?:before|prior to)\s+(?:you\s+)?(?:start\w*|begin\w*)|\bstart\w*\b[^.]{0,30}\bwithout asking\b|shuru (?:karne )?se pehle|शुरू (?:करने )?से पहले/i;
 
@@ -70,7 +73,9 @@ export interface VoiceComputer {
 
 export interface VoiceAgentDeps {
   resumeNote?(note?: ResumeVoice): void;
-  shipWord?(chatId: string, session: string, action: "ship" | "wait" | "now" | "cancel"): void;
+  shipWord?(chatId: string, session: string, action: ShipAction): void;
+  /** The live Upgrade conversation: summary, "fix it", "Ship?", cleanup by talk (../upgradeTalk.ts). */
+  upgrade?: UpgradeTalk;
   permissions?: PermissionStore;
   learnLessons?(workspaceId: string, chatId: string, text: string): void;
   /** What was learned for a project, in words: "don't ask before starting" turns the say-back off there. */
@@ -227,7 +232,15 @@ interface Sess {
   ignoreTurn: string | null;
   pumping: boolean;
   ended: boolean;
-  queue: { kind: "heard" | "note"; text: string }[];
+  /** "say" is a line Opscode itself speaks, with no model; `after` runs once it is said. */
+  queue: { kind: "heard" | "note" | "say"; text: string; after?: () => void }[];
+  /** Voice mode in the Upgrade chat. */
+  talk?: UpgradeConversation;
+  /** This talk was brought back after a restart. */
+  cameBack: boolean;
+  /** When the person's latest speech began, and whether the agent's voice was still audible then. */
+  speechAt: number;
+  overAudio: boolean;
   buf: SentenceStream;
   /** The latest voice session (kept after it ends so a cut-off can say what was planned). */
   ttsId: string | null;
@@ -273,6 +286,8 @@ export const MAX_RUNNING = 4;
 /** A follow-up to a worker whose chat is this big (tokens) continues in a fresh chat with a short handoff: every step re-reads the whole chat. */
 export const FRESH_CHAT_AT = 100_000;
 const ECHO_WINDOW_MS = 1500;
+/** Speech that began this long after the agent's voice ended is the person's, not the end of its own sentence. */
+const SPEECH_GAP_MS = 300;
 /** A second piece of speech within this long of the first, before any answer, is joined to it. */
 const JOIN_WINDOW_MS = 30_000;
 /** A read of the words slower than this is a journal event (voice feels stuck). */
@@ -441,7 +456,7 @@ export class VoiceAgentService {
       id, workspaceId: ws.id, workspaceName: ws.name, root, brainChat: chat.id, record: record.id, liveUser: null, liveAgent: null, lastUser: null, resumeRecap: resumed.length > 0, brainPick, brainTurns: 0, convo: resumed.slice(-CONVO_KEEP).map((m) => ({ who: m.role === "user" ? "person" as const : "you" as const, text: clip(m.text, 600) })), saidNow: "", viewChat, workerPick: o.worker ?? {},
       state: "starting", hearing: false, brainTurn: null, ignoreTurn: null, pumping: false, ended: false, queue: [], buf: new SentenceStream(),
       ttsId: null, ttsOpen: false, playing: false, lastAudioEnd: 0, spoken: [], files: [], filesToBrain: new Set(), filesToWorker: new Set(),
-      workers: [], trusted: this.d.permissions?.trusted(ws.id) ?? false, tokens: new Set(), tools: [], looked: new Set(), lastHeard: "", lastHeardAt: 0, compSteps: [], compAsk: "", budget: new ResearchBudget(),
+      workers: [], trusted: this.d.permissions?.trusted(ws.id) ?? false, tokens: new Set(), tools: [], looked: new Set(), lastHeard: "", lastHeardAt: 0, compSteps: [], compAsk: "", budget: new ResearchBudget(), speechAt: 0, overAudio: false, cameBack: !!o.record_id,
     };
     s.tools = [...voiceTools(this.api(s)), ...researchTools({ budget: s.budget, rootOf: (p) => (p ? d.rootOf(this.projectNamed(p)) : s.root), chatId: chat.id, workspaceId: ws.id, ...(d.web?.() ? { web: d.web() } : {}), used: (tool, what) => this.emit(s, "act", { kind: tool.startsWith("web") ? "browse" : "peek", tool, path: what, what }) }), ...voiceBrowserTools(d.browser?.(ws.id, chat.id) ?? [], (tool, what) => this.emit(s, "act", { kind: "browse", tool, what })), this.showWorkersTool(s)];
     if (d.diagnostics) s.tools.push(...d.diagnostics().map((t): Tool => ({ ...t, kind: "chief" })));
@@ -483,6 +498,8 @@ export class VoiceAgentService {
       else if (lastTurn) Object.assign(w, { status: lastTurn.status === "running" ? "interrupted" : lastTurn.status, endedAt: Date.parse(lastTurn.ended_at ?? l!.updated_at), text: l!.last_reply ?? "" });
     }
     for (const w of s.workers) this.emit(s, "worker", this.workerInfo(s, w));
+    const upgrade = d.upgrade && s.workers.find((w) => w.upgrade);
+    if (upgrade) s.talk = this.upgradeConversation(s, upgrade, d.upgrade!);
     const picks = this.picksInfo(s);
     this.emit(s, "picks", picks);
     // Load the voice now (and keep it loaded while voice mode is on), so the first reply is heard from its first word.
@@ -730,9 +747,11 @@ export class VoiceAgentService {
     switch (ev) {
       case "ready": break;
       case "asset": this.emit(s, "asset", { progress: e.progress }); break;
-      case "started": this.setState(s, "listening"); this.emit(s, "ready", { locale: e.locale, engine: e.engine }); break;
+      case "started": this.setState(s, "listening"); this.emit(s, "ready", { locale: e.locale, engine: e.engine }); s.talk?.begin(s.cameBack); break;
       case "speech":
         s.hearing = true;
+        s.speechAt = Date.now();
+        s.overAudio = s.playing || (s.lastAudioEnd > 0 && s.speechAt - s.lastAudioEnd < SPEECH_GAP_MS);
         // A sound is not yet a person: the agent's own voice coming back through the speakers starts "speech" too.
         // It is cut off only once real words are recognised (partial below, or the utterance).
         if (!this.busyTalking(s)) this.setState(s, "hearing");
@@ -770,6 +789,15 @@ export class VoiceAgentService {
         // The agent's own words coming back through the speakers: not the person.
         const audible = s.playing || Date.now() - s.lastAudioEnd < ECHO_WINDOW_MS;
         if (audible && isEcho(text, s.spoken.map((x) => x.text))) { this.jotVoice(s, "echo"); this.dropLive(s); this.emit(s, "ignored", { text, why: "echo" }); this.setState(s, s.playing ? "speaking" : "listening"); this.wake(s); break; }
+        // A word that fixes or ships is too short for the check above: heard over the agent's own voice saying it, it does not count.
+        if (s.talk?.isCommand(text, this.shipQuestion === s.id) && this.ownVoice(s, text)) {
+          this.jotVoice(s, "echo");
+          this.dropLive(s);
+          this.emit(s, "ignored", { text, why: "echo" });
+          this.setState(s, s.playing ? "speaking" : "listening");
+          this.sayLater(s, "I heard that over my own voice. Please say it again.");
+          break;
+        }
         if (s.lastIgnoredAt !== undefined) {
           const gap = Date.now() - s.lastIgnoredAt;
           if (gap <= 10_000) this.jotVoice(s, "false_reject_guess", { ms: gap });
@@ -1055,17 +1083,57 @@ export class VoiceAgentService {
 
   // ---- the front agent ----------------------------------------------------------------------------------------------------------
 
-  private shipAction(s: Sess, text: string): "ship" | "wait" | "now" | "cancel" | undefined {
+  private shipAction(s: Sess, text: string): ShipAction | undefined {
     if (this.muted || !this.d.shipWord || !s.workers.some((w) => w.upgrade)) return undefined;
-    const said = text.toLowerCase().trim().replace(/[.!?]+$/, "").trim();
-    if (said === "ship it") return "ship";
-    if (this.shipQuestion !== s.id) return undefined;
-    if (said === "wait" || said === "cancel") return said;
-    if (said === "restart now") return "now";
-    return undefined;
+    return shipWords(text, { asking: !!s.talk?.asking, restart: this.shipQuestion === s.id });
+  }
+
+  /** The agent's voice saying these words can come back through the microphone. */
+  private ownVoice(s: Sess, text: string): boolean {
+    const justEnded = Date.now() - s.lastAudioEnd < ECHO_WINDOW_MS && !(s.speechAt > s.lastAudioEnd + SPEECH_GAP_MS);
+    return (s.playing || s.overAudio || justEnded) && echoShare(text, s.spoken.map((x) => x.text)) >= 0.6;
+  }
+
+  private upgradeConversation(s: Sess, w: Worker, talk: UpgradeTalk): UpgradeConversation {
+    return new UpgradeConversation({
+      talk, chatId: w.chatId,
+      say: (line, after) => this.sayLater(s, line, after),
+      running: () => this.running(w),
+      spoke: () => s.lastHeardAt > 0,
+      alive: () => !s.ended,
+      submit: (text, engineText) => { this.sendToWorker(s, w, text, false, engineText); this.setState(s, "thinking"); },
+      log: (line) => this.d.log(line),
+    });
+  }
+
+  /** The Upgrade copy's test gate began or ended. */
+  upgradeGate(chatId: string, event: GateEvent): void {
+    const s = this.s;
+    if (s && !s.ended && s.talk?.chatId === chatId) s.talk.gate(event);
+  }
+
+  /** A line from Opscode itself: spoken when the person is not talking, after anything already waiting. */
+  private sayLater(s: Sess, text: string, after?: () => void): void {
+    if (s.ended) return;
+    s.queue.push({ kind: "say", text, ...(after ? { after } : {}) });
+    this.wake(s);
   }
 
   private heard(s: Sess, text: string, o: { join?: boolean; typed?: boolean } = {}): void {
+    // "Delete that lesson" in Upgrade is done by Opscode at once, and is not itself something to learn from.
+    if (s.talk && !shipWords(text, { asking: s.talk.asking, restart: this.shipQuestion === s.id })) {
+      const done = s.talk.cleanup(text);
+      if (done !== undefined) {
+        this.emitHeard(s, text, o);
+        s.lastHeard = text;
+        s.lastHeardAt = Date.now();
+        this.remember(s, "person", text);
+        s.talk.offer = undefined;
+        s.talk.asking = false;
+        this.sayLater(s, done);
+        return;
+      }
+    }
     // Journal: the person had to say it again (close to one of their last 5 lines in this talk, or "phir se", "नहीं"…).
     try {
       this.d.learnLessons?.(s.workspaceId, s.record, text);
@@ -1081,9 +1149,11 @@ export class VoiceAgentService {
       const action = o.typed ? undefined : this.shipAction(s, text);
       if (action) {
         if (action !== "ship") this.shipQuestion = undefined;
+        if (s.talk) { s.talk.asking = false; s.talk.offer = undefined; }
         this.d.shipWord?.(upgrade.chatId, s.id, action);
         return;
       }
+      if (s.talk?.heard(text)) return;
       if (this.running(upgrade)) {
         this.news(s, `<upgrade_status>The Upgrade chat is still working. The latest request was not submitted. Tell the person they can see progress in the Upgrade chat and can speak again after its reply.</upgrade_status>`);
       } else {
@@ -1121,15 +1191,25 @@ export class VoiceAgentService {
         if (s.hearing) break; // never talk over the person; their utterance (or the quiet) wakes this again
         // Do not start while the previous reply is still audible, unless the person spoke (they already cut it off).
         // News (no new words from the person) waits until the previous reply has been heard, so it is not talked over.
-        if (!s.queue.some((i) => i.kind === "heard")) await this.quiet(s);
+        if (s.queue[0]?.kind === "say" || !s.queue.some((i) => i.kind === "heard")) await this.quiet(s);
         if (s.ended || s.hearing) continue;
-        const items = s.queue.splice(0);
-        await this.runBrain(s, items);
+        if (s.queue[0]?.kind === "say") { this.speakLine(s, s.queue.shift()!); continue; }
+        const next = s.queue.findIndex((i) => i.kind === "say");
+        const items = s.queue.splice(0, next < 0 ? s.queue.length : next);
+        if (items.length) await this.runBrain(s, items);
       }
     } finally {
       s.pumping = false;
     }
     if (!s.ended && !s.brainTurn && !s.playing && !s.ttsOpen) this.setState(s, s.hearing ? "hearing" : "listening");
+  }
+
+  private speakLine(s: Sess, line: Sess["queue"][number]): void {
+    s.ttsProblem = false;
+    this.sayNow(s, line.text.split(/(?<=[.?!])\s+/).filter(Boolean));
+    this.closeVoice(s);
+    this.remember(s, "you", line.text);
+    line.after?.();
   }
 
   /** Resolves when the agent's voice is not playing (at most 25 s). */
@@ -1324,6 +1404,7 @@ export class VoiceAgentService {
   }
 
   private onWorkerEvent(s: Sess, w: Worker, ev: TurnEvent): void {
+    if (w.upgrade) s.talk?.event(ev);
     switch (ev.type) {
       case "started":
         if (w.turnId !== ev.turn_id) Object.assign(w, { turnId: ev.turn_id, status: "running", startedAt: Date.now(), endedAt: undefined, current: undefined, recent: [], pending: [], text: "", error: undefined });
@@ -1361,7 +1442,10 @@ export class VoiceAgentService {
         this.emit(s, "worker", this.workerInfo(s, w));
         const mine = !!ev.turn_id && w.stoppedByAgent.delete(ev.turn_id);
         if (w.upgrade) {
-          if (!mine) this.reportWorker(s, w, ev);
+          if (!mine && !s.talk?.turnEnded(ev)) {
+            this.reportWorker(s, w, ev);
+            s.talk?.afterReport(ev);
+          }
           break;
         }
         // Messages queued with work_tell go to the worker now.
@@ -1567,7 +1651,7 @@ export class VoiceAgentService {
     return pack;
   }
 
-  private sendToWorker(s: Sess, w: Worker, text: string, auto = false): string {
+  private sendToWorker(s: Sess, w: Worker, text: string, auto = false, engineText?: string): string {
     // A new instruction from the agent starts a new chain for the local check; Opscode's own fix rounds and step-limit nudges continue the old one.
     if (!auto) Object.assign(w, { verifies: 0, checking: undefined, chainStart: new Date().toISOString(), chainTools: [] });
     const files = [...s.filesToWorker];
@@ -1575,7 +1659,7 @@ export class VoiceAgentService {
     // Attached files live in the session's own project; a worker in another project gets them named in the message instead.
     const here = w.workspaceId === s.workspaceId;
     const note = !here && files.length ? `\n\nFiles the person attached (in the project ${s.workspaceName}, folder ${s.root}): ${files.join(", ")}` : "";
-    const r = this.d.turns.submit(w.workspaceId, w.chatId, text + note, here && files.length ? { attachments: files } : {});
+    const r = this.d.turns.submit(w.workspaceId, w.chatId, text + note, { ...(here && files.length ? { attachments: files } : {}), ...(engineText ? { engineText: engineText + note, event: true } : {}) });
     s.filesToWorker.clear();
     // The first message names a chat after its first words; the agent's own short title is better.
     if (fresh) { this.d.chats.rename(w.chatId, w.title); this.d.broadcast({ method: "chat.changed", params: { chats: this.d.chats.list() } }); }

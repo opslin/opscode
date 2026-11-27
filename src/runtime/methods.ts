@@ -79,6 +79,7 @@ export type { AnyMethod, CallContext } from "./rpc";
 export interface MethodDeps {
   version: string;
   restart?: import("./restartControl").RestartControl;
+  upgradeTalk?: import("./upgradeTalk").UpgradeTalk;
   /** The runtime state folder (the daily report reads the journal, ledgers and chats there). */
   stateDir?: string;
   settings: SettingsStore;
@@ -533,6 +534,7 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
       report: () => upgradeLed.report(true),
       permissionsText: () => deps.permissions?.cleanupText((id) => deps.workspaces.get(id)?.name ?? id) ?? "",
       lessonsText: () => deps.lessons?.todayText() ?? "Learned 0 new lessons today.",
+      ...(deps.upgradeTalk ? { summary: (report, chatId) => deps.upgradeTalk!.summary(report, chatId).text } : {}),
       mode: deps.settings.get().default_mode,
       pick: () => upgradePick(deps.settings.get(), { claudeInstalled: (() => { const c = es.claudePath(); return !!c && existsSync(c); })(), claudeModels: CLAUDE_MODELS, def: { engine: d.default_engine, ...(d.default_model ? { model: d.default_model } : {}), ...(d.default_effort ? { effort: d.default_effort } : {}) } }),
     }).catch((e: unknown) => { throw fail.conflict(e instanceof Error ? e.message : String(e)); });

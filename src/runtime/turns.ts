@@ -285,6 +285,8 @@ export interface TurnDeps {
   devices?: { tools(scope: ToolScope): Tool[]; grants: DeviceGrants; url(): string };
   rootOf(w: Workspace): string;
   selfChange?: SelfChange;
+  /** The reply when a message typed in an Upgrade chat is one Opscode handles itself (lesson / rule cleanup). */
+  localReply?(chatId: string, text: string): string | undefined;
   broadcast(n: RpcNotification): void;
   /** Sees every turn event (the Chief follows its workers this way). */
   observe?(ev: TurnEvent): void;
@@ -483,6 +485,13 @@ export class TurnManager {
       }
     }
     if (this.running.has(chat.id)) throw fail.conflict("a turn is already running in this chat");
+    // "Delete that lesson" typed in the Upgrade chat: Opscode does it itself, with no model.
+    if (opts.fromPerson && !opts.event && chat.upgrade && !opts.attachments?.length) {
+      let done: string | undefined;
+      try { done = this.deps.localReply?.(chat.id, text); }
+      catch (e) { done = `I could not delete it. ${e instanceof Error ? e.message : String(e)}`; }
+      if (done !== undefined) return this.localTurn(chat, text, done, opts.requestId, requestHash);
+    }
     const repo = this.deps.rootOf(workspace); // throws if the folder vanished or was swapped
     const upgrade = chat.upgrade && this.deps.selfChange ? { repo, worktree: this.deps.selfChange.get(repo, chat.id) } : undefined;
     const root = upgrade?.worktree?.path ?? repo;
@@ -635,6 +644,32 @@ export class TurnManager {
     const images = [...new Set([...(opts.images ?? []).filter((x) => x.startsWith(root + "/")), ...attached.filter((a) => a.kind === "image").map((a) => a.abs)])].slice(0, 12);
     setImmediate(() => void this.run({ engine, workspace, chatId: chatIdFinal, root, upgrade, running, turnId, text: engineText, rawText: text, history, reply, images, handoff, ...(permissionNote ? { permissionNote } : {}), event: !!opts.event, ...(limitFrom ? { limitFrom } : {}), ...(opts.routeSteps?.length ? { steps: opts.routeSteps } : {}), ...(advise ? { advise } : {}), ...(routePart?.rule ? { ruleId: routePart.rule.id } : {}) }));
     return { turn_id: turnId, chat_id: chat.id, engine: engine.id };
+  }
+
+  /** A message Opscode answers itself: saved and shown like any reply; no engine, session or task record is touched. */
+  private localTurn(chat: ChatMeta, text: string, reply: string, requestId?: string, requestHash?: string): { turn_id: string; chat_id: string; engine: string } {
+    const turnId = randomUUID();
+    const engine = chat.engine ?? "api";
+    const transcript = this.deps.chats.transcript(chat.id);
+    transcript.push({ role: "user", text, turn_id: turnId, status: "complete", ...(requestId ? { request_id: requestId, request_hash: requestHash } : {}) },
+      { role: "assistant", text: reply, turn_id: turnId, status: "complete", parts: [{ kind: "text", text: reply }] });
+    const keep = this.deps.chats.historyMax(chat.id);
+    if (transcript.length > keep) transcript.splice(0, transcript.length - keep);
+    this.deps.chats.touch(chat.id, text);
+    this.deps.chats.save(chat.id);
+    this.chatsChanged();
+    this.known.set(turnId, chat.id);
+    // After this call's response, so the window knows the turn id before its events.
+    setImmediate(() => {
+      const events: [TurnEventType, Partial<TurnEvent>][] = [["started", { engine }], ["delta", { text: reply }], ["completed", { text: reply }]];
+      events.forEach(([type, extra], seq) => this.deps.broadcast({ method: "turn.event", params: { turn_id: turnId, chat_id: chat.id, workspace_id: chat.workspace_id, seq, type, ...extra } }));
+      const result = { status: "complete", text: reply };
+      this.done.set(turnId, result);
+      if (this.done.size > 200) this.done.delete(this.done.keys().next().value as string);
+      for (const resolve of this.waiters.get(turnId) ?? []) resolve(result);
+      this.waiters.delete(turnId);
+    });
+    return { turn_id: turnId, chat_id: chat.id, engine };
   }
 
   pendingApprovals(chatId: string): { turnId: string; cards: Extract<MessagePart, { kind: "tool" }>[] } | undefined {
@@ -1630,7 +1665,7 @@ export class TurnManager {
       if (prior && (prior.engine !== o.engineId || (prior.model && chat?.model && prior.model !== chat.model))) {
         jot({ kind: "handoff", what: "model_switch", workspace_id: o.workspaceId, chat_id: o.chatId, turn_id: o.turnId, from: `${prior.engine}/${prior.model ?? ""}`, to: `${o.engineId}/${chat?.model ?? ""}` });
       }
-      jot({ kind: "turn", workspace_id: o.workspaceId, chat_id: o.chatId, turn_id: o.turnId, engine: o.engineId, ...(chat?.model ? { model: chat.model } : {}), status, ms: Date.now() - o.startedMs, ...o.timing, ...tokens, ...(route ? { role: route.role, tier: route.tier } : {}), ...(o.reply.error ? { error: o.reply.error } : {}), ...(o.voice ? { voice: true } : {}) });
+      jot({ kind: "turn", workspace_id: o.workspaceId, chat_id: o.chatId, turn_id: o.turnId, engine: o.engineId, ...(chat?.model ? { model: chat.model } : {}), status, ms: Date.now() - o.startedMs, ...o.timing, ...tokens, ...(route ? { role: route.role, tier: route.tier, ...(chat?.auto ? { level: chat.auto.level } : {}), ...(route.reasons[0] ? { reason: route.reasons[0] } : {}) } : {}), ...(o.reply.error ? { error: o.reply.error } : {}), ...(o.voice ? { voice: true } : {}) });
     } catch { /* the journal never breaks a turn */ }
   }
 
