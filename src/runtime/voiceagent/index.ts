@@ -215,6 +215,7 @@ interface Sess {
   ttsId: string | null;
   /** True while that session still takes sentences (the reply is being written). */
   ttsOpen: boolean;
+  ttsProblem?: boolean;
   playing: boolean;
   lastAudioEnd: number;
   spoken: { text: string; at: number }[];
@@ -275,8 +276,19 @@ export function span(ms: number): string {
 export class VoiceAgentService {
   private s: Sess | null = null;
   private readonly tokens = new Map<string, Tool[]>();
+  private readonly unsubscribeTts?: () => void;
 
   constructor(private readonly d: VoiceAgentDeps) {
+    this.unsubscribeTts = d.tts.onProblem?.((problem) => {
+      const s = this.s;
+      if (!s || s.ended || s.ttsId !== problem.session) return;
+      s.ttsProblem = true; s.ttsOpen = false; s.playing = false; s.lastAudioEnd = 0;
+      this.d.voice.vad(s.id, 1);
+      this.emit(s, "stop_audio");
+      this.emit(s, "tts_problem", { code: problem.code, message: problem.message });
+      this.setState(s, s.hearing ? "hearing" : "listening");
+      this.wake(s);
+    });
     // A crash can leave hidden chats behind; they are never listed, so nothing else would remove them.
     for (const id of d.chats.voiceChatIds()) { try { d.turns.deleteChat(id); } catch { /* gone */ } }
   }
@@ -285,7 +297,7 @@ export class VoiceAgentService {
 
   async status(): Promise<{ helper: boolean; available: boolean; mic: string; voice_installed: boolean; speech_installed: boolean; running: string | null }> {
     const v = await this.d.voice.status();
-    return { helper: v.helper, available: v.available, mic: v.mic, voice_installed: this.d.tts.status().installed, speech_installed: v.installed !== false || v.download_bytes === undefined, running: this.s?.id ?? null };
+    return { helper: v.helper, available: v.available, mic: v.mic, voice_installed: this.d.tts.status(this.d.settings().tts_engine).installed, speech_installed: v.installed !== false || v.download_bytes === undefined, running: this.s?.id ?? null };
   }
 
   private emit(s: Sess, ev: string, extra: Record<string, unknown> = {}): void {
@@ -307,7 +319,7 @@ export class VoiceAgentService {
     const v = await d.voice.status();
     if (!v.helper || !v.available) throw new Error(v.error ?? "Voice mode is unavailable in this build.");
     if (v.installed === false && v.download_bytes !== undefined) throw new Error("Download Whisper in Settings → General → Voice before starting Voice Mode.");
-    if (!d.tts.status().installed) throw new Error("The voice is not installed yet. Install it first (Settings → General → Voice).");
+    if (!d.tts.status(d.settings().tts_engine).installed) throw new Error("The voice is not installed yet. Install it first (Settings → General → Voice).");
 
     // What the front agent runs on: the pick from the window, else the saved setting, else the chat default.
     const set = d.settings();
@@ -400,7 +412,7 @@ export class VoiceAgentService {
     const picks = this.picksInfo(s);
     this.emit(s, "picks", picks);
     // Load the voice now (and keep it loaded while voice mode is on), so the first reply is heard from its first word.
-    d.tts.warm(true);
+    d.tts.warm(true, d.settings().tts_engine);
     for (const e of early) this.onHelper(s, e);
     return { session: id, chat_id: viewChat ?? record.id, picks };
   }
@@ -426,6 +438,7 @@ export class VoiceAgentService {
       this.emit(s, "act", { kind: "computer", what: r.say, fast: true });
       this.remember(s, "person", text);
       this.remember(s, "you", r.say);
+      s.ttsProblem = false;
       this.sayNow(s, [r.say]);
       this.closeVoice(s);
       return true;
@@ -569,6 +582,7 @@ export class VoiceAgentService {
   playback(session: string, playing: boolean): void {
     const s = this.s;
     if (!s || s.id !== session || s.ended) return;
+    if (playing && s.ttsProblem) return;
     s.playing = playing;
     this.d.voice.vad(s.id, playing ? BOOST_WHILE_SPEAKING : 1);
     if (playing) { this.setState(s, "speaking"); return; }
@@ -590,7 +604,7 @@ export class VoiceAgentService {
     return { stopped: true };
   }
 
-  close(): void { if (this.s) this.end(this.s, "shutdown"); }
+  close(): void { if (this.s) this.end(this.s, "shutdown"); this.unsubscribeTts?.(); }
 
   private require(session: string): Sess {
     const s = this.s;
@@ -979,7 +993,7 @@ export class VoiceAgentService {
     // A talk continued from an earlier one: the agent starts with a short recap of it.
     if (!recap && s.resumeRecap) { recap = this.recap(s); s.resumeRecap = false; }
     const selected = this.d.settings().tts_locale;
-    const languageGuide = replyGuide(s.heardLanguage, KITTEN_LANGUAGES.includes(selected) ? selected : undefined);
+    const languageGuide = replyGuide(s.heardLanguage, selected === "hinglish" || KITTEN_LANGUAGES.includes(selected) ? selected : undefined);
     const parts: string[] = [this.workerLine(s), `<speech_language>${languageGuide}</speech_language>`, ...(recap ? [recap] : []), ...notes];
     if (s.cutOff) {
       const c = s.cutOff;
@@ -992,6 +1006,7 @@ export class VoiceAgentService {
     if (heard.length) this.remember(s, "person", heard.join(" "));
     s.filesToBrain.clear();
     s.saidNow = "";
+    s.ttsProblem = false;
     s.buf = new SentenceStream();
 
     let turnId: string;
@@ -1056,18 +1071,20 @@ export class VoiceAgentService {
   private sayNow(s: Sess, sentences: string[]): void {
     if (s.ended || !sentences.length) return;
     try {
-      if (!s.ttsId || !s.ttsOpen) {
+      if (!s.ttsProblem && (!s.ttsId || !s.ttsOpen)) {
         const settings = this.d.settings();
-        const r = this.d.tts.speakLive({ voice: settings.voice_tts_voice || settings.tts_voice, language: settings.tts_locale, hint: voiceHint(s.heardLanguage) });
+        const r = this.d.tts.speakLive({ engine: settings.tts_engine, voice: settings.tts_engine === "sarvam" ? settings.sarvam_voice : settings.voice_tts_voice || settings.tts_voice, language: settings.tts_locale, hint: voiceHint(s.heardLanguage) });
         s.ttsId = r.session;
         s.ttsOpen = true;
         this.d.voice.vad(s.id, BOOST_WHILE_SPEAKING);
         this.emit(s, "say_start", { tts: r.session });
       }
-      this.d.tts.feed(s.ttsId, sentences);
+      if (!s.ttsProblem && s.ttsId) this.d.tts.feed(s.ttsId, sentences);
     } catch (e) {
+      s.ttsProblem = true; s.ttsOpen = false; s.playing = false;
+      this.d.voice.vad(s.id, 1);
       this.emit(s, "error", { code: "tts", message: e instanceof Error ? e.message : String(e) });
-      return;
+      this.setState(s, s.hearing ? "hearing" : "listening");
     }
     const now = Date.now();
     for (const t of sentences) s.spoken.push({ text: t, at: now });
@@ -1075,7 +1092,7 @@ export class VoiceAgentService {
     s.saidNow += ` ${sentences.join(" ")}`;
     this.sayLine(s, sentences.join(" "));
     this.emit(s, "say", { text: sentences.join(" ") });
-    this.setState(s, "speaking");
+    if (!s.ttsProblem) this.setState(s, "speaking");
   }
 
   private bargeIn(s: Sess): void {

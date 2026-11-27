@@ -1,3 +1,4 @@
+import { acceptSarvamStatus } from './sarvam.js';
 // Renderer entry. Builds the shell once, then wires state -> views.
 // Talks to main through window.opscode (IPC) and to the runtime over the
 // WebSocket session (RPC).
@@ -514,7 +515,7 @@ function renderPane() {
         state.running.has(meta.id) ? h("span", { class: "spin" }) : icon("mark"), h("span", { class: "pane-title-text" }, meta.title || "New chat"), icon("chevron-down", "icon chip-caret"))
     : h("div", { class: "pane-crumbs" }, icon("folder"), h("span", {}, ws.name), h("span", { class: "crumb-sep" }, "/"), h("span", { class: "pane-crumb-here" }, "New chat"));
   panelBtn = ws ? h("button", { class: "pane-panel-btn no-drag", type: "button", "aria-label": "Side panel", onclick: togglePanel }, icon("panel-right")) : null;
-  paneHeader.replaceChildren(toggle, title, meta?.upgrade ? upgradeTag() : null, h("span", { class: "pane-grow" }), panelBtn);
+  paneHeader.replaceChildren(toggle, title, ...(meta?.upgrade ? [upgradeTag()] : []), h("span", { class: "pane-grow" }), panelBtn);
   syncPanelButton();
 
   hideAllViews();
@@ -575,6 +576,7 @@ window.opscode?.notch?.onOpen((t) => {
 // ---- theme + settings -------------------------------------------------------
 function applySettings(next) {
   state.settings = next;
+  window.dispatchEvent(new CustomEvent("opscode:settings", { detail: next }));
   if (next.theme === "system") document.documentElement.removeAttribute("data-theme");
   else document.documentElement.setAttribute("data-theme", next.theme);
   document.documentElement.dataset.text = next.text_size;
@@ -803,6 +805,7 @@ if (endpoint) {
   client.on("mcp.changed", ({ servers }) => setMcp(servers));
   client.on("mcp.oauth.done", (p) => pluginsPage.signInDone(p));
   client.on("computer.changed", ({ status }) => setComputer(status));
+  client.on("sarvam.event", (p) => acceptSarvamStatus(p.status));
   client.on("tts.event", (p) => window.dispatchEvent(new CustomEvent("opscode:tts", { detail: p })));
   client.on("voice.event", (p) => window.dispatchEvent(new CustomEvent("opscode:voice", { detail: p })));
   client.on("voiceagent.event", (p) => window.dispatchEvent(new CustomEvent("opscode:voiceagent", { detail: p })));

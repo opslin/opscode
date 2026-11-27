@@ -1,3 +1,4 @@
+import { voiceEngine, engineControl, voiceGroups, voiceLanguage, watchSarvam, sarvamStatus, creditNotice } from './sarvam.js';
 // Voice mode in a Normal chat (docs/voice-mode-plan.md). Click the big microphone and the message box dissolves into
 // pixels; what is left is the orb, the account and model chips, + and the project chips. You talk, a front agent answers
 // out loud and briefs the worker (the chat's own engine); files added with + go out with what you say next.
@@ -85,7 +86,7 @@ export function createVoiceMode(o) {
       if (!p && previewing) { clearTimeout(previewEnd); previewEnd = setTimeout(() => { previewing = false; panel?.sync(); }, 500); }
       paint();
     },
-    tone: () => tone(),
+    tone: () => voiceEngine() === "sarvam" ? { speed: 1, pitch: 0 } : tone(),
   });
   const orb = createOrb();
   orb.levelFrom(() => (player.playing && agent !== "hearing" ? player.level() : muted ? 0 : micLevel));
@@ -359,20 +360,32 @@ export function createVoiceMode(o) {
   // The agent can choose a Kitten voice independently of read-aloud.
   let allVoices = [];
   const tone = () => { const s = state.settings ?? {}; return { speed: s.voice_tts_speed ?? 1, pitch: s.voice_tts_pitch ?? 0 }; };
-  const voiceId = () => state.settings?.voice_tts_voice || state.settings?.tts_voice || "auto";
+  const voiceId = () => voiceEngine() === "sarvam" ? state.settings?.sarvam_voice : state.settings?.voice_tts_voice || state.settings?.tts_voice || "auto";
   const voiceOptions = () => {
-    const language = state.settings?.tts_locale;
+    if (voiceEngine() === "sarvam") return allVoices;
+    const language = state.settings?.tts_locale === "hinglish" ? "hi" : state.settings?.tts_locale;
     const chosen = allVoices.find((v) => v.id === voiceId());
     const languages = language && language !== "auto" ? [language] : ["en", "hi", chosen?.language];
     return allVoices.filter((v) => languages.includes(v.language));
   };
-  void call("tts.status").then((st) => { allVoices = st.voices; paintVoiceChip(); }).catch(() => {});
-  const voiceChip = h("button", { class: "cmp-voice-tts", type: "button", "aria-label": "Agent voice", "aria-haspopup": "dialog", "aria-expanded": "false", title: "How the agent sounds: voice, speed and pitch" });
+  let catalogEngine = null;
+  let catalogRequest = 0;
+  async function loadVoices() {
+    const request = ++catalogRequest;
+    try {
+      const st = await call("tts.status");
+      if (request !== catalogRequest || st.engine !== voiceEngine()) return;
+      allVoices = st.voices; catalogEngine = st.engine; paintVoiceChip();
+      if (panel) { panel.close(); openPanel(); }
+    } catch (e) { toast(`Could not load voices: ${e.message}`); }
+  }
+  void loadVoices();
+  const voiceChip = h("button", { class: "cmp-voice-tts pxwave", type: "button", "aria-label": "Agent voice", "aria-haspopup": "dialog", "aria-expanded": "false", title: "How the agent sounds: voice, speed and pitch" });
   function paintVoiceChip() {
     const v = voiceOptions().find((x) => x.id === voiceId());
     const t = tone();
     const tuned = Math.abs(t.speed - 1) > 0.001 || Math.abs(t.pitch) > 0.001;
-    voiceChip.replaceChildren(...[h("span", { class: "vtc-bars", "aria-hidden": "true" }, h("i"), h("i"), h("i"), h("i")), h("span", { class: "cmp-model-name" }, v?.name ?? "Automatic"), tuned ? h("span", { class: "vtc-tuned", title: "Speed or pitch changed" }) : null, icon("chevron-down", "icon chip-caret")].filter(Boolean));
+    voiceChip.replaceChildren(...[h("span", { class: "sv-engine-mark", title: voiceEngine() === "sarvam" ? "Sarvam" : "Local" }, voiceEngine() === "sarvam" ? "S" : "L"), voiceEngine() === "sarvam" && ["bad_key", "no_credits"].includes(sarvamStatus()?.blocked ?? sarvamStatus()?.status) ? h("span", { class: "sv-dot sv-blocked", title: "Sarvam needs attention" }) : null, h("span", { class: "vtc-bars", "aria-hidden": "true" }, h("i"), h("i"), h("i"), h("i")), h("span", { class: "cmp-model-name" }, v ? `${v.name}${v.style ? ` · ${v.style}` : ""}` : "Automatic"), tuned ? h("span", { class: "vtc-tuned", title: "Speed or pitch changed" }) : null, icon("chevron-down", "icon chip-caret")].filter(Boolean));
   }
   let saveTimer = null;
   const pending = {};
@@ -388,7 +401,6 @@ export function createVoiceMode(o) {
     }, 250);
   }
   async function preview(id = voiceId()) {
-    if (!session) return;
     const v = voiceOptions().find((x) => x.id === id) ?? voiceOptions()[0];
     if (!v) return;
     if (agent === "thinking") { flash("Try the voice when it has finished answering."); return; }
@@ -397,7 +409,7 @@ export function createVoiceMode(o) {
     clearTimeout(previewEnd);
     panel?.sync();
     try {
-      const r = await call("tts.speak", { text: PREVIEW[v.language], voice: v.id });
+      const r = await call("tts.speak", { text: PREVIEW[v.language] ?? PREVIEW.en, voice: v.id, engine: voiceEngine(), sample: true });
       player.open(r.session);
     } catch (e) { previewing = false; panel?.sync(); toast(e.message); }
   }
@@ -414,19 +426,41 @@ export function createVoiceMode(o) {
     const pitchOut = h("output", { class: "vtone-val" });
     const speed = h("input", { type: "range", min: "0.8", max: "1.4", step: "0.05", class: "vtone-range", "aria-label": "Speed" });
     const pitch = h("input", { type: "range", min: "-4", max: "4", step: "0.5", class: "vtone-range", "aria-label": "Pitch" });
-    const cards = voiceOptions().map((v) => {
+    let cards = [];
+    const list = h("div", { class: voiceEngine() === "sarvam" ? "sv-voice-list" : "vtone-voices", role: "radiogroup", "aria-label": "Voice" });
+    const search = h("input", { class: "input sv-search", type: "search", placeholder: "Search voices", "aria-label": "Search voices", oninput: () => renderVoices() });
+    function makeCard(v) {
+      if (voiceEngine() === "sarvam") {
+        const b = h("button", { class: "sv-voice-select pxwave", type: "button", role: "radio", dataset: { voice: v.id }, tabIndex: v.id === voiceId() ? 0 : -1, "aria-checked": String(v.id === voiceId()), onclick: () => { saveVoice({ sarvam_voice: v.id }); sync(); } },
+          h("span", { class: "vtone-vname" }, v.name), h("span", { class: "vtone-vnote" }, `${v.style} · ${voiceLanguage(v)}`));
+        cards.push(b);
+        return h("div", { class: "sv-voice-row" }, b, h("button", { class: "sv-play pxwave", type: "button", "aria-label": `Play ${v.name} ${v.style} sample`, onclick: () => void preview(v.id) }, icon("play")));
+      }
       const play = h("span", { class: "vtone-play", "aria-hidden": "true" }, icon("play"));
-      const b = h("button", { class: "vtone-voice", type: "button", role: "radio", dataset: { voice: v.id }, onclick: () => { saveVoice({ voice_tts_voice: v.id }); sync(); void preview(v.id); } },
+      const b = h("button", { class: "vtone-voice pxwave", type: "button", role: "radio", dataset: { voice: v.id }, onclick: () => { saveVoice({ voice_tts_voice: v.id }); sync(); void preview(v.id); } },
         h("span", { class: "vtone-ava", "aria-hidden": "true" }, ...Array.from({ length: 5 }, () => h("i"))),
         h("span", { class: "vtone-vtext" }, h("span", { class: "vtone-vname" }, v.name), h("span", { class: "vtone-vnote" }, displayLanguage.of(v.language))),
         play);
-      return b;
-    });
-    const sampleBtn = h("button", { class: "vtone-sample", type: "button", onclick: () => (previewing ? stopPreview() : void preview()) });
-    const reset = h("button", { class: "vtone-reset", type: "button", onclick: () => { saveVoice({ voice_tts_speed: 1, voice_tts_pitch: 0 }); sync(); } }, "Reset");
+      cards.push(b); return b;
+    }
+    function renderVoices() {
+      cards = [];
+      const query = search.value.trim().toLowerCase();
+      const voices = voiceOptions().filter(v => `${v.name} ${v.style ?? ""} ${voiceLanguage(v)}`.toLowerCase().includes(query));
+      list.replaceChildren(...(voiceEngine() === "sarvam" ? voiceGroups.map(([label, filter], i) => {
+        const group = voices.filter(filter);
+        return h("details", { class: "sv-voice-group", open: i === 0 || !!query }, h("summary", {}, label, h("span", { class: "sv-mono" }, String(group.length))), ...group.map(makeCard));
+      }) : voices.map(makeCard)));
+      if (!voices.length) list.replaceChildren(h("p", { class: "sv-help", role: "status" }, catalogEngine ? "No voices match your search." : "Loading voices…"));
+    }
+    renderVoices();
+    const sampleBtn = h("button", { class: "vtone-sample pxwave", type: "button", onclick: () => (previewing ? stopPreview() : void preview()) });
+    const reset = h("button", { class: "vtone-reset pxwave", type: "button", onclick: () => { saveVoice({ voice_tts_speed: 1, voice_tts_pitch: 0 }); sync(); } }, "Reset");
     const el = h("div", { class: "vtone", role: "dialog", "aria-label": "Agent voice" },
-      h("div", { class: "vtone-head" }, h("span", { class: "vtone-title" }, "Agent voice"), h("span", { class: "vtone-sub" }, "Kitten TTS 2 Mini · local")),
-      h("div", { class: "vtone-voices", role: "radiogroup", "aria-label": "Voice" }, ...cards),
+      h("div", { class: "vtone-head" }, h("span", { class: "vtone-title" }, "Agent voice"), h("span", { class: "vtone-sub" }, voiceEngine() === "sarvam" ? "Bulbul V4 Flash · Sarvam" : "Kitten TTS 2 Mini · local")),
+      engineControl(async () => { stopPreview(); if (catalogEngine !== voiceEngine()) await loadVoices(); }, true),
+      voiceEngine() === "sarvam" ? search : null,
+      list,
       row("Speed", speedOut, speed, "Slower", "Faster"),
       row("Pitch", pitchOut, pitch, "Deeper", "Higher"),
       h("div", { class: "vtone-foot" }, reset, sampleBtn));
@@ -438,7 +472,7 @@ export function createVoiceMode(o) {
       pitch.value = String(t.pitch);
       speedOut.textContent = `${Number(t.speed).toFixed(2)}×`;
       pitchOut.textContent = fmtPitch(Number(t.pitch));
-      for (const c of cards) c.setAttribute("aria-checked", String(c.dataset.voice === id));
+      for (const c of cards) { c.setAttribute("aria-checked", String(c.dataset.voice === id)); c.tabIndex = c.dataset.voice === id ? 0 : -1; }
       el.dataset.previewing = String(previewing);
       sampleBtn.replaceChildren(icon(previewing ? "stop" : "play"), h("span", {}, previewing ? "Stop" : "Play a sample"));
       reset.disabled = !state.settings?.voice_tts_voice && Math.abs(t.speed - 1) < 0.001 && Math.abs(t.pitch) < 0.001;
@@ -459,7 +493,13 @@ export function createVoiceMode(o) {
     place();
     requestAnimationFrame(() => el.classList.add("vtone-open"));
     const onDown = (e) => { if (!el.contains(e.target) && !voiceChip.contains(e.target)) close(); };
-    const onKey = (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); voiceChip.focus(); } };
+    const onKey = (e) => {
+      if (["ArrowDown", "ArrowUp"].includes(e.key) && el.contains(e.target) && e.target.type !== "range") {
+        const visible = cards.filter(c => c.getClientRects().length);
+        if (visible.length) { e.preventDefault(); const at = visible.indexOf(document.activeElement); visible[at < 0 ? (e.key === "ArrowDown" ? 0 : visible.length - 1) : (at + (e.key === "ArrowDown" ? 1 : -1) + visible.length) % visible.length].focus(); }
+      }
+      if (e.key === "Enter" && cards.includes(e.target)) { e.preventDefault(); e.target.click(); }
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); voiceChip.focus(); } };
     function close() {
       if (!panel) return;
       panel = null;
@@ -468,17 +508,43 @@ export function createVoiceMode(o) {
       document.removeEventListener("keydown", onKey, true);
       window.removeEventListener("resize", place);
       el.classList.remove("vtone-open");
-      setTimeout(() => el.remove(), 180);
+      el.remove();
     }
     document.addEventListener("mousedown", onDown, true);
     document.addEventListener("keydown", onKey, true);
     window.addEventListener("resize", place);
     voiceChip.setAttribute("aria-expanded", "true");
     panel = { close, sync };
-    cards.find((c) => c.dataset.voice === voiceId())?.focus();
+    (voiceEngine() === "sarvam" ? search : cards.find((c) => c.dataset.voice === voiceId()))?.focus();
   }
   voiceChip.addEventListener("click", openPanel);
   paintVoiceChip();
+
+  let problem = null;
+  const problemHost = h("div", { class: "sv-composer-problem", hidden: true });
+  o.composerBox.before(problemHost);
+  function setProblem(code) {
+    if (["bad_key", "no_credits"].includes(code) || !["bad_key", "no_credits"].includes(problem)) problem = code;
+    paintProblem();
+  }
+  function paintProblem() {
+    const show = voiceEngine() === "sarvam" && problem;
+    problemHost.hidden = !show;
+    problemHost.replaceChildren(...(show ? [creditNotice(problem)] : []));
+    paintVoiceChip();
+  }
+  watchSarvam(s => {
+    if (["connected", "none", "untested"].includes(s.status)) problem = null;
+    else if (s.blocked) problem = s.blocked;
+    else if (["bad_key", "no_credits", "rate_limited", "offline", "error"].includes(s.status)) problem = s.status;
+    paintProblem();
+  }, o.root);
+  window.addEventListener("opscode:settings", () => {
+    if (!o.root.isConnected) return;
+    paintProblem();
+    if (catalogEngine !== voiceEngine()) void loadVoices();
+    else { paintVoiceChip(); panel?.sync(); }
+  });
 
   // ---- runtime events --------------------------------------------------------------------------------------------------------
   // Events can arrive before the start reply has told us our session id: keep them and replay.
@@ -488,6 +554,7 @@ export function createVoiceMode(o) {
     if (!v) return;
     if (!session) { if (phase === "entering") early.push(v); return; }
     if (v.session !== session) return;
+    if (v.ev === "tts_problem") setProblem(v.code);
     switch (v.ev) {
       case "asset": flash(`Getting the speech model… ${Math.round((v.progress ?? 0) * 100)}%`, v.progress >= 1 ? 1200 : 0); break;
       case "ready": notice.hidden = true; break;
@@ -516,10 +583,12 @@ export function createVoiceMode(o) {
   }
   function onTts(e) {
     const v = e.detail;
-    if (!session || !v) return;
+    if (!v) return;
+    if (v.ev === "error" && v.code) setProblem(v.code);
+    if (!session && !previewing) return;
     if (v.ev === "audio") player.add(v);
     else if (v.ev === "done") player.done(v.session);
-    else if (v.ev === "error" && v.session === player.session) { toast(v.message ?? "The voice stopped."); player.done(v.session); }
+    else if (v.ev === "error" && v.session === player.session) { if (!v.code) toast(v.message ?? "The voice stopped."); player.done(v.session); }
   }
   // A worker's box in the saved chat: the chat leaves a slot where the worker started; the live box goes into it (renderer/workerbox.js).
   const lastWorker = new Map(); // worker chat id -> its latest event
@@ -596,7 +665,10 @@ export function createVoiceMode(o) {
     phase = "entering";
     early.length = 0;
     try {
-      if (!(await ensureSpeechModel()) || !(await ensureVoice())) { phase = "off"; return; }
+      if (voiceEngine() === "sarvam" && (await call("sarvam.status")).status !== "connected") {
+        toast("Test and connect your Sarvam key in Settings → Voice to start Voice Mode."); phase = "off"; return;
+      }
+      if (!(await ensureSpeechModel()) || (voiceEngine() === "local" && !(await ensureVoice()))) { phase = "off"; return; }
     } catch (e) { toast(e.message); phase = "off"; return; }
     o.onActive?.(true);
     const anim = animateIn();

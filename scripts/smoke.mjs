@@ -38,6 +38,29 @@ execFileSync("/usr/bin/tar", ["-cjf", join(ttsDir, "voice.tar.bz2"), "-C", join(
 const ttsBytes = readFileSync(join(ttsDir, "voice.tar.bz2"));
 const ttsServer = createServer((_req, res) => res.writeHead(200, { "content-length": ttsBytes.length }).end(ttsBytes));
 await new Promise((r) => ttsServer.listen(0, "127.0.0.1", r));
+// Sarvam fixture: real REST test + raw PCM stream paths, and a main-process-only response switch.
+let sarvamCode = 200;
+const sarvamRequests = [];
+const tone = Buffer.alloc(4800);
+for (let i = 0; i < tone.length / 2; i++) tone.writeInt16LE(Math.round(Math.sin(i * 2 * Math.PI * 440 / 24000) * 1800), i * 2);
+const sarvamServer = createServer(async (req, res) => {
+  if (req.url === '/_smoke/status') {
+    if (req.method === 'POST') { let text = ''; for await (const chunk of req) text += chunk; sarvamCode = JSON.parse(text).code; }
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ code: sarvamCode, requests: sarvamRequests })); return;
+  }
+  if (!['/text-to-speech', '/text-to-speech/stream'].includes(req.url)) { res.writeHead(404).end(); return; }
+  let text = ''; for await (const chunk of req) text += chunk;
+  const body = JSON.parse(text);
+  sarvamRequests.push({ path: req.url, speaker: body.speaker, text: body.text, codec: body.output_audio_codec });
+  if (sarvamCode !== 200) { res.writeHead(sarvamCode, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'insufficient_quota_error' })); return; }
+  if (req.url.endsWith('/stream')) res.writeHead(200, { 'content-type': 'application/octet-stream' }).end(tone);
+  else res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ audios: [tone.toString('base64')] }));
+});
+await new Promise((resolve, reject) => { sarvamServer.once('error', reject); sarvamServer.listen(0, '127.0.0.1', resolve); });
+const sarvamUrl = `http://127.0.0.1:${sarvamServer.address().port}`;
+const shotDir = process.env.OPSCODE_SHOT_DIR || join(root, 'out', 'smoke-sarvam');
+mkdirSync(shotDir, { recursive: true });
+console.log(`OPSCODE_SMOKE: screenshots -> ${shotDir}`);
 // Accounts (Settings -> Models & keys): the fake claude and codex keep their sign-in in these folders, already signed in.
 const acct = mkdtempSync(join(tmpdir(), "opscode-smoke-acct-"));
 // Antigravity (`agy`) starts signed in, Qoder signed out: stand-ins that speak ACP (scripts/lib/fake-acp.mjs).
@@ -52,7 +75,7 @@ const electron = appArg ? join(appArg, "Contents/MacOS/Opscode") : join(root, "n
 
 const child = spawn(electron, appArg ? [] : ["."], {
   cwd: root,
-  env: { ...process.env, OPSCODE_SMOKE: "1", OPSCODE_SMOKE_PROFILE: profile, OPSCODE_IMPORT_HOME: home, OPSCODE_LIBRARY_SUGGEST_ROOT: appsDir, OPSCODE_CLAUDE_LOGS: fixture.claudeRoot, OPSCODE_CODEX_LOGS: fixture.codexRoot, OPSCODE_CLAUDE_BIN: join(root, "scripts/lib/fake-claude.mjs"), OPSCODE_CODEX_BIN: join(root, "scripts/lib/fake-codex.mjs"), OPSCODE_XCRUN: join(root, "scripts/lib/fake-xcrun.mjs"), OPSCODE_SIM_HELPER: join(root, "scripts/lib/fake-simhelper.mjs"), OPSCODE_FAKE_SIM_STATE: join(profile, "fake-sim.json"), OPSCODE_VOICE_HELPER: join(root, "scripts/lib/fake-voice.mjs"), OPSCODE_TTS_URL: `http://127.0.0.1:${ttsServer.address().port}/voice.tar.bz2`, OPSCODE_TTS_SHA256: createHash("sha256").update(ttsBytes).digest("hex"), OPSCODE_TTS_FILES: "vocab.json,test_wavs/bria.wav,test_wavs/loona.wav", OPSCODE_TTS_WORKER: join(root, "scripts/lib/fake-tts-worker.mjs"), OPSCODE_FAKE_TTS_MAX: "96000", OPSCODE_FAKE_TTS_SCALE: "6", OPSCODE_FAKE_DEFAULT_HOME: join(acct, "claude"), OPSCODE_AGY_BIN: join(root, "scripts/lib/fake-acp.mjs"), OPSCODE_QODER_BIN: join(root, "scripts/lib/fake-acp.mjs"), OPSCODE_FAKE_REAL_HOME: process.env.HOME ?? "", OPSCODE_FAKE_DEFAULT_ACP_HOME: join(acct, "agy"), OPSCODE_FAKE_DEFAULT_QODER_HOME: join(acct, "qoder"), OPSCODE_FAKE_DEFAULT_CODEX_HOME: join(acct, "codex"), OPSCODE_CLAUDE_HOME: join(acct, "shared-claude"), OPSCODE_CODEX_HOME: join(acct, "shared-codex"), OPSCODE_OPEN_BIN: join(root, "scripts/lib/fake-open.mjs"), OPSCODE_FAKE_LOGIN_AUTOCOMPLETE_MS: "2500", OPSCODE_FAKE_LOGIN_EMAIL: "work@claude.example", ...(process.env.OPSCODE_SMOKE_FOCUS === "voice-settings" ? { OPSCODE_VOICE_HELPER: "", OPSCODE_TTS_URL: "", OPSCODE_TTS_WORKER: "" } : {}) },
+  env: { ...process.env, OPSCODE_SARVAM_URL: sarvamUrl, OPSCODE_SHOT_DIR: shotDir, OPSCODE_SMOKE: "1", OPSCODE_SMOKE_PROFILE: profile, OPSCODE_IMPORT_HOME: home, OPSCODE_LIBRARY_SUGGEST_ROOT: appsDir, OPSCODE_CLAUDE_LOGS: fixture.claudeRoot, OPSCODE_CODEX_LOGS: fixture.codexRoot, OPSCODE_CLAUDE_BIN: join(root, "scripts/lib/fake-claude.mjs"), OPSCODE_CODEX_BIN: join(root, "scripts/lib/fake-codex.mjs"), OPSCODE_XCRUN: join(root, "scripts/lib/fake-xcrun.mjs"), OPSCODE_SIM_HELPER: join(root, "scripts/lib/fake-simhelper.mjs"), OPSCODE_FAKE_SIM_STATE: join(profile, "fake-sim.json"), OPSCODE_VOICE_HELPER: join(root, "scripts/lib/fake-voice.mjs"), OPSCODE_TTS_URL: `http://127.0.0.1:${ttsServer.address().port}/voice.tar.bz2`, OPSCODE_TTS_SHA256: createHash("sha256").update(ttsBytes).digest("hex"), OPSCODE_TTS_FILES: "vocab.json,test_wavs/bria.wav,test_wavs/loona.wav", OPSCODE_TTS_WORKER: join(root, "scripts/lib/fake-tts-worker.mjs"), OPSCODE_FAKE_TTS_MAX: "96000", OPSCODE_FAKE_TTS_SCALE: "6", OPSCODE_FAKE_DEFAULT_HOME: join(acct, "claude"), OPSCODE_AGY_BIN: join(root, "scripts/lib/fake-acp.mjs"), OPSCODE_QODER_BIN: join(root, "scripts/lib/fake-acp.mjs"), OPSCODE_FAKE_REAL_HOME: process.env.HOME ?? "", OPSCODE_FAKE_DEFAULT_ACP_HOME: join(acct, "agy"), OPSCODE_FAKE_DEFAULT_QODER_HOME: join(acct, "qoder"), OPSCODE_FAKE_DEFAULT_CODEX_HOME: join(acct, "codex"), OPSCODE_CLAUDE_HOME: join(acct, "shared-claude"), OPSCODE_CODEX_HOME: join(acct, "shared-codex"), OPSCODE_OPEN_BIN: join(root, "scripts/lib/fake-open.mjs"), OPSCODE_FAKE_LOGIN_AUTOCOMPLETE_MS: "2500", OPSCODE_FAKE_LOGIN_EMAIL: "work@claude.example", ...(process.env.OPSCODE_SMOKE_FOCUS === "voice-settings" ? { OPSCODE_VOICE_HELPER: "", OPSCODE_TTS_URL: "", OPSCODE_TTS_WORKER: "" } : {}) },
   stdio: ["ignore", "pipe", "pipe"],
 });
 
@@ -77,5 +100,6 @@ child.on("exit", (code, signal) => {
   rmSync(appsDir, { recursive: true, force: true });
   rmSync(ttsDir, { recursive: true, force: true });
   ttsServer.close();
+  sarvamServer.closeAllConnections(); sarvamServer.close();
   process.exit(code ?? (signal ? 1 : 0));
 });

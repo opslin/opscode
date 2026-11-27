@@ -231,6 +231,142 @@ async function runSmoke(win: BrowserWindow, sup: RuntimeSupervisor): Promise<voi
       writeFileSync(join(shotDir, `${name}.png`), img.toPNG());
     };
 
+    async function sarvamSteps(): Promise<void> {
+      const key = 'smoke-sarvam-private-key-7391';
+      const fixture = process.env.OPSCODE_SARVAM_URL;
+      if (!fixture) throw new Error('Sarvam smoke requires the fake server from scripts/smoke.mjs (OPSCODE_SARVAM_URL missing)');
+      const responseCode = async (code: number): Promise<void> => {
+        const r = await fetch(`${fixture}/_smoke/status`, { method: 'POST', body: JSON.stringify({ code }) });
+        if (!r.ok) throw new Error(`Sarvam fake-server switch failed: ${r.status}`);
+      };
+      const privateDom = async (): Promise<void> => {
+        const leaked = await ev<boolean>(`(() => {
+          const key = ${JSON.stringify(key)};
+          return document.documentElement.outerHTML.includes(key) || [...document.querySelectorAll('input,textarea')].some(el => el.value.includes(key));
+        })()`);
+        if (leaked) throw new Error('Sarvam credential leaked into DOM markup or an input value; only the last four characters may be displayed');
+      };
+      const capture = async (theme: string, name: string): Promise<void> => {
+        if (!shotDir) throw new Error('Sarvam screenshots require OPSCODE_SHOT_DIR (scripts/smoke.mjs sets a default)');
+        await until(`document.documentElement.dataset.theme === ${JSON.stringify(theme)}`, `apply ${theme} theme before the screenshot`);
+        await privateDom();
+        await ev(`(() => {
+          for (const el of document.querySelectorAll('.settings, .vtone, .composer-wrap, .pane-header')) {
+            if (el.checkVisibility() && /null|undefined/i.test(el.innerText)) throw new Error('Visible null/undefined in ' + el.className + ': ' + el.innerText);
+          }
+          for (const card of document.querySelectorAll('.vtone-voice')) {
+            if (card.scrollHeight > card.clientHeight) throw new Error('Clipped Kitten voice card: ' + card.innerText + ' (' + card.scrollHeight + ' > ' + card.clientHeight + ')');
+          }
+          if (document.querySelector('.toast')) throw new Error('Unexpected toast during Sarvam screenshot: ' + document.querySelector('.toast').innerText);
+        })()`);
+        await shot(`${theme}-${name}`);
+        if (!existsSync(join(shotDir, `${theme}-${name}.png`))) throw new Error(`Missing Sarvam screenshot: ${theme}-${name}.png`);
+      };
+      const settings = () => ev(`import('./store.js').then(m => m.nav.openSettings('voice'))`);
+      const closeSettings = () => ev(`import('./store.js').then(m => m.nav.closeSettings())`);
+      const vc = '.chat:not([hidden])';
+      const button = (selector: string, text: string) => ev(`[...document.querySelectorAll(${JSON.stringify(selector)})].find(el => el.textContent.trim() === ${JSON.stringify(text)})?.click()`);
+      const closePanel = async (): Promise<void> => {
+        await ev(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+        await until(`!document.querySelector('.vtone')`, 'close the Agent voice panel with Escape');
+      };
+      // The deliberate runtime kill above interrupts the renderer's startup RPCs.
+      // Let its transient connection-closed toast expire before testing Sarvam;
+      // capture() rejects any new toast instead of hiding a Sarvam failure.
+      await until(`!document.querySelector('.toast')`, 'clear crash-recovery toasts before the Sarvam steps');
+      await c.call('settings.set', { patch: { tts_engine: 'local', voice_brain_engine: 'claude-code', voice_brain_model: 'sonnet', voice_only_me: false } });
+      for (const theme of ['light', 'dark']) {
+        await responseCode(200);
+        await c.call('settings.set', { patch: { theme, tts_engine: 'local' } });
+        await c.call('sarvam.clearKey', {});
+        await c.call('sarvam.setKey', { key });
+        await settings();
+        await until(`document.querySelector('.sv-key')?.value === '•••• 7391' && document.querySelector('.sv-status')?.textContent.includes('Not tested')`, 'show only the saved key hint and Not tested');
+        await until(`document.querySelector('.settings [data-engine=sarvam]')?.disabled`, 'disable Sarvam before a successful connection test');
+        await ev(`document.querySelector('.sv-key-card').scrollIntoView({ block: 'center' })`);
+        await capture(theme, 'settings-voice-untested');
+        // Exercise the real paste handler: the complete credential never becomes the field's value.
+        await ev(`(() => { const input = document.querySelector('.sv-key'); const data = new DataTransfer(); data.setData('text', ${JSON.stringify(key)}); input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true })); })()`);
+        await privateDom();
+        await button('.sv-key-card button', 'Test and connect');
+        await until(`document.querySelector('.sv-status')?.dataset.status === 'connected'`, 'connect Sarvam through the real key card and fake REST endpoint');
+        await ev(`(() => { const input = document.querySelector('.sv-key'); const data = new DataTransfer(); data.setData('text', ${JSON.stringify(key)}); input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true })); })()`);
+        await until(`document.querySelector('.sv-status')?.dataset.status === 'untested' && document.querySelector('.settings [data-engine=sarvam]')?.disabled`, 'drop a previously connected key back to Not tested when edited');
+        await privateDom();
+        await button('.sv-key-card button', 'Test and connect');
+        await until(`document.querySelector('.sv-status')?.dataset.status === 'connected'`, 'reconnect the edited key');
+        await ev(`document.querySelector('.settings [data-engine=sarvam]').click()`);
+        await until(`document.querySelector('select[aria-label="Speaking voice"] option[value="shubh_enhi_companion"]') && document.querySelector('.settings [data-engine=sarvam]')?.getAttribute('aria-checked') === 'true'`, 'show the active Sarvam catalog in Settings');
+        await capture(theme, 'settings-voice-connected');
+        await closeSettings();
+        await ev(`document.querySelector('.sb-new').click()`);
+        await until(`!!document.querySelector('${vc} .vox-launch') && !document.querySelector('${vc} .vox-launch').hidden`, 'offer Voice Mode for the Sarvam chat');
+        await ev(`document.querySelector('${vc} .vox-launch').click()`);
+        await until(`document.querySelector('${vc}')?.dataset.voice === 'on' && !document.querySelector('${vc} .vox')?.hidden`, 'open real Voice Mode with Sarvam', 15000);
+        await ev(`document.querySelector('${vc} .cmp-voice-tts').click()`);
+        await until(`document.querySelector('.vtone-sub')?.textContent === 'Bulbul V4 Flash · Sarvam' && document.querySelectorAll('.sv-voice-group').length === 4`, 'open the real Sarvam Agent voice panel with four language groups');
+        await ev(`(() => { const input = document.querySelector('.sv-search'); input.value = 'Shubh companion'; input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+        await until(`document.querySelector('.sv-voice-group summary')?.textContent.includes('English + Hindi') && !!document.querySelector('.sv-voice-select')`, 'search Shubh companion with all four language group headings visible');
+        await capture(theme, 'agent-voice-panel-sarvam');
+        await ev(`document.querySelector('.sv-search').focus(); document.querySelector('.sv-search').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))`);
+        await until(`document.activeElement?.classList.contains('sv-voice-select')`, 'move from search to a voice using ArrowDown');
+        await ev(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))`);
+        const selected = await ev<string>(`document.activeElement.dataset.voice`);
+        await until(`document.querySelector('.sv-voice-select[aria-checked=true]')?.dataset.voice === ${JSON.stringify(selected)}`, 'select the Sarvam voice');
+        // Flush the debounced preference before changing engines.
+        await pause(400);
+        const saved = await c.call<{ settings: { sarvam_voice: string } }>('settings.get', {});
+        if (saved.settings.sarvam_voice !== selected) throw new Error('Agent voice selection did not save sarvam_voice');
+        if (theme === 'light') {
+          let heardSample = false;
+          c.on<{ ev: string; pcm?: string; rate?: number }>('tts.event', v => { if (v.ev === 'audio' && v.pcm && v.rate === 24000) heardSample = true; });
+          await until(`document.querySelector('${vc} .vox')?.dataset.state === 'listening'`, 'wait for Voice Mode before previewing');
+          await ev(`document.querySelector('.sv-play').click()`);
+          for (const end = Date.now() + 5000; !heardSample && Date.now() < end;) await pause(50);
+          if (!heardSample) throw new Error('Sarvam sample did not emit the fake server PCM tone at 24 kHz');
+          const fixtureState = await (await fetch(`${fixture}/_smoke/status`)).json() as { requests: { path: string; speaker: string; codec: string }[] };
+          if (!fixtureState.requests.some(r => r.path.endsWith('/stream') && r.speaker === selected && r.codec === 'linear16')) throw new Error('Sarvam row sample did not request the selected persona from the real stream endpoint');
+        }
+        await ev(`document.querySelector('.vtone [data-engine=local]').click()`);
+        await until(`document.querySelector('.vtone-sub')?.textContent === 'Kitten TTS 2 Mini · local' && !!document.querySelector('.vtone-voice')`, 'switch to the remembered local catalog');
+        await capture(theme, 'agent-voice-panel-local');
+        await ev(`document.querySelector('.vtone [data-engine=sarvam]').click()`);
+        await until(`document.querySelector('.vtone-sub')?.textContent === 'Bulbul V4 Flash · Sarvam'`, 'switch back to Sarvam');
+        await closePanel();
+        await responseCode(402);
+        await c.call('tts.speak', { engine: 'sarvam', text: `Credits smoke sentence in ${theme} theme.` });
+        await until(`document.querySelector('${vc} .sv-composer-problem')?.textContent.includes('Sarvam credits are finished') && !document.querySelector('${vc} .sv-composer-problem').hidden`, 'show the composer credits signal after a real stream 402');
+        const active = await c.call<{ settings: { tts_engine: string } }>('settings.get', {});
+        if (active.settings.tts_engine !== 'sarvam') throw new Error('A credit failure silently switched away from Sarvam');
+        await capture(theme, 'composer-credits-box');
+        await settings();
+        await until(`document.querySelector('.sv-key-card .sv-signal')?.textContent.includes('No credits left')`, 'show No credits left in the Settings signal box');
+        await ev(`document.querySelector('.sv-key-card').scrollIntoView({ block: 'center' })`);
+        await capture(theme, 'settings-voice-no-credits');
+        await closeSettings();
+        await responseCode(200);
+        await button(`${vc} .sv-composer-problem button`, 'Test again');
+        await until(`document.querySelector('${vc} .sv-composer-problem')?.hidden`, 'clear the composer problem after a successful retest');
+        await ev(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+        await until(`document.querySelector('${vc}')?.dataset.voice !== 'on'`, 'end Voice Mode after the Sarvam screenshots');
+      }
+      await responseCode(401);
+      await c.call('sarvam.test', {});
+      await until(`document.querySelector('${vc} .sv-composer-problem')?.textContent.includes('Your Sarvam key stopped working')`, 'show the bad-key signal without switching engines');
+      await button(`${vc} .sv-composer-problem button`, 'Use local voice');
+      await until(`document.querySelector('${vc} .sv-composer-problem')?.hidden`, 'clear the problem after explicitly choosing local voice');
+      const localChoice = await c.call<{ settings: { tts_engine: string } }>('settings.get', {});
+      if (localChoice.settings.tts_engine !== 'local') throw new Error('Use local voice did not save the local engine');
+      await c.call('settings.set', { patch: { tts_engine: 'local', theme: 'system' } });
+      await c.call('sarvam.clearKey', {});
+      console.log('OPSCODE_SMOKE: Sarvam PASS: real Settings, real Voice Mode panel and composer, both themes, masked DOM, real REST test and 402 stream, no automatic fallback, retest recovery');
+    }
+    if (process.env.OPSCODE_SMOKE_FOCUS === 'sarvam') {
+      await sarvamSteps();
+      await c.call('workspace.remove', { workspace_id: workspace.id }); c.close(); rmSync(project, { recursive: true, force: true });
+      clearTimeout(watchdog); await finish(0, 'PASS Sarvam screenshots'); return;
+    }
+
     // The workspace.changed push makes the new project active; its sidebar row appears.
     await until("!!document.querySelector('.sidebar-item[aria-current=true] .sidebar-label') && document.title.includes('Opscode')", "show the project in the sidebar");
 
@@ -1383,6 +1519,7 @@ async function runSmoke(win: BrowserWindow, sup: RuntimeSupervisor): Promise<voi
     } finally {
       mockApi.close();
     }
+    if (!process.env.OPSCODE_SMOKE_FOCUS) await sarvamSteps();
     await c.call("workspace.remove", { workspace_id: workspace.id });
     c.close();
     rmSync(project, { recursive: true, force: true });

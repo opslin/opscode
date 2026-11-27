@@ -474,7 +474,10 @@ function render() {
   const recent = f.sessions.filter((s) => s.status === "idle").slice(0, Math.max(0, 5 - working.length - finished.length));
   if (needs.length) {
     kids.push(h("div", { class: "sect stagger", style: `--i:${i++}` }, "Needs you"));
-    for (const s of needs) for (const a of s.approvals.slice(0, 2)) kids.push(approvalCard(s, a, i++));
+    for (const s of needs) {
+      if (s.approvals.length) for (const a of s.approvals.slice(0, 2)) kids.push(approvalCard(s, a, i++));
+      else kids.push(row(s, i++));
+    }
   }
   if (working.length) { kids.push(h("div", { class: "sect stagger", style: `--i:${i++}` }, "Working")); for (const s of working) kids.push(row(s, i++)); }
   if (finished.length) {
@@ -525,7 +528,7 @@ function row(s, i) {
   const now = Date.now();
   const time = s.status === "working" && s.started_at ? ago(now - s.started_at) : s.ended_at ? `${ago(now - s.ended_at)} ago` : "";
   const acts = [];
-  acts.push(h("button", { class: "ibtn", type: "button", title: "Reply from here", html: ICON.reply, onclick: (e) => { e.stopPropagation(); if (!guarded(e)) return; replyTo = s.chat_id; renderComposer(); ta.focus(); } }));
+  if (s.engine !== "sarvam") acts.push(h("button", { class: "ibtn", type: "button", title: "Reply from here", html: ICON.reply, onclick: (e) => { e.stopPropagation(); if (!guarded(e)) return; replyTo = s.chat_id; renderComposer(); ta.focus(); } }));
   if (s.status === "working" && s.turn_id) acts.push(h("button", { class: "ibtn", type: "button", title: "Stop", html: ICON.stop, onclick: (e) => { e.stopPropagation(); if (guarded(e)) bridge.act({ type: "stop", turn_id: s.turn_id }); } }));
   if (s.unseen) acts.push(h("button", { class: "ibtn", type: "button", title: "Dismiss", html: ICON.x, onclick: (e) => { e.stopPropagation(); if (guarded(e)) bridge.act({ type: "seen", chat_id: s.chat_id }); } }));
   const side = h("div", { class: "side" }, h("span", { class: "tm", "data-start": s.status === "working" ? s.started_at ?? "" : "" }, time), h("div", { class: "acts" }, ...acts));

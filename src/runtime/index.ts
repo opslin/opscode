@@ -62,6 +62,7 @@ import { ImageGen, imageTool } from "./imagegen";
 import { AutoSwitch } from "./autoswitch";
 import { VoiceService } from "./voice";
 import { TtsService } from "./tts";
+import { SarvamService } from "./tts/sarvam";
 import { VoiceAgentService } from "./voiceagent";
 import { initJournal, jot } from "./journal";
 
@@ -114,7 +115,7 @@ process.on("uncaughtExceptionMonitor", (err, origin) => {
 async function main(): Promise<void> {
   const boot = await readBootstrap();
   initJournal(boot.stateDir, log);
-  const settings = new SettingsStore(boot.stateDir); // creates the 0700 state dir
+  const settings: SettingsStore = new SettingsStore(boot.stateDir, () => sarvam.status().status === "connected"); // creates the 0700 state dir
   const workspaces = new WorkspaceStore(boot.stateDir);
   const providers = new ProviderStore(boot.stateDir);
   const memory = new MemoryStore(boot.stateDir);
@@ -123,8 +124,9 @@ async function main(): Promise<void> {
   const ledger = new LedgerStore(boot.stateDir, log);
   // Local voice input: Whisper Large-v3 Turbo Q5.
   const voice = new VoiceService((n) => broadcastRef(n), log, boot.stateDir);
-  // Read aloud: Kitten TTS in a worker process, started on first use (src/runtime/tts).
-  const tts = new TtsService(boot.stateDir, (n) => broadcastRef(n), log);
+  // Both speaking engines share the same sentence sessions and audio events.
+  const sarvam = new SarvamService(boot.stateDir, (n) => broadcastRef(n), () => settings.get().sarvam_voice);
+  const tts = new TtsService(boot.stateDir, (n) => broadcastRef(n), log, sarvam, () => settings.get());
   try { const gone = ledger.sweep(new Set(chats.list().map((c) => c.id))); if (gone) log(`ledger: removed ${gone} of deleted chats`); } catch (e) { log(`ledger sweep failed: ${String(e)}`); }
   const plugins = new PluginStore(boot.stateDir);
   const computer = { store: new ComputerStore(boot.stateDir), driver: makeDriver() };
@@ -468,7 +470,7 @@ async function main(): Promise<void> {
       cm.startTicker(Number(process.env.OPSCODE_CHIEF_TICK_MS) || undefined);
       hub.onHttp(CHIEF_MCP_PATH, chiefMcpHandler((token) => cm.toolsFor(token) ?? voiceAgent?.toolsFor(token), boot.appVersion));
       hub.onSessionClosed((sessionId) => t.sessionClosed(sessionId));
-      return buildMethods({ stateDir: boot.stateDir, brain: { compile: (root) => compileBrain(root, { tasteFile: join(boot.stateDir, "taste.md") }), tasteGet: () => { try { return readFileSync(join(boot.stateDir, "taste.md"), "utf8"); } catch { return ""; } }, tasteSet: (text) => writeFileSync(join(boot.stateDir, "taste.md"), text, { mode: 0o600 }) }, branches: branchRules, version: boot.appVersion, settings, workspaces, terminals: t, turns, providers, memory, chats, plugins, skillset, agents: agentSet, actions: new ActionStore(boot.stateDir), engines: { store: engines, codex: codexEngine, acp: acpEngines, refresher: engineRefresher, limits, accounts }, imageGen, usage, library, leads, automations: () => automations as AutomationRunner, chief: () => chief as ChiefManager, mcp, computer, hands: { hands, replays, ready: handsReady, askAccess, known: (ok: boolean) => { axKnown = { ok, at: Date.now() }; }, steps: chatSteps, act: (p: Record<string, unknown>) => broadcastAct(p) }, voice, tts, voiceAgent: () => voiceAgent as VoiceAgentService, devices: () => devicesRef as DeviceBridge, ios: () => simsRef, broadcast: hub.broadcast });
+      return buildMethods({ stateDir: boot.stateDir, brain: { compile: (root) => compileBrain(root, { tasteFile: join(boot.stateDir, "taste.md") }), tasteGet: () => { try { return readFileSync(join(boot.stateDir, "taste.md"), "utf8"); } catch { return ""; } }, tasteSet: (text) => writeFileSync(join(boot.stateDir, "taste.md"), text, { mode: 0o600 }) }, branches: branchRules, version: boot.appVersion, settings, workspaces, terminals: t, turns, providers, memory, chats, plugins, skillset, agents: agentSet, actions: new ActionStore(boot.stateDir), engines: { store: engines, codex: codexEngine, acp: acpEngines, refresher: engineRefresher, limits, accounts }, imageGen, usage, library, leads, automations: () => automations as AutomationRunner, chief: () => chief as ChiefManager, mcp, computer, hands: { hands, replays, ready: handsReady, askAccess, known: (ok: boolean) => { axKnown = { ok, at: Date.now() }; }, steps: chatSteps, act: (p: Record<string, unknown>) => broadcastAct(p) }, voice, tts, sarvam, voiceAgent: () => voiceAgent as VoiceAgentService, devices: () => devicesRef as DeviceBridge, ios: () => simsRef, broadcast: hub.broadcast });
     },
     log,
   );

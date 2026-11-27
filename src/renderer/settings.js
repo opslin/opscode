@@ -1,3 +1,4 @@
+import { engineControl, sarvamKeyCard, voiceGroups, voiceEngine } from './sarvam.js';
 // Settings page: left nav (in the sidebar) + one section at a time.
 // Sections: General, Appearance, Models & keys, Memory, MCP servers, Keyboard.
 
@@ -12,6 +13,7 @@ import { engineMark, modelName, openModelPicker } from "./modelpicker.js";
 
 export const SECTIONS = [
   { id: "general", label: "General", icon: "sliders", keywords: "name awake sleep app version runtime voice microphone dictation speech language" },
+  { id: "voice", label: "Voice", icon: "sliders", keywords: "sarvam speaking microphone language key credits" },
   { id: "devices", label: "Devices", icon: "monitor", keywords: "android phone pair qr code internet relay connection disconnect" },
   { id: "appearance", label: "Appearance", icon: "sun", keywords: "theme light dark text size density font" },
   { id: "models", label: "Models & keys", icon: "chat", keywords: "api key provider anthropic openai model base url gateway openrouter ollama secret" },
@@ -701,7 +703,7 @@ function devices() {
   ];
 }
 
-const BUILDERS = { general, devices, appearance, models, memory, mcp, skills, agents, plugins, computer, import: importPage, keyboard };
+const BUILDERS = { voice: () => [header("Voice", "Local listening and your choice of speaking voice."), group("Voice", ...voiceRows(state.settings))], general, devices, appearance, models, memory, mcp, skills, agents, plugins, computer, import: importPage, keyboard };
 
 // ---- page -----------------------------------------------------------------------------------
 let host = null;
@@ -898,30 +900,36 @@ function voiceRows(s) {
     input.replaceChildren(...languageOptions(r.speech, current, "English + Hindi (auto)"));
   }).catch(() => {});
 
-  const outputLanguage = s.tts_locale ?? "auto";
+  const outputLanguage = s.tts_locale ?? "en";
   const output = h("select", { class: "input select", "aria-label": "Spoken reply language", onchange: (e) => void patch({ tts_locale: e.target.value }) },
-    ...languageOptions(["en", "hi"], outputLanguage, "Same as I speak"));
-  const voice = h("select", { class: "input select", "aria-label": "Speaking voice", onchange: (e) => void patch({ tts_voice: e.target.value }) },
-    h("option", { value: "auto" }, "Automatic"));
+    ...[["en", "English (recommended)"], ["hinglish", "Hinglish"], ["hi", "Hindi"], ["auto", "Same as I speak"]].map(([id, label]) => h("option", { value: id, selected: id === outputLanguage }, label)));
+  const voice = h("select", { class: "input select", "aria-label": "Speaking voice", onchange: (e) => void patch({ [voiceEngine() === "sarvam" ? "sarvam_voice" : "tts_voice"]: e.target.value }) }, h("option", {}, "Loading voices…"));
+  const loadVoices = async () => {
+    try {
+      const st = await state.client.call("tts.status", {});
+      const remote = st.engine === "sarvam";
+      const selected = remote ? state.settings.sarvam_voice : state.settings.tts_voice;
+      voice.replaceChildren(...(remote ? [] : [h("option", { value: "auto", selected: selected === "auto" }, "Automatic")]),
+        ...(remote ? voiceGroups : st.languages.map(lang => [voiceLanguageName(lang), v => v.language === lang])).map(([label, filter]) => h("optgroup", { label },
+          ...st.voices.filter(filter).map(v => h("option", { value: v.id, selected: v.id === selected }, `${v.name}${v.style ? ` · ${v.style}` : ""}`)))));
+    } catch { voice.replaceChildren(h("option", {}, "Could not load voices")); }
+  };
+  void loadVoices();
   const speed = h("select", { class: "input select", "aria-label": "Read-aloud speed", onchange: (e) => void patch({ tts_speed: Number(e.target.value) }) },
     ...[1, 1.25, 1.5, 1.75].map((v) => h("option", { value: String(v), selected: v === (s.tts_speed ?? 1) }, `${v}×`)));
-  void state.client.call("tts.status", {}).then((st) => {
-    output.replaceChildren(...languageOptions(st.languages, outputLanguage, "Same as I speak"));
-    const languages = outputLanguage === "auto" ? st.languages : [outputLanguage];
-    voice.append(...languages.map((language) => h("optgroup", { label: voiceLanguageName(language) },
-      ...st.voices.filter((v) => v.language === language).map((v) => h("option", { value: v.id, selected: v.id === s.tts_voice }, v.name)))));
-  }).catch(() => {});
 
   return [
+    row("Speaking voice", h("span", {}, "Local: Kitten TTS 2 Mini · on this Mac, free. Sarvam: Bulbul V4 Flash · ", h("span", { class: "sv-mono" }, "₹2"), " per ", h("span", { class: "sv-mono" }, "1,000"), " characters."), engineControl(loadVoices)),
+    sarvamKeyCard(),
+    ...(voiceEngine() === "local" ? [modelControl("tts", "Kitten TTS 2 Mini")] : []),
+    row("Spoken reply language", "English keeps software words in English. Hinglish speaks Hindi but keeps every software word in English.", output),
+    row("Voice", voiceEngine() === "sarvam" ? "Used by Voice Mode. This is the same voice as the picker in the Voice Mode chat box." : "Default voice for each language. The Agent voice picker can set a separate voice for Voice Mode.", voice),
+    row("Read-aloud speed", "Playback speed for chat replies.", speed),
     modelControl("voice", "Whisper Large-v3 Turbo Q5"),
     row("Listen in other apps", "Voice Mode pauses the microphone while another app is in front, so what you say to someone else or to another tool is not taken as a request. Turn this on to keep listening.", toggle(s.voice_background === true, (on) => patch({ voice_background: on }), "Listen in other apps")),
     row("Only my voice", "Voice Mode ignores the TV, people nearby and other voices. It compares each sentence with a voiceprint you record once; the voiceprint stays on this computer.", toggle(s.voice_only_me !== false, (on) => patch({ voice_only_me: on }), "Only my voice")),
     voicePrintControl(),
     row("How strict", "Relaxed lets more through (use it if your own voice is being ignored). Strict ignores anything that is not clearly you.", segmented(s.voice_strictness ?? "normal", [["loose", "Relaxed"], ["normal", "Normal"], ["strict", "Strict"]], (v) => patch({ voice_strictness: v }), "How strict")),
     row("Microphone language", "Used for dictation, voice notes, and Voice Mode. English + Hindi (auto) understands English, Hindi and the two mixed. Picking one language listens for that language only.", input),
-    modelControl("tts", "Kitten TTS 2 Mini"),
-    row("Spoken reply language", "Voice Mode answers in this language. Same as I speak: Hindi gets Hindi, English gets English, a mix gets a mix.", output),
-    row("Speaking voice", "Default voice for each language. The Agent voice picker can set a separate voice for Voice Mode.", voice),
-    row("Read-aloud speed", "Playback speed for chat replies.", speed),
   ];
 }

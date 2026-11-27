@@ -357,7 +357,10 @@ export interface Settings {
   voice_only_me: boolean;
   /** How sure a voice must be to count as yours. */
   voice_strictness: "loose" | "normal" | "strict";
-  /** Kitten speech output language and voice. Auto follows the language of the reply. */
+  /** Voice Mode speaking engine and its Sarvam voice. Local read-aloud callers keep their own voice. */
+  tts_engine: "local" | "sarvam";
+  sarvam_voice: string;
+  /** Speech output language. Auto follows the reply; hinglish uses Hindi with English software terms. */
   tts_locale: string;
   tts_voice: string;
   tts_speed: number;
@@ -394,7 +397,9 @@ export const DEFAULT_SETTINGS: Settings = {
   voice_background: false,
   voice_only_me: true,
   voice_strictness: "normal",
-  tts_locale: "auto",
+  tts_engine: "local",
+  sarvam_voice: "shubh_enhi_companion",
+  tts_locale: "en",
   tts_voice: "auto",
   tts_speed: 1,
   voice_brain_engine: "",

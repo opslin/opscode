@@ -1,10 +1,14 @@
 import { tarProgram } from "../voice/models";
 import { fork, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { createWriteStream, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { createWriteStream, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import { join } from "node:path";
+import { DEFAULT_SETTINGS, type Settings } from "../../shared/protocol";
+import { SarvamError, type SarvamCode, type SarvamService } from "./sarvam";
+import { SARVAM_VOICES, type SarvamVoice } from "./sarvamVoices";
+import { readJson, writeJsonAtomic } from "../jsonFile";
 import type { RpcNotification } from "../../shared/protocol";
 import { downloadModels } from "../voice/download";
 import { LOCAL_VOICE_ERROR, localVoiceAvailable } from "../voice/localRuntime";
@@ -24,7 +28,7 @@ const LOOKAHEAD = 3; // sentences generated ahead of the one being played
 const hostOk = (h: string): boolean => h === "github.com" || h.endsWith(".githubusercontent.com");
 
 export interface TtsStatus {
-  engine: "Kitten TTS 2 Mini";
+  engine: TtsEngine;
   available: boolean;
   error?: string;
   install_error: string;
@@ -33,12 +37,15 @@ export interface TtsStatus {
   installing: { phase: string; progress: number; bytes: number; total: number } | null;
   download_bytes: number;
   disk_bytes: number;
-  voices: typeof VOICES;
+  voices: typeof VOICES | SarvamVoice[];
   loaded: boolean;
   license: string;
 }
 
-interface Session { id: string; sentences: string[]; voice: string; language: string; hint?: string; steps: number; next: number; played: number; inflight: boolean; stopped: boolean; done: boolean; /** More sentences may still be added (a reply that is being written). */ live?: boolean }
+export type TtsEngine = "local" | "sarvam";
+interface SpeakOptions { voice?: string; language?: string; hint?: string; steps?: number; engine?: TtsEngine; sample?: boolean }
+interface TtsProblem { session: string; code: SarvamCode; message: string }
+interface Session { engine: TtsEngine; pace: number; pitch: number; abort?: AbortController; sampleFile?: string; sampleChunks?: Buffer[]; cached?: Buffer[]; id: string; sentences: string[]; voice: string; language: string; hint?: string; steps: number; next: number; played: number; inflight: boolean; stopped: boolean; done: boolean; /** More sentences may still be added (a reply that is being written). */ live?: boolean }
 
 export class TtsService {
   private readonly root: string;
@@ -50,8 +57,9 @@ export class TtsService {
   private idle: NodeJS.Timeout | undefined;
   private session: Session | null = null;
   private installing: TtsStatus["installing"] = null;
+  private readonly problemListeners = new Set<(problem: TtsProblem) => void>();
 
-  constructor(stateDir: string, private readonly broadcast: (n: RpcNotification) => void, private readonly log: (line: string) => void) {
+  constructor(stateDir: string, private readonly broadcast: (n: RpcNotification) => void, private readonly log: (line: string) => void, private readonly sarvam?: SarvamService, private readonly settings: () => Settings = () => DEFAULT_SETTINGS) {
     this.root = join(stateDir, "tts");
     const url = process.env.OPSCODE_TTS_URL;
     this.spec = url
@@ -61,7 +69,8 @@ export class TtsService {
 
   private get dir(): string { return join(this.root, this.spec.test ? FIXTURE_FOLDER : FOLDER); }
 
-  private installed(): boolean {
+  installed(engine: TtsEngine = this.settings().tts_engine): boolean {
+    if (engine === "sarvam") return this.sarvam?.status().status === "connected";
     try {
       for (const [f, size] of Object.entries(this.spec.files)) {
         const s = statSync(join(this.dir, f));
@@ -71,23 +80,32 @@ export class TtsService {
     } catch { return false; }
   }
 
-  status(): TtsStatus {
-    const available = this.spec.test || localVoiceAvailable();
-    return { engine: "Kitten TTS 2 Mini", available, ...(available ? {} : { error: LOCAL_VOICE_ERROR }),
-      installed: this.installed(), installing: this.installing, install_error: this.installError,
-      download_bytes: this.spec.bytes, disk_bytes: this.spec.bytes, voices: VOICES, languages: KITTEN_LANGUAGES,
+  status(engine: TtsEngine = this.settings().tts_engine): TtsStatus {
+    const remote = engine === "sarvam";
+    const available = remote || this.spec.test || localVoiceAvailable();
+    return { engine, available, ...(available ? {} : { error: LOCAL_VOICE_ERROR }),
+      installed: this.installed(engine), installing: this.installing, install_error: this.installError,
+      download_bytes: this.spec.bytes, disk_bytes: this.spec.bytes, voices: remote ? SARVAM_VOICES : VOICES, languages: remote ? [...new Set(SARVAM_VOICES.map((v) => v.language))] : KITTEN_LANGUAGES,
       loaded: this.workerReady, license: LICENSE_NOTE };
   }
 
   private emit(params: Record<string, unknown>): void {
     this.broadcast({ method: "tts.event", params });
+    if (params.ev === "error" && typeof params.code === "string") {
+      for (const listener of this.problemListeners) listener(params as unknown as TtsProblem);
+    }
+  }
+
+  onProblem(listener: (problem: TtsProblem) => void): () => void {
+    this.problemListeners.add(listener);
+    return () => { this.problemListeners.delete(listener); };
   }
 
   // ---- install -------------------------------------------------------------------------------------------------------
 
   /** Downloads and unpacks the voice. Only called when the person said yes; progress arrives as tts.event install. */
   install(): { started: boolean } {
-    if (this.installing || this.installed()) return { started: false };
+    if (this.installing || this.installed("local")) return { started: false };
     if (!this.spec.test && !localVoiceAvailable()) throw new Error(LOCAL_VOICE_ERROR);
     this.installError = "";
     this.installing = { phase: "download", progress: 0, bytes: 0, total: this.spec.bytes };
@@ -207,7 +225,7 @@ export class TtsService {
     this.installError = "";
     this.stop();
     this.killWorker();
-    const freed = this.installed()
+    const freed = this.installed("local")
       ? Object.keys(this.spec.files).reduce((total, file) => total + statSync(join(this.dir, file)).size, 0)
       : 0;
     rmSync(this.dir, { recursive: true, force: true });
@@ -223,8 +241,8 @@ export class TtsService {
    * Loads the voice now, before the first sentence (voice mode starts it as soon as the person opens it, so the agent's
    * first words are not lost to the model loading). hold=true keeps it loaded until release().
    */
-  warm(hold = false): void {
-    if (!this.installed()) return;
+  warm(hold = false, engine: TtsEngine = this.settings().tts_engine): void {
+    if (engine === "sarvam" || !this.installed("local")) return;
     if (hold) this.held++;
     this.touch();
     this.ensureWorker().catch((e) => this.log(`tts: warm-up failed: ${e instanceof Error ? e.message : String(e)}`));
@@ -280,7 +298,7 @@ export class TtsService {
         jot({ kind: "crash", where: "helper", message: `speech (TTS) helper exited (code ${code}${signal ? `, ${signal}` : ""})` });
         this.worker = null; this.ready = null; this.workerReady = false;
         const s = this.session;
-        if (s && !s.stopped) { s.stopped = true; this.emit({ session: s.id, ev: "error", message: "The voice stopped unexpectedly." }); }
+        if (s && s.engine === "local" && !s.stopped) { s.stopped = true; this.emit({ session: s.id, ev: "error", message: "The voice stopped unexpectedly." }); }
       });
     });
     this.ready.catch(() => {});
@@ -300,7 +318,7 @@ export class TtsService {
       s.next = i + 1;
       if (s.next >= s.sentences.length) {
         if (s.live) { this.touch(); return; } // waits for the next sentence (feed) or the end (finish)
-        s.done = true; this.emit({ session: s.id, ev: "done" }); this.touch(); return;
+        s.done = true; this.saveSample(s); this.emit({ session: s.id, ev: "done" }); this.touch(); return;
       }
       this.pump();
     } else if (m.t === "error") {
@@ -311,41 +329,45 @@ export class TtsService {
 
   // ---- speaking -------------------------------------------------------------------------------------------------------------
 
-  private voiceOptions(o: { voice?: string; language?: string; hint?: string }): Pick<Session, "voice" | "language" | "hint"> {
+  private voiceOptions(o: SpeakOptions): Pick<Session, "engine" | "voice" | "language" | "hint" | "pace" | "pitch"> {
+    const settings = this.settings();
+    const engine = o.engine ?? "local";
+    if (engine === "sarvam") {
+      const voice = o.voice ?? settings.sarvam_voice;
+      if (!SARVAM_VOICES.some((v) => v.id === voice)) throw new Error("Choose a supported Sarvam voice.");
+      const locale = o.language ?? settings.tts_locale;
+      const language = locale === "hi" || locale === "hinglish" || (locale === "auto" && (o.hint === "hi" || o.hint === "mix")) ? "hi-IN" : "en-IN";
+      return { engine, voice, language, hint: o.hint, pace: Math.max(0.5, Math.min(2, settings.voice_tts_speed)), pitch: Math.max(-0.5, Math.min(0.5, settings.voice_tts_pitch / 8)) };
+    }
     const voices = this.spec.test ? FIXTURE_VOICES : VOICES;
     const chosen = voices.find((v) => v.id === o.voice);
-    return { voice: chosen?.id ?? (this.spec.test ? voices[0].id : ""), language: o.language ?? chosen?.language ?? "auto", hint: o.hint };
+    return { engine, pace: 1, pitch: 0, voice: chosen?.id ?? (this.spec.test ? voices[0].id : ""), language: o.language === "hinglish" ? "hi" : o.language ?? chosen?.language ?? "auto", hint: o.hint };
   }
 
   /** Reads a reply aloud: the person's markdown in, sentences out as audio events. */
-  speak(o: { text: string; voice?: string; language?: string; hint?: string; steps?: number }): { session: string; sentences: number } {
-    if (!this.installed()) throw new Error("The voice is not installed yet.");
+  speak(o: SpeakOptions & { text: string }): { session: string; sentences: number } {
+    if ((o.engine ?? "local") === "local" && !this.installed("local")) throw new Error("The voice is not installed yet.");
     const sentences = speakableSentences(o.text);
     if (!sentences.length) throw new Error("There is nothing to read aloud in this reply.");
     this.stop();
     const s: Session = { id: randomUUID(), sentences, ...this.voiceOptions(o), steps: o.steps ?? 5, next: 0, played: 0, inflight: false, stopped: false, done: false };
     this.session = s;
+    if (o.sample && s.engine === "sarvam") this.sample(s);
     this.emit({ session: s.id, ev: "started", n: sentences.length });
     this.touch();
-    this.ensureWorker().then(() => this.pump()).catch((e) => {
-      s.stopped = true;
-      this.emit({ session: s.id, ev: "error", message: e instanceof Error ? e.message : String(e) });
-    });
+    this.startSession(s);
     return { session: s.id, sentences: sentences.length };
   }
 
   /** Starts a reply that is still being written: sentences arrive with feed(), the end with finish(). */
-  speakLive(o: { voice?: string; language?: string; hint?: string; steps?: number } = {}): { session: string } {
-    if (!this.installed()) throw new Error("The voice is not installed yet.");
+  speakLive(o: SpeakOptions = {}): { session: string } {
+    if ((o.engine ?? "local") === "local" && !this.installed("local")) throw new Error("The voice is not installed yet.");
     this.stop();
     const s: Session = { id: randomUUID(), sentences: [], ...this.voiceOptions(o), steps: o.steps ?? 5, next: 0, played: 0, inflight: false, stopped: false, done: false, live: true };
     this.session = s;
     this.emit({ session: s.id, ev: "started", n: 0, live: true });
     this.touch();
-    this.ensureWorker().then(() => this.pump()).catch((e) => {
-      s.stopped = true;
-      this.emit({ session: s.id, ev: "error", message: e instanceof Error ? e.message : String(e) });
-    });
+    this.startSession(s);
     return { session: s.id };
   }
 
@@ -375,15 +397,80 @@ export class TtsService {
     const s = this.session;
     if (!s || s.id !== session || s.stopped || !s.live) return;
     s.live = false;
-    if (s.next >= s.sentences.length && !s.inflight && !s.done) { s.done = true; this.emit({ session: s.id, ev: "done" }); this.touch(); }
+    if (s.next >= s.sentences.length && !s.inflight && !s.done && !(s.engine === "sarvam" && this.sarvam?.problem())) { s.done = true; this.saveSample(s); this.emit({ session: s.id, ev: "done" }); this.touch(); }
   }
 
   private pump(): void {
     const s = this.session;
-    if (!s || s.stopped || s.inflight || s.next >= s.sentences.length || s.next - s.played > LOOKAHEAD || !this.workerReady || !this.worker?.connected) return;
+    if (!s || s.stopped || s.inflight || s.next >= s.sentences.length || s.next - s.played > LOOKAHEAD) return;
+    if (s.engine === "sarvam") { void this.pumpSarvam(s); return; }
+    if (!this.workerReady || !this.worker?.connected) return;
     s.inflight = true;
     this.touch();
     this.worker.send({ t: "speak", id: `${s.id}:${s.next}`, text: s.sentences[s.next], voice: s.voice, language: s.language, hint: s.hint, steps: s.steps });
+  }
+
+  private startSession(s: Session): void {
+    if (s.engine === "local") {
+      this.ensureWorker().then(() => this.pump()).catch((e) => {
+        if (this.session !== s || s.stopped) return;
+        s.stopped = true;
+        this.emit({ session: s.id, ev: "error", message: e instanceof Error ? e.message : String(e) });
+      });
+      return;
+    }
+    // Defer the error until the caller has saved the session id, just like a worker response.
+    queueMicrotask(() => {
+      if (this.session !== s || s.stopped) return;
+      const problem = this.sarvam?.problem() ?? (!this.sarvam ? new SarvamError("error") : undefined);
+      if (problem) this.failSarvam(s, problem);
+      else this.pump();
+    });
+  }
+
+  private failSarvam(s: Session, error: SarvamError): void {
+    if (this.session !== s || s.stopped) return;
+    s.stopped = true; s.inflight = false; s.abort?.abort();
+    this.emit({ session: s.id, ev: "error", code: error.code, message: error.message });
+    this.touch();
+  }
+
+  private async pumpSarvam(s: Session): Promise<void> {
+    s.inflight = true;
+    const i = s.next, at = Date.now();
+    const abort = new AbortController(); s.abort = abort;
+    try {
+      const pcm = s.cached?.[i] ?? await this.sarvam!.stream(s.sentences[i], { voice: s.voice, language: s.language, pace: s.pace, pitch: s.pitch }, abort.signal);
+      if (this.session !== s || s.stopped) return;
+      s.sampleChunks?.push(pcm);
+      // Share ordering, look-ahead and completion with the local worker path.
+      this.onWorker({ t: "audio", id: `${s.id}:${i}`, pcm, rate: 24000, ms: Date.now() - at });
+    } catch (e) {
+      if (this.session === s && !s.stopped) this.failSarvam(s, e instanceof SarvamError ? e : new SarvamError("error"));
+    }
+  }
+
+  private sample(s: Session): void {
+    const dir = join(this.root, "sarvam-samples");
+    s.sampleFile = join(dir, `${s.voice}-${s.pace}-${s.pitch}.pcm`);
+    s.sampleChunks = [];
+    try {
+      const meta = readJson(`${s.sampleFile}.json`) as { sentences: string[]; sizes: number[]; language: string } | undefined;
+      if (!meta || meta.language !== s.language || JSON.stringify(meta.sentences) !== JSON.stringify(s.sentences) || !Array.isArray(meta.sizes)) return;
+      const pcm = readFileSync(s.sampleFile);
+      if (meta.sizes.length !== s.sentences.length || meta.sizes.some((n) => !Number.isInteger(n) || n < 0 || n % 2) || meta.sizes.reduce((a, b) => a + b, 0) !== pcm.length) return;
+      let offset = 0;
+      s.cached = meta.sizes.map((n) => { const chunk = pcm.subarray(offset, offset + n); offset += n; return chunk; });
+    } catch { /* A missing or incomplete cache is made again. */ }
+  }
+
+  private saveSample(s: Session): void {
+    if (!s.sampleFile || !s.sampleChunks || s.cached) return;
+    try {
+      mkdirSync(join(this.root, "sarvam-samples"), { recursive: true, mode: 0o700 });
+      writeFileSync(s.sampleFile, Buffer.concat(s.sampleChunks), { mode: 0o600 });
+      writeJsonAtomic(`${s.sampleFile}.json`, { sentences: s.sentences, language: s.language, sizes: s.sampleChunks.map((b) => b.length) });
+    } catch { /* Speech still works when the cache cannot be saved. */ }
   }
 
   /** The window started playing sentence `played`: generation may run further ahead. */
@@ -401,7 +488,8 @@ export class TtsService {
     this.session = null;
     if (!s.stopped) {
       s.stopped = true;
-      if (s.inflight) { try { this.worker?.send({ t: "cancel", id: `${s.id}:${s.next}` }); } catch { /* gone */ } }
+      s.abort?.abort();
+      if (s.engine === "local" && s.inflight) { try { this.worker?.send({ t: "cancel", id: `${s.id}:${s.next}` }); } catch { /* gone */ } }
       this.emit({ session: s.id, ev: "stopped" });
     }
     return { stopped: true };

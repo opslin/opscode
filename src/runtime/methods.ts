@@ -108,6 +108,7 @@ export interface MethodDeps {
   devices(): import("./devices/bridge").DeviceBridge;
   voice: import("./voice").VoiceService;
   tts: import("./tts").TtsService;
+  sarvam: import("./tts/sarvam").SarvamService;
   voiceAgent(): import("./voiceagent").VoiceAgentService;
   ios(): import("./devices/ios").IosSimulators | undefined;
   broadcast(notification: RpcNotification): void;
@@ -173,6 +174,7 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
   def(
     "settings.set",
     method(true, object({ patch: settingsPatch }), (p) => {
+      if (p.patch.tts_engine === "sarvam" && deps.sarvam.status().status !== "connected") throw fail.conflict("Test and connect your Sarvam key first.");
       const settings = deps.settings.update(p.patch);
       deps.broadcast({ method: "settings.changed", params: { settings } });
       return { settings };
@@ -448,7 +450,13 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
   def("voiceagent.attach", method(true, object({ session: id, paths: list(str({ min: 1, max: 4096 }), 50) }), (p) => { try { deps.voiceAgent().attach(p.session, p.paths); } catch (e) { throw fail.conflict(e instanceof Error ? e.message : String(e)); } return { ok: true }; }));
   def("voiceagent.say", method(true, object({ session: id, text: str({ min: 1, max: 4000 }) }), (p) => { try { deps.voiceAgent().say(p.session, p.text); } catch (e) { throw fail.conflict(e instanceof Error ? e.message : String(e)); } return { ok: true }; }));
   def("voiceagent.stop", method(true, object({ session: id }), (p) => deps.voiceAgent().stop(p.session)));
-  // Read aloud with Kitten on this computer. Audio and install progress come as `tts.event`.
+  def("sarvam.status", method(true, object({}), () => deps.sarvam.status()));
+  def("sarvam.setKey", method(true, object({ key: str({ min: 1, max: 200 }) }), (p) => {
+    try { return deps.sarvam.setKey(p.key); } catch { throw fail.invalid("Enter a Sarvam key of 1 to 200 characters, with no NUL."); }
+  }));
+  def("sarvam.clearKey", method(true, object({}), () => deps.sarvam.clearKey()));
+  def("sarvam.test", method(true, object({}), () => deps.sarvam.test()));
+  // Read aloud with the chosen engine. Audio and install progress come as `tts.event`.
   def("tts.status", method(true, object({}), () => deps.tts.status()));
   def("tts.install", method(true, object({}), () => {
     try { return deps.tts.install(); } catch (e) { throw fail.conflict(e instanceof Error ? e.message : String(e)); }
@@ -458,8 +466,9 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
   }));
   def(
     "tts.speak",
-    method(true, object({ text: str({ max: 200_000 }), voice: optional(str({ min: 1, max: 40 })) }), (p) => {
-      try { return deps.tts.speak({ text: p.text, voice: p.voice ?? deps.settings.get().tts_voice, language: p.voice ? undefined : deps.settings.get().tts_locale }); } catch (e) { throw fail.conflict(e instanceof Error ? e.message : String(e)); }
+    method(true, object({ text: str({ max: 200_000 }), voice: optional(str({ min: 1, max: 80 })), engine: optional(oneOf("local", "sarvam")), sample: optional(bool) }), (p) => {
+      const settings = deps.settings.get();
+      try { return deps.tts.speak({ text: p.text, engine: p.engine, sample: p.sample, voice: p.voice ?? (p.engine === "sarvam" ? settings.sarvam_voice : settings.tts_voice), language: p.engine === "sarvam" || !p.voice ? settings.tts_locale : undefined }); } catch (e) { throw fail.conflict(e instanceof Error ? e.message : String(e)); }
     }),
   );
   def("tts.progress", method(true, object({ session: id, played: int(0, 100000) }), (p) => { deps.tts.progress(p.session, p.played); return { ok: true }; }));

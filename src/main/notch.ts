@@ -259,7 +259,15 @@ export class Notch {
             // One log line per step (what, where, whether it worked and why not): the way to see what really happened on this Mac.
             this.o.log(`computer: ${String(a.source ?? "?")} ${String(a.phase ?? "?")}${a.phase === "end" ? (a.ok === false ? " FAILED" : " ok") : ""} app=${String(a.app ?? "-")}${a.summary ? ` step="${String(a.summary).slice(0, 100)}"` : ""}${a.error ? ` error="${String(a.error).slice(0, 200)}"` : ""}`);
           });
+          let sarvamEngine = false;
+          let sarvamCode = "none";
+          const voiceProblem = (code: string): void => { sarvamCode = code; this.model.sarvam(code, sarvamEngine); this.push(); };
+          c.on<{ status: { status: string } }>("sarvam.event", v => voiceProblem(v.status.status));
+          c.on<{ settings: { tts_engine: string } }>("settings.changed", v => { sarvamEngine = v.settings.tts_engine === "sarvam"; this.model.sarvam(sarvamCode, sarvamEngine); this.push(); });
+          const [voiceSettings, sarvam] = await Promise.all([c.call<{ settings: { tts_engine: string } }>("settings.get", {}), c.call<{ status: string }>("sarvam.status", {})]);
+          sarvamEngine = voiceSettings.settings.tts_engine === "sarvam"; voiceProblem(sarvam.status);
           c.on<Record<string, unknown>>("voiceagent.event", (v) => {
+            if (v.ev === "tts_problem" && typeof v.code === "string") voiceProblem(v.code);
             this.mobileWorkspace?.voiceEvent("agent", v);
             // "Show my workers" from voice mode (the notch's or the window's).
             if (v.ev === "show_workers") { this.overlay?.setFeed(this.model.snapshot()); this.overlay?.workers(v.on !== false); }
@@ -269,7 +277,7 @@ export class Notch {
             if (v.ev === "picks") this.picks = { brain: v.brain as ModelPick, worker: v.worker as ModelPick };
             this.toTalk({ kind: "agent", ...v });
           });
-          c.on<Record<string, unknown>>("tts.event", (v) => { this.mobileWorkspace?.voiceEvent("tts", v); if (this.talkSession) this.toTalk({ kind: "tts", ...v }); });
+          c.on<Record<string, unknown>>("tts.event", (v) => { this.mobileWorkspace?.voiceEvent("tts", v); if (v.ev === "error" && typeof v.code === "string") voiceProblem(v.code); if (this.talkSession) this.toTalk({ kind: "tts", ...v }); });
           const [{ workspaces }, { chats, running }] = await Promise.all([
             c.call<{ workspaces: Workspace[] }>("workspace.list"),
             c.call<{ chats: ChatMeta[]; running: string[] }>("chat.list"),

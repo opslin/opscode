@@ -21,6 +21,8 @@ export function spokenKind(text: string): Spoken {
 
 /** The reply-language line for the agent. `fixed` is a language the person pinned in settings. */
 export function replyGuide(kind: Spoken | undefined, fixed?: string): string {
+  if (fixed === "en") return "Reply in plain, simple English even when the person spoke Hindi or a mix. Say software terms, file names, commands and product names in English exactly as written; never translate them into Hindi.";
+  if (fixed === "hinglish") return "Reply in Hindi written in Devanagari, but write every software term, file name, command, product name and number-with-unit in English letters, exactly as an Indian software engineer speaks.";
   if (fixed) {
     const name = new Intl.DisplayNames(["en"], { type: "language" }).of(fixed) ?? fixed;
     return `Reply in ${name}, using its native script.`;
@@ -32,8 +34,8 @@ export function replyGuide(kind: Spoken | undefined, fixed?: string): string {
 }
 
 /** The speaking language to prefer for a reply (the voice engine only knows whole languages). */
-export function voiceHint(kind: Spoken | undefined): string | undefined {
-  return kind === "hi" || kind === "mix" ? "hi" : kind === "en" ? "en" : undefined;
+export function voiceHint(kind: Spoken | "hinglish" | undefined): string | undefined {
+  return kind === "hi" || kind === "mix" || kind === "hinglish" ? "hi" : kind === "en" ? "en" : undefined;
 }
 
 const DEV = "ऀ-ॿ";
