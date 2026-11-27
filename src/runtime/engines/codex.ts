@@ -213,6 +213,7 @@ export class CodexEngine implements Engine {
           const tu = p.tokenUsage as { total?: Record<string, number>; last?: Record<string, number>; modelContextWindow?: number } | undefined;
           // Codex reports running totals for the whole thread, and a chat's Codex usage is that thread's.
           const t = tu?.total ?? {};
+          if (tu?.last) host.contextUsed?.(tu.last.totalTokens ?? 0);
           host.setEngineState({ usage: { input_tokens: Math.max(0, (t.inputTokens ?? 0) - (t.cachedInputTokens ?? 0)), output_tokens: t.outputTokens ?? 0, cached_tokens: t.cachedInputTokens ?? 0, ...(tu?.last ? { context_tokens: tu.last.totalTokens ?? 0 } : {}), ...(tu?.modelContextWindow ? { context_window: tu.modelContextWindow } : {}), reported_at: new Date().toISOString(), cache_tokens: tu?.last?.cachedInputTokens ?? 0, ...(host.chat.model ? { model: host.chat.model } : {}) } });
         } else if (method === "turn/completed") {
           const turn = p.turn as { status?: string; error?: { message?: string } | null } | undefined;
@@ -247,6 +248,7 @@ export class CodexEngine implements Engine {
             profile: "codex", input: { ...p, cwd: p.cwd ?? item?.cwd } };
           const verdict = decideForHost(host, request);
           const answer = (allow: boolean): { decision: string } => ({ decision: legacy ? (allow ? "approved" : "denied") : (allow ? "accept" : "decline") });
+          if (input.signal.aborted) return answer(false); // the turn was ended: nothing more runs
           if (shell && guarded(host, cmd, verdict !== "deny" && !hardFloor(request, host.root))) {
             if (!cards.has(id)) { cards.add(id); host.toolStart({ call_id: id, tool: "run_command", summary, detail: cmd }, false); }
             const b = await guardBranch(host, id, cmd);

@@ -1,0 +1,16 @@
+[package]
+name = "opscode-ctx"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Code search, outline and file listing for Opscode (JSON in, JSON out)."
+
+# Standard library only: the build machine has no network and no crate cache.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "unwind"

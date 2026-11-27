@@ -165,5 +165,8 @@ export function buildPack(l: LedgerView, chatId: string, p: HandoffPlan, o: { gi
   return text;
 }
 
+/** The first words of the note on a turn Opscode ended at its context budget (the voice agent carries such a worker on). */
+export const BUDGET_STOPPED = "Opscode paused here to keep this chat cheap";
+
 /** Rough token count (about 4 characters per token). */
 export const tokensOf = (s: string): number => Math.ceil(s.length / 4);

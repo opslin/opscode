@@ -260,6 +260,14 @@ export class ChatStore {
     return { ...c };
   }
 
+  /** A turn passed its context budget: the next message on that engine starts a fresh session (undefined: done). */
+  setFreshNext(id: string, fresh: ChatMeta["fresh_next"]): void {
+    const c = this.get(id);
+    if (!c || (!fresh && !c.fresh_next)) return;
+    if (fresh) c.fresh_next = fresh; else delete c.fresh_next;
+    this.saveMeta();
+  }
+
   /** Persist delivery separately from the visible transcript and the engine session. */
   setLessonsGiven(id: string, ids: string[]): void {
     const c = this.get(id);

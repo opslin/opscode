@@ -204,6 +204,15 @@ export class ClaudeCodeEngine implements Engine {
       bgTimer.unref();
     };
     let usage = { ...(chat.usage ?? { input_tokens: 0, output_tokens: 0, cached_tokens: 0 }) };
+    // Each request's own usage (by message id): what a turn cost when it is ended before Claude Code reports a total.
+    const heard = new Map<string, Record<string, number>>();
+    // A request that used a server tool (the advisor, web search) reports the sum of several passes: the context is what the
+    // last pass of the chat's own model held, not the sum.
+    const lastPass = (u: Record<string, number>): Record<string, number> | undefined => {
+      const passes = (u as unknown as { iterations?: unknown }).iterations;
+      return Array.isArray(passes) ? (passes as (Record<string, number> & { type?: string })[]).filter((x) => x?.type === undefined || (x.type as unknown) === "message").at(-1) : undefined;
+    };
+    const contextOf = (u: Record<string, number>): number => { const x = lastPass(u) ?? u; return (x.input_tokens ?? 0) + (x.cache_read_input_tokens ?? 0) + (x.cache_creation_input_tokens ?? 0) + (x.output_tokens ?? 0); };
 
     const turnSignal = input.signal;
     const cancelPermissions = (): void => { for (const request of pending.values()) request.cancel(); };
@@ -240,7 +249,12 @@ export class ClaudeCodeEngine implements Engine {
           emit(d.text);
         }
       } else if (m.type === "assistant") {
-        const msg = m.message as { content?: Record<string, unknown>[] } | undefined;
+        const msg = m.message as { id?: string; usage?: Record<string, number>; content?: Record<string, unknown>[] } | undefined;
+        // The context of this request, before its tool calls are looked at (a helper's context is its own).
+        if (msg?.usage && !m.parent_tool_use_id) {
+          heard.set(String(msg.id ?? heard.size), msg.usage);
+          host.contextUsed?.(contextOf(msg.usage));
+        }
         for (const b of msg?.content ?? []) {
           if (b.type === "text" && !streamed && !m.parent_tool_use_id && typeof b.text === "string") emit(b.text);
           if (b.type === "tool_use" && typeof b.id === "string") inputs.set(b.id, { name: String(b.name), input: (b.input ?? {}) as Record<string, unknown> });
@@ -289,6 +303,9 @@ export class ClaudeCodeEngine implements Engine {
           } else {
             send({ type: "control_response", response: { subtype: "success", request_id: rid, response: { behavior: "allow", updatedInput: { ...input, answers } } } });
           }
+        } else if (req?.subtype === "can_use_tool" && turnSignal.aborted) {
+          // The turn was ended: a request still in the queue runs nothing.
+          send({ type: "control_response", response: { subtype: "success", request_id: rid, response: { behavior: "deny", message: "The turn has ended." } } });
         } else if (req?.subtype === "can_use_tool") {
           const id = typeof req.tool_use_id === "string" ? req.tool_use_id : `perm-${String(rid)}`;
           const tool = String(req.tool_name);
@@ -354,9 +371,8 @@ export class ClaudeCodeEngine implements Engine {
           cached_tokens: usage.cached_tokens + (u.cache_read_input_tokens ?? 0),
           cache_write: (usage.cache_write ?? 0) + (u.cache_creation_input_tokens ?? 0),
         };
-        const iters = Array.isArray((u as unknown as { iterations?: unknown[] }).iterations) ? ((u as unknown as { iterations: Record<string, number>[] }).iterations) : [];
-        const last = iters.at(-1);
-        if (last) usage.context_tokens = (last.input_tokens ?? 0) + (last.cache_read_input_tokens ?? 0) + (last.cache_creation_input_tokens ?? 0) + (last.output_tokens ?? 0);
+        const last = lastPass(u);
+        if (last) usage.context_tokens = contextOf(last);
         // modelUsage: { "<model id>": { contextWindow, ... } } names the model that answered and its window.
         const mu = m.modelUsage && typeof m.modelUsage === "object" ? Object.entries(m.modelUsage as Record<string, Record<string, unknown>>) : [];
         const main = mu.sort((a, b) => Number(b[1]?.outputTokens ?? 0) - Number(a[1]?.outputTokens ?? 0))[0];
@@ -429,6 +445,14 @@ export class ClaudeCodeEngine implements Engine {
         if (bgTimer) clearTimeout(bgTimer);
         void chain.then(() => {
           input.signal.removeEventListener("abort", onAbort);
+          if (input.signal.aborted && !result && heard.size) {
+            // Ended before the total came: count what the requests reported (output is only partly known).
+            const sum = (key: string): number => [...heard.values()].reduce((n, u) => n + (u[key] ?? 0), 0);
+            const last = [...heard.values()].at(-1)!;
+            const final = lastPass(last) ?? last;
+            usage = { ...usage, input_tokens: usage.input_tokens + sum("input_tokens") + sum("cache_creation_input_tokens"), output_tokens: usage.output_tokens + sum("output_tokens"), cached_tokens: usage.cached_tokens + sum("cache_read_input_tokens"), cache_write: (usage.cache_write ?? 0) + sum("cache_creation_input_tokens"), context_tokens: contextOf(last), cache_tokens: (final.cache_read_input_tokens ?? 0) + (final.cache_creation_input_tokens ?? 0), reported_at: new Date().toISOString() };
+            host.setEngineState({ usage });
+          }
           if (input.signal.aborted) return resolve();
           if (permissionError || CLOSED_PERMISSION.test(result?.text ?? "")) return reject(new Error(retryPermission));
           if (result?.is_error) return reject(new Error(result.text || "Claude Code reported an error"));

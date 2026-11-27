@@ -14,7 +14,8 @@ export type JournalKind =
   | "crash"         // runtime fatal, window error, helper exit
   | "upgrade"       // self-upgrade lifecycle (parts 4 and 5)
   | "handoff"       // a model switch: the brief, the new worker's questions and the answers; advice to a stuck worker
-  | "skill_used";   // a turn used a skill, and whether its proof check passed
+  | "skill_used"    // a turn used a skill, and whether its proof check passed
+  | "search";       // a code search: how big the files it showed are, against what was sent
 
 export interface JournalBase {
   /** ISO time. */
@@ -50,7 +51,7 @@ export interface CrashEvent extends JournalBase { kind: "crash"; where: "runtime
 export interface UpgradeEvent extends JournalBase { kind: "upgrade"; what: "built" | "tested" | "cleaned" | "shipped" | "healthy" | "rolled_back" | "failed"; version?: string; detail?: string; ok?: boolean }
 
 export interface HandoffEvent extends JournalBase {
-  kind: "handoff"; what: "model_switch" | "brief" | "question" | "answer" | "skipped" | "plan_stop" | "advice";
+  kind: "handoff"; what: "model_switch" | "brief" | "question" | "answer" | "skipped" | "plan_stop" | "advice" | "budget_stop";
   from?: string; to?: string; tokens?: number;
   /** For an answer: quoted from the record, looked up by the second model, or not in the record. */
   how?: "quoted" | "escalated" | "not_found";
@@ -67,7 +68,10 @@ export interface LessonEvent extends JournalBase { kind: "lesson"; what: "learne
 /** passed: the turn's proof check had no red item. Left out when the turn was not checked. */
 export interface SkillUsedEvent extends JournalBase { kind: "skill_used"; skill: string; passed?: boolean }
 
-export type JournalEvent = SkillUsedEvent | LessonEvent | ApprovalEvent | TurnEvent | ProofEvent | CommandEvent | RepeatEvent | RecallEvent | VoiceEvent | WorkerEvent | CrashEvent | UpgradeEvent | HandoffEvent;
+export type JournalEvent = SearchEvent | SkillUsedEvent | LessonEvent | ApprovalEvent | TurnEvent | ProofEvent | CommandEvent | RepeatEvent | RecallEvent | VoiceEvent | WorkerEvent | CrashEvent | UpgradeEvent | HandoffEvent;
+
+/** bytes: the size of the files the answer showed; out: the size of the answer. native: the Rust helper did it. */
+export interface SearchEvent extends JournalBase { kind: "search"; files: number; bytes: number; out: number; native?: boolean }
 
 /** Text fields are clipped to this many characters before writing (no whole messages, no secrets). */
 export const JOURNAL_TEXT_MAX = 300;

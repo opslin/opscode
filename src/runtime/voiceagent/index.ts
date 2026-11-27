@@ -19,6 +19,7 @@ import { hindiAnswer, hindiTrust, replyGuide, spokenKind, voiceHint, type Spoken
 import { SentenceStream } from "../tts/speakable";
 import type { TtsService } from "../tts";
 import type { ChiefBrain, TurnManager } from "../turns";
+import { BUDGET_STOPPED } from "../handoff";
 import type { VoiceService } from "../voice";
 import { joinPieces } from "../voice/endpoint";
 import { countWords, echoShare, isEcho } from "./echo";
@@ -1376,6 +1377,15 @@ export class VoiceAgentService {
           this.jotWorker(s, "auto_continue", w, `step limit, continue ${w.continues}`);
           const more = "You stopped at your step limit. Carry on with the same task from where you stopped. Do not repeat reading you already did. Work in small pieces and finish each before reading more.";
           setImmediate(() => { try { this.sendToWorker(s, w, more, true); } catch (e) { this.d.log(`voice: continue failed: ${e instanceof Error ? e.message : String(e)}`); } });
+          break;
+        }
+        // Opscode paused the turn at its context limit: the work is not finished. Carry on (the next turn starts fresh), unless
+        // Opscode's own continue got there first.
+        if (ev.type === "completed" && w.text.slice(-600).includes(`_(${BUDGET_STOPPED}`) && w.continues < 4) {
+          w.continues++;
+          this.jotWorker(s, "auto_continue", w, `context limit, continue ${w.continues}`);
+          const more = "Opscode paused your last turn to keep the chat small. This is a fresh session with a hand-off: carry on with the same task from where it stopped. Check the real files first, and do not redo work that is done.";
+          setImmediate(() => setImmediate(() => { if (s.ended || this.running(w)) return; try { this.sendToWorker(s, w, more, true); } catch (e) { this.d.log(`voice: continue failed: ${e instanceof Error ? e.message : String(e)}`); } }));
           break;
         }
         // Proof before done: Opscode checks locally (no model) and sends the worker back by itself when the work is not proven.

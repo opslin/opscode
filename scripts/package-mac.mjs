@@ -103,6 +103,11 @@ for (const arch of ["darwin-arm64", "darwin-x64"]) {
   if (existsSync(h)) chmodSync(h, 0o755);
 }
 
+// Code search helper (native/opscode-ctx): it comes with dist/native in the copy above, and the runtime runs it from there.
+const ctxHelper = join(resources, "dist/native/opscode-ctx");
+if (existsSync(ctxHelper)) chmodSync(ctxHelper, 0o755);
+else console.warn("   opscode-ctx is not in this build (is Rust installed?): code search uses the slower built-in search");
+
 // Computer use: the hands helper goes beside the app's own program, so macOS treats it as part of Opscode and applies the
 // person's Accessibility permission for Opscode to it (a helper left in Resources would need a permission of its own).
 const handsSrc = join(root, "dist/native/opscode-hands");

@@ -26,7 +26,7 @@ import { countsAsFailure, pathsOf, unwrapCommand, WRITE_TOOLS, type LedgerStore,
 import { taskGrantAsked, type PermissionRequest, type PermissionStore, type PermissionWorkspace } from "./permissions";
 import { riskOf, toolRisk } from "./engines/safety";
 import { answerQuestions, formatAnswers, parseQuestions, questionsAsk } from "./handoffTalk";
-import { buildPack, gitSummary, planHandoff, recentMessages, tokensOf, type HandoffPlan } from "./handoff";
+import { buildPack, gitSummary, planHandoff, recentMessages, tokensOf, type HandoffPlan, BUDGET_STOPPED } from "./handoff";
 import { isLimitError, lastModelOn, type AutoSwitch } from "./autoswitch";
 import { chooseModel, decide, sizeTier, tierOfModel, type RouteTier } from "./router";
 import { applyRule, matchRule } from "./modelRules";
@@ -37,6 +37,7 @@ import { findingItems, parseFindings, pickReviewer, reviewPrompt, workingDiff, w
 import { isAuthError } from "./engines/accounts";
 import { lowDiskCard } from "./disk";
 import { asksIn, missingAsks } from "./asks";
+import { forgetShown } from "./codeTools";
 import { doneCheck } from "./doneCheck";
 import { jot, localDay, recallComplaint, repeatOf, todaysEvents } from "./journal";
 import { brainFor } from "./brain";
@@ -51,6 +52,15 @@ function defaultNoAsk(chat: ChatMeta | undefined): string | undefined {
 
 /** Added to the message of the person when a Claude Code or Codex chat is close to the fresh-session limit. */
 const HANDOVER_ASK = "\n\n(Opscode note: this chat will start a fresh session soon, to keep it fast. Before you finish this reply, save a handover with task_checkpoint: notes = what we are doing and why, the current state, the exact open errors, the files and line ranges that matter, the decisions and the user's preferences, and the next step. Keep it under 3,000 characters.)";
+
+/** Context tokens a plan or fix turn may reach on each Auto level, before it ends between two steps (docs/caching-plan.md, Step 3). */
+export const TURN_BUDGET = { saver: 120_000, balanced: 160_000, max: 200_000 } as const;
+/** Added to a turn that has a budget, so the record it leaves behind is good enough to continue from. */
+const BUDGET_NOTE = "\n\n(Opscode note: keep your task_checkpoint notes current. If this turn's context grows very large, Opscode ends it between steps and the work goes on in a fresh session with a short hand-off.)";
+/** Calls that save the work or ask the person (and Opscode's own disk card): a turn over its budget is never ended at one of these. */
+const SAVES_OR_ASKS = /(?:^|__)(?:task_checkpoint|ask_user)$|^(?:AskUserQuestion|request_user_input|TodoWrite|disk_space)$/;
+const thousands = (n: number): string => `${Math.round(n / 1000)}k`;
+const budgetText = (used: number, budget: number, next: string): string => `\n\n_(${BUDGET_STOPPED}: it grew to ${thousands(used)} tokens (limit ${thousands(budget)}). Not done yet: ${next.slice(0, 100)}. The next message goes on in a fresh session. Send "continue" if nothing starts by itself.)_`;
 
 /** Added to a planning message that Opscode will follow with the steps: stop after the plan, and leave a brief for the builder. */
 const PLAN_ONLY_NOTE = "\n\n(Opscode note: this message is for planning only. After you save the plan, stop. Do not change code or run builds, deploys or migrations: Opscode sends each step next, on the model that step needs. In the same task_checkpoint, save notes = a brief for whoever builds it: the goal, what you decided and why, what you tried that failed, open questions, the files that matter. Under 3,000 characters.)";
@@ -155,6 +165,8 @@ export interface TurnHost {
   /** The engine's own plan changed (Codex turn/plan/updated, Claude TodoWrite): kept in the task ledger. */
   planUpdated?(steps: { step: string; status: unknown }[], explanation?: string): void;
   log?(line: string): void;
+  /** The size of the context at the engine's latest request, as it reports it while the turn runs (Claude Code, Codex). */
+  contextUsed?(tokens: number): void;
   /** The engine delivered input.handoff: how, and how many characters. */
   handoffSent?(via: "inject" | "message", chars: number): void;
 }
@@ -225,6 +237,15 @@ interface Running {
   offered: Map<string, ApprovalChoice[]>;
   /** Open question cards by call id. */
   questions: Map<string, { questions: AskQuestion[]; resolve: (r: AskResult) => void }>;
+  /** The context tokens this plan or fix turn may reach (0 or unset: no limit), the latest the engine reported, and the
+   *  size that passed the limit. */
+  budget?: number;
+  context?: number;
+  over?: number;
+  /** Set when Opscode ended the turn there: the call that was not run (its card keeps Opscode's words). */
+  budgetStop?: { call: string };
+  /** What the call that was not run would have done. */
+  budgetNext?: string;
   /** A planning turn of an Auto chat: once the plan is saved, the first building call ends it. */
   planTurn?: boolean;
   planSaved?: boolean;
@@ -312,6 +333,8 @@ export interface ToolScope {
   mode(): PermissionMode;
   /** The message (turn) these tools belong to. */
   turn?: string;
+  /** The engine session that keeps tool results between messages (Claude Code, Codex); undefined for the built-in agent. */
+  readonly session?: string;
   upgrade?: { repo: string; worktree?: SelfChangeWorktree; start(short: string): SelfChangeWorktree };
 }
 
@@ -489,6 +512,11 @@ export class TurnManager {
     // Planning only: when Opscode will send the steps itself (auto-continue on), the planning model stops after the plan.
     const planTurn = routePart?.role === "plan" && !chat.upgrade && (this.deps.autoContinue?.() ?? 0) > 0;
     if (planTurn) planNote += PLAN_ONLY_NOTE;
+    // A plan or fix turn of an Auto chat has a context limit by level. Not when fresh sessions are off, and not for the chats
+    // the between-message fresh session leaves alone.
+    const budget = chat.auto && (routePart?.role === "plan" || routePart?.role === "fix") && !chat.upgrade && !chat.chief && !chat.origin && !chat.voice && !chat.review
+      && this.deps.ledger && (this.deps.freshSessionTokens?.() ?? 0) > 0 ? TURN_BUDGET[chat.auto.level] : 0;
+    if (budget) planNote += BUDGET_NOTE;
     // The account this chat runs on is pinned on its first message with an engine and kept: later switches of the
     // active account apply to new chats only.
     const eng = chat.engine;
@@ -547,9 +575,21 @@ export class TurnManager {
       const used = chat.usage?.context_tokens ?? 0;
       const l = this.deps.ledger?.get(chat.id);
       const lastOk = l?.turns.filter((x) => x.status !== "running").at(-1)?.status === "complete";
+      // A plan or fix turn passed its budget: this message goes on in a fresh session, also when Opscode wrote it.
+      const over = chat.fresh_next;
+      if (!opts.resume && limit > 0 && over && over.engine === engine.id && this.deps.ledger) {
+        const plan = planHandoff(l, engine.id, true, { context: over.context });
+        if (plan) {
+          handoff = plan;
+          chat = this.deps.chats.forgetSession(chat.id) ?? chat;
+          this.deps.log(`fresh session for chat ${chat.id}: the last turn passed its budget at ${over.context} tokens`);
+        }
+      }
       // Close to the limit (from 80%): ask the engine, in this message, to save a handover note before the reset.
       if (!handoff && !opts.event && !chat.chief && !chat.origin && !chat.voice && limit > 0 && used >= limit * 0.8 && used < limit && chat.engine_session && (engine.id === "claude-code" || engine.id === "codex")) handoverAsk = true;
-      if (!handoff && !opts.event && !chat.chief && !chat.origin && !chat.voice && limit > 0 && (used >= limit || routeFresh) && chat.engine_session && (engine.id === "claude-code" || engine.id === "codex") && lastOk && this.deps.ledger) {
+      // A plan or fix message whose session is already past its budget starts fresh too: it would be ended at its first step.
+      const wantsFresh = (!opts.event && (used >= limit || routeFresh)) || (budget > 0 && used >= budget);
+      if (!handoff && wantsFresh && !chat.chief && !chat.origin && !chat.voice && limit > 0 && chat.engine_session && (engine.id === "claude-code" || engine.id === "codex") && lastOk && this.deps.ledger) {
         const plan = planHandoff(l, engine.id, true, { context: used });
         if (plan) {
           handoff = plan;
@@ -561,7 +601,7 @@ export class TurnManager {
     this.led((l) => l.turnStart(started.id, { turn_id: turnId, engine: engine.id, ...(started.model ? { model: started.model } : {}), ...(started.effort ? { effort: started.effort } : {}), text, root, ...(opts.event ? { event: true } : {}) }));
     this.chatsChanged();
 
-    const running: Running = { turnId, sentMs, controller, skills: new Set(), envFailed: new Map(), activeTools: new Set(), approvals: new Map(), permissionRequests: new Map(), remembered: new Map(), chosen: new Map(), offered: new Map(), questions: new Map(), ...(planTurn ? { planTurn: true } : {}) };
+    const running: Running = { turnId, sentMs, controller, skills: new Set(), envFailed: new Map(), activeTools: new Set(), approvals: new Map(), permissionRequests: new Map(), remembered: new Map(), chosen: new Map(), offered: new Map(), questions: new Map(), ...(planTurn ? { planTurn: true } : {}), ...(budget ? { budget } : {}), ...(chat.usage?.context_tokens ? { context: chat.usage.context_tokens } : {}) };
     // Stopping a turn denies anything still waiting for approval, and closes open questions.
     controller.signal.addEventListener("abort", () => {
       for (const resolve of running.approvals.values()) resolve(false);
@@ -789,7 +829,11 @@ export class TurnManager {
       if (!o.upgrade?.worktree) return "read";
       return selected === "full" || selected === "auto" ? "auto_edits" : selected;
     };
-    const scope: ToolScope = { workspaceId: workspace.id, chatId, turn: turnId, mode,
+    const sessionOf = (): string | undefined => {
+      const c = this.deps.chats.get(chatId);
+      return c?.engine === "claude-code" || c?.engine === "codex" ? c.engine_session : undefined;
+    };
+    const scope: ToolScope = { workspaceId: workspace.id, chatId, turn: turnId, mode, get session() { return sessionOf(); },
       ...(o.upgrade ? { upgrade: { ...o.upgrade, start: (short: string) => {
         if (signal.aborted) throw new Error("The turn stopped.");
         if (meta?.mode === "read") throw new Error("This chat is read only. Change its permission mode first.");
@@ -875,7 +919,7 @@ export class TurnManager {
         this.deps.memory.saveDraft(workspace.id, title, body);
       },
       toolStart: (c, needsApproval) => {
-        if (running.planStopped || running.envStop) return;
+        if (running.planStopped || running.envStop || running.budgetStop) return;
         const again = isCommandTool(c.tool) ? running.envFailed.get(commandKey(c.detail ?? c.summary)) : undefined;
         if (again) {
           // The same command that failed because of this computer is about to run again: stop here and say what to fix.
@@ -903,6 +947,18 @@ export class TurnManager {
           running.controller.abort();
           return;
         }
+        // Over its budget: end the turn at this step border (nothing else is mid-way), before the next step is paid for.
+        if (running.budget && running.over && !running.activeTools.size && !SAVES_OR_ASKS.test(c.tool)) {
+          running.budgetStop = { call: c.call_id };
+          running.budgetNext = c.summary;
+          const output = "Opscode ended the turn here: it passed its context limit. A fresh session goes on from here.";
+          parts.push({ kind: "tool", call_id: c.call_id, tool: c.tool, summary: c.summary, ...(c.detail ? { detail: c.detail } : {}), status: "denied", output });
+          emit("tool_start", { call_id: c.call_id, tool: c.tool, summary: c.summary, ...(c.detail ? { detail: c.detail } : {}) });
+          emit("tool_end", { call_id: c.call_id, output, is_error: true, approved: false });
+          jot({ kind: "handoff", what: "budget_stop", workspace_id: workspace.id, chat_id: chatId, turn_id: turnId, engine: engine.id, tokens: running.over, text: c.summary });
+          running.controller.abort();
+          return;
+        }
         running.activeTools.add(c.call_id);
         if (running.resume && !running.resume.midTool) {
           running.resume = { ...running.resume, midTool: true };
@@ -922,7 +978,10 @@ export class TurnManager {
         // at 1.5 times the limit, and one huge tool output cannot flood the context (docs/master-plan.md, Phase 2 step 2).
         const fresh = this.deps.freshSessionTokens?.() ?? 0;
         const out = this.deps.toolOutputTokens?.() ?? 0;
-        return fresh > 0 || out > 0 ? { limits: { toolOutputTokens: out, compactTokens: fresh > 0 ? Math.max(100_000, Math.round(fresh * 1.5)) : 0 } } : {};
+        // A turn with a budget should reach it before the engine compacts itself, but never above 90% of the model's window.
+        const window = this.deps.chats.get(chatId)?.usage?.context_window;
+        const forBudget = Math.min(Math.round((running.budget ?? 0) * 1.25), window ? Math.floor(window * 0.9) : Infinity);
+        return fresh > 0 || out > 0 ? { limits: { toolOutputTokens: out, compactTokens: fresh > 0 ? Math.max(100_000, Math.round(fresh * 1.5), forBudget) : 0 } } : {};
       })(),
       ...(() => {
         // The brain is for work chats only: a Chief and the voice agent have their own prompts.
@@ -955,7 +1014,7 @@ export class TurnManager {
         this.chatsChanged();
       },
       askApproval: (callId, card) => {
-        if (running.planStopped || running.envStop) return Promise.resolve(false);
+        if (running.planStopped || running.envStop || running.budgetStop) return Promise.resolve(false);
         const part = toolPart(callId);
         if (part) {
           part.status = "awaiting_approval";
@@ -1064,15 +1123,23 @@ export class TurnManager {
             ...(card?.permission ? { permission: card.permission } : {}) });
         }),
       log: (line) => this.deps.log(line),
+      contextUsed: (tokens) => {
+        if (!(tokens > 0)) return;
+        // A sharp drop: the engine compacted its context, so code search sends lines again.
+        if (running.context && tokens < running.context * 0.6) forgetShown(chatId);
+        running.context = tokens;
+        if (running.budget && tokens >= running.budget) running.over = tokens;
+      },
       handoffSent: (via, chars) => {
         if (!o.handoff) return;
+        if (o.handoff.reset) this.deps.chats.setFreshNext(chatId, undefined);
         const info = { kind: o.handoff.kind, from: o.handoff.from, to: o.handoff.to, tokens: Math.ceil(chars / 4), via, ...(o.limitFrom ? { reason: "limit" as const } : {}), ...(o.handoff.reset ? { reason: "context" as const, context: o.handoff.reset.context } : {}) };
         reply.handoff = info;
         emit("handoff", { handoff: info });
       },
       planUpdated: (steps, explanation) => this.led((l) => l.setPlan(chatId, steps, explanation)),
       toolEnd: (callId, r) => {
-        if (callId === running.planStopCall || callId === running.envStopCall || reportedResults.has(callId)) return;
+        if (callId === running.planStopCall || callId === running.envStopCall || callId === running.budgetStop?.call || reportedResults.has(callId)) return;
         running.activeTools.delete(callId);
         if (running.resume) {
           running.resume = { ...running.resume, midTool: running.activeTools.size > 0 };
@@ -1199,6 +1266,11 @@ export class TurnManager {
       reply.status = "complete";
       emit("completed", { text: reply.text });
     };
+    const finishBudget = (): void => {
+      say(budgetText(running.over!, running.budget!, running.budgetNext!));
+      reply.status = "complete";
+      emit("completed", { text: reply.text });
+    };
     const finishBlocked = (): void => {
       say(`\n\nOpscode stopped here. ${blockedText(running.envStop!)}`);
       reply.status = "complete";
@@ -1245,6 +1317,7 @@ export class TurnManager {
       if (!signal.aborted) await engine.run({ text: message, history: engineHistory, signal, ...(images?.length ? { images } : {}), ...(pack ? { handoff: pack } : {}) }, say, host);
       if (running.planStopped) finishPlan();
       else if (running.envStop) finishBlocked();
+      else if (running.budgetStop) finishBudget();
       else if (signal.aborted) {
         reply.status = "interrupted";
         emit("interrupted");
@@ -1256,6 +1329,7 @@ export class TurnManager {
       reply.status = signal.aborted ? "interrupted" : "failed";
       if (running.planStopped) finishPlan();
       else if (running.envStop) finishBlocked();
+      else if (running.budgetStop) finishBudget();
       else if (signal.aborted) emit("interrupted");
       else {
         let message = e instanceof Error ? e.message : String(e);
@@ -1314,7 +1388,8 @@ export class TurnManager {
       this.waiters.delete(turnId);
       let lessonProofPassed: boolean | undefined;
       // Proof before done: look at what this reply did, locally (no model), and show a card when something is missing.
-      if (reply.status === "complete" && !chief && !meta?.voice && !meta?.origin && !meta?.review && (this.deps.doneCheckOn?.() ?? true)) {
+      // A turn Opscode ended at its budget is not "done": nothing to prove or review yet.
+      if (reply.status === "complete" && !running.budgetStop && !chief && !meta?.voice && !meta?.origin && !meta?.review && (this.deps.doneCheckOn?.() ?? true)) {
         try {
           const l = this.deps.ledger?.get(chatId);
           if (l) {
@@ -1354,10 +1429,11 @@ export class TurnManager {
       try { this.deps.lessons?.outcome(lessonIds, STEP_LIMIT.test(reply.text.slice(-300)) ? "step_limit" : reply.status ?? "failed", lessonProofPassed); }
       catch (e) { this.deps.log(`lesson outcome failed: ${String(e)}`); }
       // A second model from the other family reviews finished work (in the background; the reply is already complete).
-      if (reply.status === "complete" && !blocked && !chief && !meta?.voice && !meta?.origin && !meta?.review && !meta?.upgrade) {
+      if (reply.status === "complete" && !blocked && !running.budgetStop && !chief && !meta?.voice && !meta?.origin && !meta?.review && !meta?.upgrade) {
         const checks = (parts.find((p): p is Extract<MessagePart, { kind: "check" }> => p.kind === "check")?.items ?? []).map((x) => x.text);
         void this.maybeReview({ workspaceId: workspace.id, chatId, root, engineId: engine.id, parts, emit, checks });
       }
+      if (reply.status === "complete" && running.over) this.deps.chats.setFreshNext(chatId, { engine: engine.id, context: running.over });
       this.deps.chats.touch(chatId);
       this.deps.chats.save(chatId);
       if (running.resume) {
@@ -1406,7 +1482,7 @@ export class TurnManager {
     let reply = "";
     // The same tools as the real turn (another tool list would miss the cache), but nothing is shown and nothing risky is allowed.
     const quiet: TurnHost = {
-      ...o.host, permissions: { id: "", root: o.host.root }, memoryNew: undefined, mode: () => "supervised", trusted: () => false, toolStart: () => {}, toolEnd: () => {}, planUpdated: () => {},
+      ...o.host, permissions: { id: "", root: o.host.root }, memoryNew: undefined, mode: () => "supervised", trusted: () => false, toolStart: () => {}, toolEnd: () => {}, planUpdated: () => {}, contextUsed: () => {},
       approve: async () => false, askApproval: async () => false, askBranch: async () => ({ allow: false }),
       askUser: async () => ({ skipped: true, reason: "Put the question in a Q: line." }),
       handoffSent: (via, chars) => { sent = true; o.host.handoffSent?.(via, chars); },

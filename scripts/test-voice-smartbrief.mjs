@@ -230,6 +230,12 @@ const capped = await run("peek", {});
 t.check("peek and the code tools share one budget in the live agent", /Research limit reached/.test(capped.output));
 await run("work_tell", { worker: "w1", message: "One more thing." });
 t.check("a brief going out starts a fresh budget", s.budget.left() === RESEARCH_CAP);
+// Opscode paused the worker at its context limit: that is not "finished"
+mark = submitted.length;
+const b4 = toWorker().length;
+const checksBefore = checked.length;
+await finish(w1, "Half way.\n\n_(Opscode paused here to keep this chat cheap: it grew to 130k tokens (limit 120k). Not done yet: Run npm test. The next message goes on in a fresh session. Send \"continue\" if nothing starts by itself.)_");
+t.check("a worker paused at its context limit is carried on, not checked and not reported as finished", toWorker().length === b4 + 1 && /carry on with the same task/.test(toWorker().at(-1).text) && news().length === 0 && checked.length === checksBefore, `${toWorker().length - b4} ${news()[0]?.slice(0, 120)}`);
 svc.end?.(s, "test");
 
 const upgrade = chats.create(wsx.id, "auto");

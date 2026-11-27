@@ -502,6 +502,8 @@ export interface ChatMeta {
   auto?: { level: "max" | "balanced" | "saver"; codex_for_build?: boolean; last_tier?: "fast" | "base" | "frontier" | "opus" };
   /** The engine's own session/thread id, to resume its context. */
   engine_session?: string;
+  /** Set when a plan or fix turn passed its context budget: the next message on that engine starts a fresh session. */
+  fresh_next?: { engine: string; context: number };
   /** The version of the project brain this chat was last given (a changed rules file is sent once). */
   brain?: string;
   /** Lessons already sent in this chat, also across runtime restarts. */
@@ -679,6 +681,7 @@ export interface DailyReport {
     ignored_voice: { count: number; score: number | null; threshold: number | null; false_rejects: number };
     timing: { first_ms: number | null; longest_gap_ms: number | null };
     skills: { name: string; used: number; checked: number; passed: number }[];
+    search: { used: number; saved_tokens: number };
   };
   ai?: ReportAiSummary;
 }
