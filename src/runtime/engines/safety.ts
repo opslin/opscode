@@ -51,9 +51,10 @@ export function commandParts(cmd: string): string[] {
   let q: string | null = null;
   for (let i = 0; i < cmd.length; i++) {
     const c = cmd[i]!;
-    if (q) { cur += c; if (c === q && cmd[i - 1] !== "\\") q = null; continue; }
+    if (c === "\\" && q !== "'" && i + 1 < cmd.length) { cur += c + cmd[++i]!; continue; }
+    if (q) { cur += c; if (c === q) q = null; continue; }
     if (c === "'" || c === '"') { q = c; cur += c; continue; }
-    if (c === "\n" || c === ";" || (c === "&" && cmd[i + 1] === "&") || c === "|") {
+    if (c === "\n" || c === ";" || (c === "&" && cmd[i - 1] !== ">" && cmd[i - 1] !== "<") || c === "|") {
       if (cur.trim()) out.push(cur.trim());
       cur = "";
       if ((c === "&" || c === "|") && cmd[i + 1] === c) i++;
@@ -65,20 +66,45 @@ export function commandParts(cmd: string): string[] {
   return out;
 }
 
-/** Words of one simple command, quotes removed (good enough for classification). */
+/** The literal words of a simple command, with adjacent quoted fragments joined. */
 export function commandWords(s: string): string[] {
   const out: string[] = [];
-  const re = /"((?:\\.|[^"\\])*)"|'([^']*)'|(\S+)/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(s))) out.push(m[1] ?? m[2] ?? m[3] ?? "");
+  let word = "";
+  let started = false;
+  let quote: string | undefined;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]!;
+    const next = s[i + 1];
+    if (c === "\\" && next !== undefined && quote !== "'" && (!quote || /[\\`"$\n]/.test(next))) {
+      i++;
+      if (next !== "\n") { word += next; started = true; }
+    } else if (quote && c === quote) quote = undefined;
+    else if (!quote && (c === "'" || c === '"')) { quote = c; started = true; }
+    else if (!quote && /\s/.test(c)) {
+      if (started) out.push(word);
+      word = "";
+      started = false;
+    } else {
+      word += c;
+      started = true;
+    }
+  }
+  if (started) out.push(word);
   return out;
 }
 
+/** Older engine protocols send argv instead of a shell command. Preserve argument boundaries. */
+export function commandFromArgv(argv: unknown[]): string {
+  return argv.map(String).map((word) => /^[\w/.:+=@-]+$/.test(word) ? word : "'" + word.replace(/'/g, "'\\''") + "'").join(" ");
+}
+
 /** True when writing to this redirect target is fine (scratch places; project files are edits, allowed in auto edits). */
-interface Opts { root?: string | undefined; projectWrites: boolean }
+interface Opts { root?: string | undefined; projectWrites: boolean; remote?: boolean }
 
 function safeTarget(t: string, o: Opts): boolean {
-  if (t === "/dev/null" || t.startsWith("/tmp/") || t.startsWith("/private/tmp/") || t.startsWith("&")) return true;
+  if (t === "/dev/null" || t.startsWith("&")) return true;
+  if (o.remote) return false;
+  if (t.startsWith("/tmp/") || t.startsWith("/private/tmp/")) return true;
   if (!o.projectWrites) return false; // read only, or a remote machine: no writing files at all
   if (!t.startsWith("/") && !t.startsWith("~") && !t.includes("..")) return true; // relative: inside the project
   return !!o.root && t.startsWith(o.root + "/");
@@ -92,9 +118,15 @@ function sqlSafe(sql: string): boolean {
 function simpleSafe(seg: string, o: Opts, depth: number): boolean {
   if (depth > 4) return false;
   if (/\$\(|`/.test(seg)) return false; // command substitution: cannot tell what runs
-  // Redirects: writing to a file outside the project or scratch places is not a plain read.
-  for (const m of seg.matchAll(/(?:^|\s)\d?>{1,2}\s*("([^"]*)"|'([^']*)'|(\S+))/g)) if (!safeTarget(m[2] ?? m[3] ?? m[4] ?? "", o)) return false;
-  const clean = seg.replace(/(?:^|\s)\d?>{1,2}\s*("[^"]*"|'[^']*'|\S+)/g, " ").replace(/(?:^|\s)<\s*\S+/g, " ");
+  // The outer shell only sees redirects outside quotes. SSH and shell wrappers check their inner command separately.
+  let redirectsSafe = true;
+  const clean = seg.replace(/"(?:\\.|[^"\\])*"|'[^']*'|(?:^|\s)\d?(>{1,2}|<)\s*("([^"]*)"|'([^']*)'|(\S+))/g,
+    (match, op: string | undefined, _target, double, single, bare) => {
+      if (!op) return match;
+      if (op !== "<" && !safeTarget(double ?? single ?? bare ?? "", o)) redirectsSafe = false;
+      return " ";
+    });
+  if (!redirectsSafe) return false;
   let w = commandWords(clean);
   while (w.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(w[0]!)) w = w.slice(1); // FOO=bar cmd
   if (!w.length) return true;
@@ -139,13 +171,13 @@ function simpleSafe(seg: string, o: Opts, depth: number): boolean {
     let k = 0;
     while (k < rest.length && rest[k]!.startsWith("-")) k += opts1.has(rest[k]!) ? 2 : 1;
     const remote = rest.slice(k + 1).join(" ");
-    return remote.trim() ? safe(remote, { projectWrites: false }, depth + 1) === "safe" : false;
+    return remote.trim() ? safe(remote, { projectWrites: false, remote: true }, depth + 1) === "safe" : false;
   }
   if (p === "docker" && rest[0] === "exec") {
     // docker exec [flags] container cmd...
     let k = 1;
     while (k < rest.length && rest[k]!.startsWith("-")) k += ["-e", "-u", "-w", "--env", "--user", "--workdir"].includes(rest[k]!) ? 2 : 1;
-    return safe(rest.slice(k + 1).join(" "), { projectWrites: false }, depth + 1) === "safe";
+    return safe(rest.slice(k + 1).join(" "), { ...o, projectWrites: false }, depth + 1) === "safe";
   }
   const tool = TOOLS_SAFE[p];
   if (tool) return tool.test(argline);
@@ -172,7 +204,7 @@ export const WRITE_TOOLS = ["Write", "Edit", "MultiEdit", "NotebookEdit"];
  * What to do with one permission request from an engine, by the chat's mode:
  *  - read: read-only tools and safe commands run; everything else is refused (never asked).
  *  - auto_edits: read-only tools, file edits and safe commands run; the rest asks.
- *  - supervised: everything asks (as before). full: never reached (the engine skips permissions).
+ *  - supervised: everything asks (as before). Full access is handled by the shared decision.
  */
 export function permissionFor(mode: string, tool: string, input: Record<string, unknown>, root?: string, trusted = false): "allow" | "deny" | "ask" {
   const command = tool === "Bash" ? String(input.command ?? "") : null;
@@ -214,6 +246,19 @@ const DEPLOY_CMD = /^((vercel|netlify|fly|flyctl|heroku|firebase|wrangler|railwa
 /** A script or target named like a release step (npm run deploy, make publish, ./release.sh). */
 const DEPLOY_NAME = /(^|[\s/:])(deploy|publish|release|ship)[\w:.-]*(\s|$)/i;
 
+export function isMigration(line: string): boolean { return MIGRATE.test(line); }
+
+export function isDeploy(program: string, args: string): boolean {
+  return DEPLOY_CMD.test(`${program} ${args}`) ||
+    ((RUNNERS.has(program) || ["make", "just", "task"].includes(program)) && DEPLOY_NAME.test(args)) ||
+    DEPLOY_NAME.test(program) || /^(?:.*\/)?(?:deploy|publish|release)[\w.-]*\.(?:sh|js|mjs|ts|py)\b/i.test(args);
+}
+
+export function isLiveServer(program: string, args: string): boolean {
+  return /^(?:pm2|systemctl|service|launchctl)$/.test(program) && /^(?:start|stop|restart|reload|enable|disable|deploy)\b/i.test(args) ||
+    program === "docker" && /^compose\s+(?:up|down|start|stop|restart|pull)\b/i.test(args);
+}
+
 function riskOne(seg: string, root: string | undefined, depth: number): Risk {
   if (depth > 4) return "medium";
   const w0 = commandWords(seg.replace(/(?:^|\s)\d?>{1,2}\s*("[^"]*"|'[^']*'|\S+)/g, " "));
@@ -247,10 +292,7 @@ function riskOne(seg: string, root: string | undefined, depth: number): Risk {
     return "low";
   }
   const line = `${p} ${args}`;
-  if (MIGRATE.test(line)) return "high";
-  if (DEPLOY_CMD.test(line)) return "high";
-  if ((RUNNERS.has(p) || p === "make" || p === "just" || p === "task") && DEPLOY_NAME.test(args)) return "high";
-  if (DEPLOY_NAME.test(` ${p} `) || /(^|\/)(deploy|publish|release)[\w.-]*\.(sh|js|mjs|ts|py)$/i.test(rest[0] ?? "")) return "high";
+  if (isMigration(line) || isDeploy(p, args)) return "high";
   if (/\b(npm|pnpm|yarn|bun)\s+(publish|unpublish|deprecate|owner|dist-tag|token|adduser|login)\b/.test(seg)) return "high";
   if (p === "psql" || p === "mysql" || p === "sqlite3" || p === "mariadb" || p === "mongosh" || p === "mongo") return classifyCommand(seg, root, false) === "safe" ? "low" : "high";
   if (p === "redis-cli") return /\b(flushall|flushdb|del|unlink|config\s+set|shutdown)\b/i.test(args) ? "high" : classifyCommand(seg, root, false) === "safe" ? "low" : "medium";

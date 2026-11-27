@@ -52,6 +52,7 @@ export function createCrewDock({ openChat }) {
   const act = async (fn, ok) => { try { await fn(); if (ok) toast(ok); } catch (e) { toast(e.message); } };
   const boxHandlers = {
     approve: (i) => act(() => state.client.call("turn.approve", { turn_id: i.turnId, call_id: i.ask.callId, allow: true })),
+    always: (i) => act(() => state.client.call("turn.approve", { turn_id: i.turnId, call_id: i.ask.callId, allow: true, remember: "allow" })),
     refuse: (i) => act(() => state.client.call("turn.approve", { turn_id: i.turnId, call_id: i.ask.callId, allow: false })),
     open: (i) => handlers.openChat(i.chatId),
   };
@@ -105,7 +106,7 @@ export function createCrewDock({ openChat }) {
       if (t && EDITS.has(t.tool)) for (const f of fileOf(t.summary).split(", ")) if (f) w.files.add(f);
       w.verb = "Thinking"; w.detail = "";
     } else if (ev.type === "delta") { if (w.writing) return; w.writing = true; w.verb = "Writing"; w.detail = "the report"; }
-    else if (ev.type === "approval_request") { w.waiting = true; w.verb = "Waiting for your OK"; w.detail = ev.summary ?? ""; w.turnId = ev.turn_id ?? w.turnId; w.ask = { callId: ev.call_id, summary: ev.summary ?? "", ...(ev.detail ? { detail: ev.detail } : {}) }; }
+    else if (ev.type === "approval_request") { w.waiting = true; w.verb = "Waiting for your OK"; w.detail = ev.summary ?? ""; w.turnId = ev.turn_id ?? w.turnId; w.ask = { callId: ev.call_id, summary: ev.summary ?? "", ...(ev.permission ? { permission: ev.permission } : {}), ...(ev.detail ? { detail: ev.detail } : {}) }; }
     else if (ev.type === "approval_resolved") { w.waiting = false; w.ask = null; }
     else if (ev.type === "completed" || ev.type === "failed" || ev.type === "interrupted") { w.running = false; w.ended = Date.now(); w.failed = ev.type === "failed"; w.waiting = false; }
     paint();

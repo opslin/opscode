@@ -523,7 +523,7 @@ export function createChat(workspace, opts = {}) {
   const textOf = (t) => t.parts.filter((p) => p.kind === "text").map((p) => p.text).join("");
 
   async function decide(t, part, allow, remember, choice) {
-    try { await state.client.call("turn.approve", { turn_id: t.turnId, call_id: part.call_id, allow, ...(remember ? { remember } : {}), ...(choice ? { choice } : {}) }); if (remember) branchRule = remember; }
+    try { await state.client.call("turn.approve", { turn_id: t.turnId, call_id: part.call_id, allow, ...(remember ? { remember } : {}), ...(choice ? { choice } : {}) }); if (remember && part.branch) branchRule = remember; }
     catch (err) { toast(err.message); }
   }
 
@@ -588,7 +588,7 @@ export function createChat(workspace, opts = {}) {
         break;
       case "approval_request": {
         const p = toolPart(t, ev.call_id);
-        if (p) { p.status = "awaiting_approval"; if (ev.summary) p.summary = ev.summary; if (ev.detail) p.detail = ev.detail; if (ev.branch) p.branch = ev.branch; if (ev.choices) p.choices = ev.choices; }
+        if (p) { p.status = "awaiting_approval"; if (ev.summary) p.summary = ev.summary; if (ev.detail) p.detail = ev.detail; if (ev.branch) p.branch = ev.branch; else delete p.branch; if (ev.choices) p.choices = ev.choices; if (ev.permission) p.permission = ev.permission; }
         schedule(t);
         break;
       }

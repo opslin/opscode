@@ -165,6 +165,7 @@ export type MessagePart =
       branch?: { names: string[]; current: string };
       /** Set while the person is asked to pick one of several ways to say yes. */
       choices?: ApprovalChoice[];
+      permission?: PermissionOffer;
       /** A question card: what the agent asked, and (once answered) what the person chose. */
       questions?: AskQuestion[];
       answers?: AskAnswer[];
@@ -201,6 +202,28 @@ export type MessagePart =
       missing?: string[];
     };
 
+export interface PermissionOffer {
+  target: "command" | "tool";
+  pattern: string[];
+  label: string;
+  suggested: boolean;
+}
+
+export interface PermissionRule {
+  id: string;
+  pattern: string[];
+  target: "command" | "tool" | "deploy" | "server";
+  decision: "allow" | "ask" | "forbid";
+  scope: string;
+  source: string;
+  match: string[];
+  not_match: string[];
+  created: string;
+  last_used: string | null;
+  uses: number;
+  expires?: string;
+}
+
 /** Broadcast as the `turn.event` notification. `seq` orders events within a turn. */
 export interface TurnEvent {
   turn_id: string;
@@ -220,6 +243,7 @@ export interface TurnEvent {
   branch?: { names: string[]; current: string };
   /** approval_request: the card offers these ways to say yes. */
   choices?: ApprovalChoice[];
+  permission?: PermissionOffer;
   /** plan: the checklist so far. */
   plan?: Extract<MessagePart, { kind: "plan" }>;
   /** check: what the done check found. */

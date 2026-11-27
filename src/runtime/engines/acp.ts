@@ -14,7 +14,8 @@ import { cleanEnv, ENGINE_NAMES, type EngineModel, type EngineStore } from "./de
 import type { AccountStore } from "./accounts";
 import { startAppServer } from "./codex";
 import { guardBranch, guarded } from "./branchGuard";
-import { autoAsks, classifyCommand, riskOf } from "./safety";
+import { commandFromArgv } from "./safety";
+import { decide, decideForHost, hardFloor, type PermissionRequest } from "../permissions";
 import { skillsNote } from "./skillsNote";
 import { CHIEF_MCP, FILE_LINK_NOTE, STEP_NOTE, priorContext, repoNote } from "./claude";
 import { DEVICES_MCP } from "../devices/mcp";
@@ -82,25 +83,7 @@ export function parseSession(r: Record<string, unknown>): AcpSession {
 
 /** What a permission request should do under an Opscode permission mode: allow it, refuse it, or ask the person. */
 export function permissionPolicy(mode: "read" | "supervised" | "auto_edits" | "auto" | "full", kindIn: string, command: string | undefined, root: string, trusted = false): "allow" | "deny" | "ask" {
-  // The agent names the kind of a request itself. One that carries a command is a command, whatever it is called.
-  const kind = command !== undefined ? "execute" : kindIn;
-  const harmless = kind === "read" || kind === "search" || kind === "think";
-  if (mode === "full") return "allow";
-  if (harmless) return "allow";
-  // A web fetch can send what it has read away: it goes ahead on Auto edits, asks on Supervised, and is not allowed read-only.
-  if (kind === "fetch") return mode === "auto_edits" || mode === "auto" ? "allow" : mode === "read" ? "deny" : "ask";
-  if (mode === "read") return "deny";
-  if (mode === "auto") {
-    if (kind === "edit" || kind === "move") return "allow";
-    if (kind === "delete") return "ask"; // deleting files is always the person's call
-    if (kind === "execute") return command && !autoAsks(riskOf(command, root), trusted) ? "allow" : "ask";
-    return "allow";
-  }
-  if (mode === "auto_edits") {
-    if (kind === "edit") return "allow";
-    if (kind === "execute" && command && classifyCommand(command, root) === "safe") return "allow";
-  }
-  return "ask";
+  return decide({ tool: command === undefined ? kindIn : "shell", command, kind: kindIn, profile: "acp" }, { id: "", root }, mode, trusted);
 }
 
 /**
@@ -111,7 +94,7 @@ export function commandOf(raw: Record<string, unknown>): string | undefined {
   for (const k of ["command", "CommandLine", "commandLine", "command_line", "cmd"]) {
     const v = raw[k];
     if (typeof v === "string" && v.trim()) return v;
-    if (Array.isArray(v) && v.length) return v.map(String).join(" ");
+    if (Array.isArray(v) && v.length) return commandFromArgv(v);
   }
   return undefined;
 }
@@ -243,12 +226,22 @@ export class AcpEngine implements Engine {
             return o ? { outcome: { outcome: "selected", optionId: String(o.optionId) } } : { outcome: { outcome: "cancelled" } };
           };
           card({ ...tc, toolCallId: id, kind, title: tc.title ?? kind });
-          if (command && guarded(host, command)) { const b = await guardBranch(host, id, command); if (b) return answer(b.allow); }
-          const policy = permissionPolicy(host.mode(), kind, command, host.root, host.trusted?.() ?? false);
+          const tool = typeof tc.name === "string" ? tc.name : kind;
+          const request: PermissionRequest = { tool: command === undefined ? tool : "shell", kind, command, input: { ...raw, locations: tc.locations }, profile: "acp" };
+          const policy = decideForHost(host, request);
+          if (command && guarded(host, command, policy !== "deny" && !hardFloor(request, host.root))) {
+            const b = await guardBranch(host, id, command);
+            if (b && (!b.allow || !b.checkCommand)) return answer(b.allow);
+          }
           if (policy !== "ask") host.recordApproval?.(command ? "shell" : kind, command ?? undefined, policy, "auto");
           if (policy === "allow") return answer(true);
-          if (policy === "deny") { host.toolEnd(id, { output: "Not allowed in read-only mode.", is_error: true, denied: true }); ended.add(id); return answer(false); }
-          return answer(await host.askApproval(id));
+          if (policy === "deny") {
+            host.toolEnd(id, { output: host.mode() === "read" ? "Not allowed in read-only mode." : "A permission rule refused this action.",
+              is_error: true, denied: true });
+            ended.add(id);
+            return answer(false);
+          }
+          return answer(await host.askApproval(id, { ...(command ? { summary: String(tc.title ?? `Run ${command}`), detail: command } : {}), permissionRequest: request }));
         }
         throw new Error(`Opscode does not handle ${method}`);
       },

@@ -7,7 +7,8 @@ import type { Engine, EngineInput, TurnHost } from "../turns";
 import { streamLlm, type Block, type LlmConfig, type Msg } from "./llm";
 import { TOOLS, policy, type Tool, type ToolChoice } from "./tools";
 import { devicesNote, FILE_LINK_NOTE, STEP_NOTE, repoNote } from "../engines/claude";
-import { autoAsks, riskOf, toolRisk } from "../engines/safety";
+import { decideForHost, type PermissionRequest } from "../permissions";
+import { resolveExisting } from "../paths";
 
 const MAX_STEPS = 25;
 const SUB_MAX_STEPS = 12;
@@ -201,17 +202,23 @@ export class AgentEngine implements Engine {
   private async runTool(all: Tool[], id: string, name: string, input: Record<string, unknown>, signal: AbortSignal, host: TurnHost): Promise<{ content: string; is_error: boolean; image?: { media_type: string; data: string } }> {
     const tool = all.find((t) => t.def.name === name);
     if (!tool) return { content: `Unknown tool "${name}".`, is_error: true };
-    let rule = policy(host.mode(), tool.kind);
-    // Auto: the call itself decides — a risky command or a destructive tool asks, the rest goes ahead.
-    if (host.mode() === "auto" && rule !== "hide" && (tool.kind === "command" || tool.kind === "mcp")) {
-      const risk = tool.kind === "command" ? riskOf(String(input.command ?? ""), host.root) : toolRisk(name);
-      rule = autoAsks(risk, host.trusted?.() ?? false) ? "ask" : "auto";
-    }
-    if (rule === "hide") {
-      const msg = "This chat is read-only, so that action is not available.";
-      return { content: msg, is_error: true };
+    const request: PermissionRequest = { tool: name, input, kind: tool.kind, profile: "api",
+      ...(tool.kind === "command" ? { command: String(input.command ?? "") } : {}) };
+    if (policy(host.mode(), tool.kind) === "hide") {
+      return { content: "This chat is read-only, so that action is not available.", is_error: true };
     }
     let { summary, detail } = tool.describe(input);
+    if (tool.kind === "read" && (name === "read_file" || name === "list_dir") && typeof input.path === "string") {
+      try {
+        // Check the project's file boundary first, and classify a symlink by the file it actually reads.
+        request.input = { ...input, resolvedPath: resolveExisting(host.root, input.path).rel };
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        host.toolStart({ call_id: id, tool: name, summary, detail }, false);
+        host.toolEnd(id, { output: msg, is_error: true });
+        return { content: msg, is_error: true };
+      }
+    }
     // The Upgrade chat never ships (installing, restarting Opscode, writing under /Applications): refused before anything asks.
     const shipWhy = host.noShip && tool.kind === "command" ? shipBlocked(String(input.command ?? "")) : undefined;
     if (shipWhy) {
@@ -238,12 +245,22 @@ export class AgentEngine implements Engine {
         host.toolEnd(id, { output: msg, is_error: true, denied: true });
         return { content: msg, is_error: true };
       }
-      rule = g.rule;
+      request.gate = g.rule;
       approvedApp = g.app;
       choices = g.choices;
     }
-    host.toolStart({ call_id: id, tool: name, summary, detail, ...(choices?.length ? { choices } : {}) }, rule === "ask");
-    if (rule === "ask") {
+    const verdict = decideForHost(host, request);
+    const needsApproval = verdict === "ask";
+    host.toolStart({ call_id: id, tool: name, summary, detail, permissionRequest: request, ...(choices?.length ? { choices } : {}) }, needsApproval);
+    if (!needsApproval && (verdict === "deny" || tool.kind === "command" || tool.kind === "mcp" || request.gate)) {
+      host.recordApproval?.(name, request.command, verdict, "auto");
+    }
+    if (verdict === "deny") {
+      const msg = host.mode() === "read" ? "This chat is read only." : "A permission rule refused this action.";
+      host.toolEnd(id, { output: msg, is_error: true, denied: true });
+      return { content: msg, is_error: true };
+    }
+    if (needsApproval) {
       const allowed = await host.approve(id);
       if (!allowed) {
         const msg = "The user denied this action.";

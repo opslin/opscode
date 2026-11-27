@@ -89,6 +89,7 @@ export interface MethodDeps {
   providers: ProviderStore;
   memory: MemoryStore;
   lessons?: import("./lessons").LessonStore;
+  permissions?: import("./permissions").PermissionStore;
   reflectLessons?(workspaceId?: string, force?: boolean): Promise<number>;
   chats: ChatStore;
   plugins: PluginStore;
@@ -316,7 +317,7 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
     method(true, object({ workspace_id: id, chat_id: optional(id), text: str({ min: 1, max: LIMITS.TURN_TEXT_MAX_CHARS }), attachments: optional(list(str({ min: 1, max: 1024 }), ATTACH_LIMITS.PER_MESSAGE)), request_id: optional(str({ min: 1, max: 128 })) }), (p) => {
       workspaceOr404(p.workspace_id);
       if (!p.text.trim()) throw fail.invalid("text must not be blank");
-      return deps.turns.submit(p.workspace_id, p.chat_id, p.text, { ...(p.attachments?.length ? { attachments: p.attachments } : {}), ...(p.request_id ? { requestId: p.request_id } : {}) });
+      return deps.turns.submit(p.workspace_id, p.chat_id, p.text, { fromPerson: true, ...(p.attachments?.length ? { attachments: p.attachments } : {}), ...(p.request_id ? { requestId: p.request_id } : {}) });
     }),
   );
   // A Conductor's own chat runs in a private home folder (id "chief:<id>"); attachments for it live there.
@@ -431,8 +432,8 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
   def("voice.enrol_finish", method(true, object({ other: optional(bool) }), (p) => deps.voice.enrolFinish(p.other === true)));
   // Voice mode: a front agent you talk to; it briefs the worker chat. Events come as `voiceagent.event` { session, ev, ... }.
   const pick = optional(object({ engine: optional(str({ min: 1, max: 40 })), model: optional(str({ min: 1, max: 120 })), effort: optional(str({ min: 1, max: 40 })), account_id: optional(str({ min: 1, max: 40 })) }));
-  def("voiceagent.approve", method(true, object({ session: id, call_id: str({ min: 1, max: 200 }), allow: bool }), (p) => {
-    try { return deps.voiceAgent().approve(p.session, p.call_id, p.allow); } catch (e) { throw fail.conflict(e instanceof Error ? e.message : String(e)); }
+  def("voiceagent.approve", method(true, object({ session: id, call_id: str({ min: 1, max: 200 }), allow: bool, remember: optional(oneOf("allow")), chat_id: optional(id) }), (p) => {
+    try { return deps.voiceAgent().approve(p.session, p.call_id, p.allow, p.remember, p.chat_id); } catch (e) { throw fail.conflict(e instanceof Error ? e.message : String(e)); }
   }));
   def("voiceagent.status", method(true, object({}), () => deps.voiceAgent().status()));
   // Mid-conversation: what the voice agent talks with, or what new workers run on ({} = the default).
@@ -528,6 +529,7 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
       workspaces: deps.workspaces,
       chats: deps.chats,
       report: () => upgradeLed.report(true),
+      permissionsText: () => deps.permissions?.cleanupText((id) => deps.workspaces.get(id)?.name ?? id) ?? "",
       lessonsText: () => deps.lessons?.todayText() ?? "Learned 0 new lessons today.",
       mode: deps.settings.get().default_mode,
       pick: () => upgradePick(deps.settings.get(), { claudeInstalled: (() => { const c = es.claudePath(); return !!c && existsSync(c); })(), claudeModels: CLAUDE_MODELS, def: { engine: d.default_engine, ...(d.default_model ? { model: d.default_model } : {}), ...(d.default_effort ? { effort: d.default_effort } : {}) } }),
@@ -782,6 +784,15 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
   // ---- memory ---------------------------------------------------------------
   const noteScope = str({ min: 1, max: 128 });
   const noteState = oneOf("kept", "draft");
+  def("permissions.list", method(true, object({}), () => ({
+    rules: (deps.permissions?.list() ?? []).map((rule) => ({
+      ...rule, project: rule.scope === "all" ? "All projects" : deps.workspaces.get(rule.scope)?.name ?? rule.scope,
+    })),
+  })));
+  def("permissions.delete", method(true, object({ id }), (p) => {
+    if (!deps.permissions?.delete(p.id)) throw fail.notFound("no such permission rule");
+    return { ok: true };
+  }));
   def("lessons.list", method(true, object({ workspace_id: optional(id) }), (p) => ({ lessons: deps.lessons?.list(p.workspace_id) ?? [] })));
   def("lessons.delete", method(true, object({ id }), (p) => {
     if (!deps.lessons?.remove(p.id)) throw fail.notFound("no such lesson");

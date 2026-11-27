@@ -21,6 +21,7 @@ import type { DeviceGrants } from "./devices/mcp";
 import { devicesNote } from "./engines/claude";
 import type { ChatStore } from "./chats";
 import { pathsOf, unwrapCommand, WRITE_TOOLS, type LedgerStore, type LedgerView } from "./ledger";
+import { taskGrantAsked, type PermissionRequest, type PermissionStore, type PermissionWorkspace } from "./permissions";
 import { riskOf, toolRisk } from "./engines/safety";
 import { answerQuestions, formatAnswers, parseQuestions, questionsAsk } from "./handoffTalk";
 import { buildPack, gitSummary, planHandoff, recentMessages, tokensOf, type HandoffPlan } from "./handoff";
@@ -94,6 +95,7 @@ export interface TurnHost {
   /** Absolute, verified project root. */
   root: string;
   workspaceName: string;
+  permissions?: PermissionWorkspace;
   /** Notes to put in the system prompt ("" when none or memory is off). */
   memory: string;
   /** Recalled note lines this chat has not been given yet; delivered in the user message. */
@@ -113,9 +115,10 @@ export interface TurnHost {
   /** Sub-agents this chat can hand tasks to, and one's definition by name. */
   agents: { name: string; description: string }[];
   getAgent(name: string): { name: string; access: "read" | "edit" | "full"; body: string } | undefined;
-  toolStart(call: { call_id: string; tool: string; summary: string; detail?: string; choices?: ApprovalChoice[] }, needsApproval: boolean): void;
+  toolStart(call: { permissionRequest?: PermissionRequest; call_id: string; tool: string; summary: string; detail?: string; choices?: ApprovalChoice[] }, needsApproval: boolean): void;
   /** For engines that ask after a tool card is already shown: marks it awaiting approval, then resolves with the decision. */
-  askApproval(callId: string, card?: { summary: string; detail?: string; choices?: ApprovalChoice[] }): Promise<boolean>;
+  askApproval(callId: string, card?: { summary?: string; detail?: string; choices?: ApprovalChoice[]; permissionRequest?: PermissionRequest }): Promise<boolean>;
+  failApproval?(callId: string): void;
   /** The choice the person picked on the last card that offered choices (undefined: none offered). */
   choiceOf?(callId: string): string | undefined;
   /** The project's branch rule, for engines that guard branch creation (engines/branchGuard.ts). */
@@ -195,6 +198,7 @@ interface Running {
   controller: AbortController;
   /** Pending approval decisions by call id. */
   approvals: Map<string, (allowed: boolean, remember?: "allow" | "current") => void>;
+  permissionRequests: Map<string, PermissionRequest>;
   /** What the person asked to remember with a branch answer, by call id. */
   remembered: Map<string, "allow" | "current">;
   /** Which of a card's choices the person picked, by call id. */
@@ -215,6 +219,7 @@ interface Running {
 interface LateCard { turnId: string; chatId: string; workspaceId: string; questions: AskQuestion[] }
 
 export interface TurnDeps {
+  permissions?: PermissionStore;
   lessons?: import("./lessons").LessonStore;
   lessonsOn?(): boolean;
   /** Chosen per turn from the chat's engine, so a change applies to the next message. */
@@ -347,7 +352,7 @@ export class TurnManager {
    * Starts a turn. Without chat_id it continues the project's most recent chat
    * (creating one if there is none).
    */
-  submit(workspaceId: string, chatId: string | undefined, text: string, opts: { engineText?: string; event?: boolean; images?: string[]; attachments?: string[]; attachNote?: string; limitFrom?: string; requestId?: string; routeSteps?: import("./ledger").PlanStep[] } = {}): { turn_id: string; chat_id: string; engine: string } {
+  submit(workspaceId: string, chatId: string | undefined, text: string, opts: { fromPerson?: boolean; engineText?: string; event?: boolean; images?: string[]; attachments?: string[]; attachNote?: string; limitFrom?: string; requestId?: string; routeSteps?: import("./ledger").PlanStep[] } = {}): { turn_id: string; chat_id: string; engine: string } {
     const sentMs = Date.now();
     const workspace = this.deps.workspace(workspaceId);
     if (!workspace) throw fail.notFound("no such workspace");
@@ -456,7 +461,7 @@ export class TurnManager {
     this.led((l) => l.turnStart(started.id, { turn_id: turnId, engine: engine.id, ...(started.model ? { model: started.model } : {}), ...(started.effort ? { effort: started.effort } : {}), text, root, ...(opts.event ? { event: true } : {}) }));
     this.chatsChanged();
 
-    const running: Running = { turnId, sentMs, controller, approvals: new Map(), remembered: new Map(), chosen: new Map(), offered: new Map(), questions: new Map(), ...(planTurn ? { planTurn: true } : {}) };
+    const running: Running = { turnId, sentMs, controller, approvals: new Map(), permissionRequests: new Map(), remembered: new Map(), chosen: new Map(), offered: new Map(), questions: new Map(), ...(planTurn ? { planTurn: true } : {}) };
     // Stopping a turn denies anything still waiting for approval, and closes open questions.
     controller.signal.addEventListener("abort", () => {
       for (const resolve of running.approvals.values()) resolve(false);
@@ -469,11 +474,35 @@ export class TurnManager {
     this.running.set(chat.id, running);
     this.known.set(turnId, chat.id);
     const chatIdFinal = chat.id;
+    let permissionNote: string | undefined;
+    if (opts.fromPerson && !opts.event && !chat.upgrade && !chat.chief && chat.mode !== "read" && taskGrantAsked(text)) {
+      try {
+        permissionNote = this.deps.permissions?.grant({ id: workspace.id, root, name: workspace.name },
+          `You asked on ${new Date().toLocaleDateString()} in chat ${chat.id}.`);
+      } catch (e) {
+        this.deps.log(`permission grant failed: ${String(e)}`);
+        permissionNote = "Could not save the task grant. Approvals still ask.";
+      }
+    }
     // Start after this call's response is sent, so clients learn the turn_id first.
     const engineText = (opts.engineText ?? text) + planNote + (handoverAsk ? HANDOVER_ASK : "") + (attached.length ? (opts.attachNote ?? attachedNote(attached)) : "");
     const images = [...new Set([...(opts.images ?? []).filter((x) => x.startsWith(root + "/")), ...attached.filter((a) => a.kind === "image").map((a) => a.abs)])].slice(0, 12);
-    setImmediate(() => void this.run({ engine, workspace, chatId: chatIdFinal, root, running, turnId, text: engineText, rawText: text, history, reply, images, handoff, event: !!opts.event, ...(limitFrom ? { limitFrom } : {}) }));
+    setImmediate(() => void this.run({ engine, workspace, chatId: chatIdFinal, root, running, turnId, text: engineText, rawText: text, history, reply, images, handoff, ...(permissionNote ? { permissionNote } : {}), event: !!opts.event, ...(limitFrom ? { limitFrom } : {}) }));
     return { turn_id: turnId, chat_id: chat.id, engine: engine.id };
+  }
+
+  pendingApprovals(chatId: string): { turnId: string; cards: Extract<MessagePart, { kind: "tool" }>[] } | undefined {
+    const turn = this.running.get(chatId);
+    if (!turn) return undefined;
+    const reply = this.deps.chats.transcript(chatId).find((m) => m.role === "assistant" && m.turn_id === turn.turnId);
+    const cards = (reply?.parts ?? []).filter((p): p is Extract<MessagePart, { kind: "tool" }> => p.kind === "tool" && turn.approvals.has(p.call_id));
+    return { turnId: turn.turnId, cards };
+  }
+
+  pendingPermission(chatId: string, turnId: string, callId: string): PermissionRequest | undefined {
+    const turn = this.running.get(chatId);
+    if (turn?.turnId === turnId && turn.approvals.has(callId)) return turn.permissionRequests.get(callId);
+    return undefined;
   }
 
   /** The user's decision on a tool call that asked for approval. */
@@ -492,6 +521,7 @@ export class TurnManager {
     }
     r.offered.delete(callId);
     r.approvals.delete(callId);
+    r.permissionRequests.delete(callId);
     r.decider = who;
     resolve(allow, remember);
     return { resolved: true };
@@ -600,6 +630,7 @@ export class TurnManager {
     event?: boolean;
     /** The person's own words (without notes added for the engine): the asks in it are checked against the plan. */
     rawText?: string;
+    permissionNote?: string;
     /** H4: this turn runs here because that engine ran out of its limit. */
     limitFrom?: string;
   }): Promise<void> {
@@ -615,12 +646,8 @@ export class TurnManager {
     const emit = (type: TurnEventType, extra: Partial<TurnEvent> = {}): void => {
       const params: TurnEvent = { turn_id: turnId, chat_id: chatId, workspace_id: workspace.id, seq: seq++, type, ...extra };
       if (!["started", "completed", "failed", "interrupted"].includes(type)) timing.event(Date.now(), type === "delta" || type === "tool_start");
-      const deliver = (): void => {
-        this.deps.broadcast({ method: "turn.event", params });
-        try { this.deps.observe?.(params); } catch (e) { this.deps.log(`turn observer failed: ${e instanceof Error ? e.message : String(e)}`); }
-      };
-      // Voice may answer in the observer: register the resolver before publishing the request.
-      if (type === "approval_request") queueMicrotask(deliver); else deliver();
+      this.deps.broadcast({ method: "turn.event", params });
+      try { this.deps.observe?.(params); } catch (e) { this.deps.log(`turn observer failed: ${e instanceof Error ? e.message : String(e)}`); }
     };
     // The engine's plan, as a live checklist in this reply (every engine's plan ends in the task record).
     this.planSinks.set(chatId, (plan) => {
@@ -660,12 +687,19 @@ export class TurnManager {
     const recordApproval = (tool: string, command: string | undefined, decision: ApprovalEvent["decision"], who: ApprovalEvent["who"], seconds = 0): void => {
       jot({ kind: "approval", workspace_id: workspace.id, workspace: root, chat_id: chatId, turn_id: turnId, engine: engine.id, tool, prefix: approvalPrefix(tool, command), risk: /^(?:Bash|shell|run_command|exec_command|shell_command)$/i.test(tool) && command ? riskOf(command, root) : toolRisk(tool), decision, who, seconds });
     };
+    const permissions: PermissionWorkspace = { id: workspace.id, root, name: workspace.name,
+      ...(!meta?.upgrade && !chief && !meta?.review && this.deps.permissions ? { store: this.deps.permissions } : {}) };
+    const offerPermission = (request?: PermissionRequest) => {
+      if (!request || request.gate || request.kind === "computer" || request.kind === "browser") return undefined;
+      return permissions.store?.offer(permissions, request);
+    };
     const host: TurnHost = {
       recordApproval,
+      permissions,
       root,
       workspaceName: workspace.name,
       mode: () => this.deps.chats.get(chatId)?.mode ?? "supervised",
-      trusted: () => this.trustedChats.has(chatId),
+      trusted: () => !meta?.upgrade && !chief && !meta?.review && this.trustedChats.has(chatId),
       ...(() => {
         const recalled = memoryEnabled ? this.deps.memory?.prompt(workspace.id, text) ?? "" : "";
         if (memoryEnabled && !this.fixedNotes.has(chatId)) this.fixedNotes.set(chatId, this.deps.memory?.stable?.(workspace.id) ?? "");
@@ -709,11 +743,12 @@ export class TurnManager {
           return;
         }
         this.led((l) => l.toolStart(chatId, c));
+        if (needsApproval && c.permissionRequest) running.permissionRequests.set(c.call_id, c.permissionRequest);
         const choices = needsApproval && c.choices?.length ? c.choices : undefined;
         if (choices) running.offered.set(c.call_id, choices);
-        parts.push({ kind: "tool", call_id: c.call_id, tool: c.tool, summary: c.summary, ...(c.detail ? { detail: c.detail } : {}), ...(choices ? { choices } : {}), status: needsApproval ? "awaiting_approval" : "running" });
+        const permission = needsApproval && !choices ? offerPermission(c.permissionRequest) : undefined;
+        parts.push({ kind: "tool", call_id: c.call_id, tool: c.tool, summary: c.summary, ...(c.detail ? { detail: c.detail } : {}), ...(choices ? { choices } : {}), ...(permission ? { permission } : {}), status: needsApproval ? "awaiting_approval" : "running" });
         emit("tool_start", { call_id: c.call_id, tool: c.tool, summary: c.summary, ...(c.detail ? { detail: c.detail } : {}) });
-        if (needsApproval) emit("approval_request", { call_id: c.call_id, tool: c.tool, summary: c.summary, detail: c.detail, ...(choices ? { choices } : {}) });
       },
       chat: { ...(this.deps.chats.get(chatId) as ChatMeta) },
       ...(() => {
@@ -750,13 +785,27 @@ export class TurnManager {
         if (part) {
           part.status = "awaiting_approval";
           // The engine's card was made from the call's arguments; the tool may know more by now (what it is, where from).
-          if (card) { part.summary = card.summary; if (card.detail) part.detail = card.detail; if (card.choices?.length) part.choices = card.choices; }
+          if (card?.summary) part.summary = card.summary;
+          if (card?.detail) part.detail = card.detail;
+          if (card?.choices?.length) part.choices = card.choices;
+          if (card?.permissionRequest) delete part.branch;
+          if (!part.choices?.length && !part.branch && !part.permission) {
+            const permission = offerPermission(card?.permissionRequest);
+            if (permission) part.permission = permission;
+          }
         }
+        if (card?.permissionRequest) running.permissionRequests.set(callId, card.permissionRequest);
         if (card?.choices?.length) running.offered.set(callId, card.choices);
-        emit("approval_request", { call_id: callId, tool: part?.tool ?? "tool",
-          summary: card?.summary ?? part?.summary, detail: card?.detail ?? part?.detail,
-          choices: card?.choices ?? part?.choices });
         return host.approve(callId);
+      },
+      failApproval: (callId) => {
+        const pending = running.approvals.get(callId);
+        if (!pending) return;
+        running.approvals.delete(callId);
+        running.permissionRequests.delete(callId);
+        running.offered.delete(callId);
+        running.approvalFailed = true;
+        try { pending(false); } finally { running.approvalFailed = false; }
       },
       choiceOf: (callId) => running.chosen.get(callId),
       askUser: async (callId, questions, card) => {
@@ -795,7 +844,6 @@ export class TurnManager {
           part.summary = `Create branch ${info.names.join(", ")}`;
           part.branch = info;
         }
-        emit("approval_request", { call_id: callId, tool: part?.tool ?? "tool", summary: `Create branch ${info.names.join(", ")}`, branch: info });
         const allow = await host.approve(callId);
         const remember = running.remembered.get(callId);
         running.remembered.delete(callId);
@@ -814,14 +862,31 @@ export class TurnManager {
             const waited = Date.now() - askedAt;
             if (waited > APPROVAL_WAIT_MS) jot({ kind: "worker", what: "approval_wait", workspace_id: workspace.id, chat_id: chatId, turn_id: turnId, engine: engine.id, ms: waited, detail: `${allowed ? "allowed" : "denied"}: ${toolPart(callId)?.summary ?? callId}` });
             const card = toolPart(callId);
-            recordApproval(card?.tool ?? "tool", card?.detail ?? card?.summary, running.approvalFailed ? "failed" : allowed ? (remember === "allow" ? "always" : "allow") : "deny", running.decider ?? "auto", waited / 1000);
+            let saved = false;
+            if (allowed && card?.permission && (running.decider === "user" || running.decider === "voice")) {
+              try {
+                if (remember === "allow") {
+                  permissions.store?.save(workspace.id, card.permission, `You said yes on ${new Date().toLocaleDateString()} in chat ${chatId}.`);
+                  saved = !!permissions.store;
+                } else permissions.store?.approved(workspace.id, card.permission);
+              } catch (e) {
+                this.deps.log(`permission save failed: ${String(e)}`);
+                if (remember === "allow") say("\nCould not save this permission. Allowed once.\n");
+              }
+            }
+            recordApproval(card?.tool ?? "tool", card?.detail ?? card?.summary, running.approvalFailed ? "failed" : allowed ? (saved || (card?.branch && remember === "allow") ? "always" : "allow") : "deny", running.decider ?? "auto", waited / 1000);
             running.decider = undefined;
-            if (remember) running.remembered.set(callId, remember);
+            if (remember && card?.branch) running.remembered.set(callId, remember);
             const part = toolPart(callId);
             if (part) part.status = allowed ? "running" : "denied";
             emit("approval_resolved", { call_id: callId, approved: allowed });
             resolve(allowed);
           });
+          // A relay can answer synchronously from the notification. Register the request first.
+          const card = toolPart(callId);
+          emit("approval_request", { call_id: callId, tool: card?.tool ?? "tool",
+            summary: card?.summary, detail: card?.detail, branch: card?.branch, choices: card?.choices,
+            ...(card?.permission ? { permission: card.permission } : {}) });
         }),
       log: (line) => this.deps.log(line),
       handoffSent: (via, chars) => {
@@ -936,6 +1001,7 @@ export class TurnManager {
       else parts.push({ kind: "text", text: delta });
       emit("delta", { text: delta });
     };
+    if (o.permissionNote) say(`${o.permissionNote}\n\n`);
     const finishPlan = (): void => {
       say(PLAN_STOPPED);
       reply.status = "complete";
@@ -1102,7 +1168,7 @@ export class TurnManager {
     let reply = "";
     // The same tools as the real turn (another tool list would miss the cache), but nothing is shown and nothing risky is allowed.
     const quiet: TurnHost = {
-      ...o.host, memoryNew: undefined, mode: () => "supervised", trusted: () => false, toolStart: () => {}, toolEnd: () => {}, planUpdated: () => {},
+      ...o.host, permissions: { id: "", root: o.host.root }, memoryNew: undefined, mode: () => "supervised", trusted: () => false, toolStart: () => {}, toolEnd: () => {}, planUpdated: () => {},
       approve: async () => false, askApproval: async () => false, askBranch: async () => ({ allow: false }),
       askUser: async () => ({ skipped: true, reason: "Put the question in a Q: line." }),
       handoffSent: (via, chars) => { sent = true; o.host.handoffSent?.(via, chars); },

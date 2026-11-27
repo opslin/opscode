@@ -87,7 +87,7 @@ try {
 
   // ---- permission modes ------------------------------------------------------------------------------------
   // Read only is "default" with the writing tools switched off, not plan mode (plan mode saves a plan file).
-  for (const [mode, expect, bypass] of [["read", "default", false], ["auto_edits", "acceptEdits", false], ["full", "bypassPermissions", true]]) {
+  for (const [mode, expect, bypass] of [["read", "default", false], ["auto_edits", "acceptEdits", false], ["full", "acceptEdits", false]]) {
     await C.call("chat.set_mode", { chat_id: chat.id, mode });
     await run(chat, "hi");
     a = lastArgv("claude");
@@ -141,7 +141,7 @@ try {
   await C.call("turn.approve", { turn_id: turn, call_id: "exec-1", allow: false });
   await waitFor(() => finished(turn), 6000);
   t.check("after Deny Codex does not run it", !existsSync(join(proj, "from-codex.txt")) && text(turn).includes("Not run."));
-  for (const [mode, sandbox, approval, turnSandbox] of [["read", "read-only", "never", "readOnly"], ["auto_edits", "workspace-write", "untrusted", "workspaceWrite"], ["auto", "danger-full-access", "untrusted", "dangerFullAccess"], ["full", "danger-full-access", "never", "dangerFullAccess"]]) {
+  for (const [mode, sandbox, approval, turnSandbox] of [["read", "read-only", "never", "readOnly"], ["auto_edits", "workspace-write", "untrusted", "workspaceWrite"], ["auto", "danger-full-access", "untrusted", "dangerFullAccess"], ["full", "danger-full-access", "untrusted", "dangerFullAccess"]]) {
     clear();
     await C.call("chat.set_mode", { chat_id: chat.id, mode });
     await run(chat, "hi");

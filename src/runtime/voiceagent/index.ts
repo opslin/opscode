@@ -31,6 +31,8 @@ import type { WebHost } from "../webTools";
 import { voiceTools, type WorkerApi, type WorkerSpec } from "./tools";
 import { describeProject, findFolders, findProjects, lookFolder, type ProjectFacts } from "./projects";
 import type { EngineInfo } from "../engines/detect";
+import { decide, taskGrantAsked, taskGrantOnly, type PermissionStore } from "../permissions";
+import type { PermissionOffer } from "../../shared/protocol";
 import { riskOf, type Risk } from "../engines/safety";
 import { buildPack } from "../handoff";
 
@@ -60,6 +62,7 @@ export interface VoiceComputer {
 }
 
 export interface VoiceAgentDeps {
+  permissions?: PermissionStore;
   learnLessons?(workspaceId: string, chatId: string, text: string): void;
   broadcast(n: RpcNotification): void;
   log(line: string): void;
@@ -104,7 +107,7 @@ export interface VoiceAgentDeps {
   doneCheck?: typeof runDoneCheck;
 }
 
-interface Approval { call_id: string; tool: string; summary: string; detail?: string; /** The agent has told the person about it (a plain spoken yes/no may now answer it). */ asked?: boolean }
+interface Approval { call_id: string; turn_id?: string; permission?: PermissionOffer; branch?: boolean; choices?: boolean; tool: string; summary: string; detail?: string; /** The agent has told the person about it (a plain spoken yes/no may now answer it). */ asked?: boolean }
 
 /** A short, plain spoken yes or no ("okay, do it", "yes go ahead", "no, don't"); anything else is left to the agent. */
 export function spokenAnswer(text: string): "yes" | "no" | null {
@@ -383,7 +386,7 @@ export class VoiceAgentService {
       id, workspaceId: ws.id, workspaceName: ws.name, root, brainChat: chat.id, record: record.id, liveUser: null, liveAgent: null, lastUser: null, resumeRecap: resumed.length > 0, brainPick, brainTurns: 0, convo: resumed.slice(-CONVO_KEEP).map((m) => ({ who: m.role === "user" ? "person" as const : "you" as const, text: clip(m.text, 600) })), saidNow: "", viewChat, workerPick: o.worker ?? {},
       state: "starting", hearing: false, brainTurn: null, ignoreTurn: null, pumping: false, ended: false, queue: [], buf: new SentenceStream(),
       ttsId: null, ttsOpen: false, playing: false, lastAudioEnd: 0, spoken: [], files: [], filesToBrain: new Set(), filesToWorker: new Set(),
-      workers: [], trusted: false, tokens: new Set(), tools: [], looked: new Set(), lastHeard: "", lastHeardAt: 0, compSteps: [], compAsk: "", budget: new ResearchBudget(),
+      workers: [], trusted: this.d.permissions?.trusted(ws.id) ?? false, tokens: new Set(), tools: [], looked: new Set(), lastHeard: "", lastHeardAt: 0, compSteps: [], compAsk: "", budget: new ResearchBudget(),
     };
     s.tools = [...voiceTools(this.api(s)), ...researchTools({ budget: s.budget, rootOf: (p) => (p ? d.rootOf(this.projectNamed(p)) : s.root), chatId: chat.id, workspaceId: ws.id, ...(d.web?.() ? { web: d.web() } : {}), used: (tool, what) => this.emit(s, "act", { kind: tool.startsWith("web") ? "browse" : "peek", tool, path: what, what }) }), ...voiceBrowserTools(d.browser?.(ws.id, chat.id) ?? [], (tool, what) => this.emit(s, "act", { kind: "browse", tool, what })), this.showWorkersTool(s)];
     if (d.diagnostics) s.tools.push(...d.diagnostics().map((t): Tool => ({ ...t, kind: "chief" })));
@@ -568,7 +571,7 @@ export class VoiceAgentService {
     if (!t) return;
     this.interrupt(session);
     s.heardLanguage = undefined;
-    this.heard(s, t, { typed: true });
+    if (!this.permissionByVoice(s, t)) this.heard(s, t, { typed: true });
   }
 
   /** The agent is answering: thinking, or its voice is being made or played. */
@@ -703,8 +706,7 @@ export class VoiceAgentService {
         // Said again while the agent was still thinking and has not said a word: one message in two pieces, answered once.
         const more = !!s.brainTurn && !s.playing && !s.ttsOpen && !s.saidNow.trim() && !!s.lastHeard && Date.now() - s.lastHeardAt < JOIN_WINDOW_MS;
         if (this.busyTalking(s)) this.bargeIn(s);
-        if (!s.workers.some((w) => w.upgrade) && this.trustByVoice(s, text)) break;
-        if (this.answerByVoice(s, text)) break;
+        if (this.permissionByVoice(s, text)) break;
         if (more) this.jotVoice(s, "joined_pieces");
         if (more) { const at = s.convo.length - 1; if (at >= 0 && s.convo[at]!.who === "person" && s.convo[at]!.text === clip(s.lastHeard, 600)) s.convo.splice(at, 1); text = joinPieces(s.lastHeard, text); }
         s.heardLanguage = spokenKind(text);
@@ -835,45 +837,105 @@ export class VoiceAgentService {
 
   // ---- approvals answered by voice ---------------------------------------------------------------------------------------------
 
-  /** The one approval the agent has asked the person about, if exactly one is open. */
+  private openApprovals(w: Worker): Approval[] {
+    const lookup = this.d.turns.pendingApprovals;
+    if (!lookup) return w.pending;
+    const turn = lookup.call(this.d.turns, w.chatId);
+    return turn?.cards.map((card) => ({
+      call_id: card.call_id, turn_id: turn.turnId, tool: card.tool, summary: card.summary,
+      ...(card.detail ? { detail: card.detail } : {}), ...(card.permission ? { permission: card.permission } : {}),
+      ...(card.branch ? { branch: true } : {}), ...(card.choices?.length ? { choices: true } : {}),
+      asked: w.pending.some((p) => p.call_id === card.call_id && p.turn_id === turn.turnId && p.asked),
+    })) ?? [];
+  }
+
+  /** A spoken answer can select the only open request, even before the worker's question was read aloud. */
   private askedApproval(s: Sess): { w: Worker; p: Approval } | undefined {
-    const open = s.workers.flatMap((w) => w.pending.filter((p) => p.asked).map((p) => ({ w, p })));
-    return open.length === 1 ? open[0] : undefined;
+    const open = s.workers.flatMap((w) => this.openApprovals(w).map((p) => ({ w, p })));
+    const asked = open.filter(({ p }) => p.asked);
+    return asked.length === 1 ? asked[0] : open.length === 1 ? open[0] : undefined;
   }
 
-  /** Turns self-approval on or off for every worker (now and later ones). Answers what is waiting when it turns on. */
-  setTrust(s: Sess, on: boolean, why: string): string {
+  private setTrust(s: Sess, on: boolean): string {
+    this.d.permissions?.setTrusted(s.workspaceId, on);
     s.trusted = on;
-    for (const w of s.workers) if (!w.upgrade) this.d.turns.setTrusted?.(w.chatId, on);
     this.emit(s, "trust", { on });
-    if (!on) return "Self-approval is off: every approval goes to the person again.";
-    let n = 0;
-    for (const w of s.workers.filter((worker) => !worker.upgrade)) for (const p of [...w.pending]) {
-      // What the person was just asked about is theirs to answer, and "allow it yourself" answered it.
-      if (p.asked || approvalRisk(p) !== "high") { this.quietApprove(s, w, p); n++; }
+    if (on) for (const w of s.workers) for (const p of this.openApprovals(w)) {
+      if (this.relayAllows(s, w, p)) this.quietApprove(s, w, p);
     }
-    return `Self-approval is on (${why}). ${n ? `Approved ${n} waiting request${n === 1 ? "" : "s"}. ` : ""}From now on only deleting, migrations, database writes, push and deploy reach the person.`;
+    return on ? `Self-approval is on in ${s.workspaceName}. In Auto mode, medium-risk actions can go ahead. High-risk actions still ask.`
+      : `Self-approval is off in ${s.workspaceName}.`;
   }
 
-  /** "Allow it yourself" said aloud. A short sentence while an approval waits is answered here; anything longer also goes to the agent. */
-  private trustByVoice(s: Sess, text: string): boolean {
-    const v = spokenTrust(text);
-    if (!v || (v === "on") === s.trusted) return false;
-    const waiting = s.workers.some((w) => w.pending.length);
-    const note = this.setTrust(s, v === "on", `the person said "${clip(text, 80)}"`);
-    if (!waiting || text.trim().split(/\s+/).length > 14) return false; // the agent hears the words too and sees the change in <workers>
+  private relayAllows(s: Sess, w: Worker, p: Approval): boolean {
+    if (w.upgrade || p.branch || p.choices || w.workspaceId !== s.workspaceId) return false;
+    const turnId = p.turn_id ?? w.turnId;
+    if (!turnId) return false;
+    const request = this.d.turns.pendingPermission?.(w.chatId, turnId, p.call_id);
+    // Device tools, branch decisions and install choices have their own gates.
+    if (request?.command === undefined) return false;
+    const mode = this.d.chats.get(w.chatId)?.mode;
+    return !!mode && mode !== "read" && decide(request, { id: w.workspaceId, root: s.root,
+      ...(this.d.permissions ? { store: this.d.permissions } : {}) }, mode, !this.d.permissions && s.trusted) === "allow";
+  }
+
+  private permissionByVoice(s: Sess, text: string): boolean {
+    const upgrade = s.workers.some((w) => w.upgrade);
+    if (!upgrade && this.d.permissions && taskGrantAsked(text)) {
+      let note: string;
+      try {
+        note = this.d.permissions.grant({ id: s.workspaceId, root: s.root, name: s.workspaceName },
+          `You asked on ${new Date().toLocaleDateString()} in chat ${s.record}.`);
+        for (const w of s.workers) for (const p of this.openApprovals(w)) {
+          if (this.relayAllows(s, w, p)) this.quietApprove(s, w, p);
+        }
+      } catch (e) {
+        this.d.log(`permission grant failed: ${String(e)}`);
+        note = "Could not save the task grant. Approvals still ask.";
+      }
+      this.permissionReply(s, text, note);
+      // A longer message can carry the task in addition to the grant.
+      return taskGrantOnly(text);
+    }
+    const always = /^(?:yes[, ]+)?(?:please )?(?:next time (?:approve|allow)(?: it| this)? yourself|(?:don['’]?t|do not) ask (?:me )?again (?:for|about) (?:this|it)|always (?:allow|approve) (?:this|it))[.!]?$/i.test(text.trim());
+    if (!upgrade && always) {
+      const a = this.askedApproval(s);
+      if (!a?.p.permission) {
+        this.permissionReply(s, text, "There is no single rule to save. Use the approval card to answer the request.");
+      } else {
+        this.emitHeard(s, text);
+        this.remember(s, "person", text);
+        this.resolveApproval(s, a.w, a.p, true, `The person chose ${a.p.permission.label}`, "voice", "allow");
+      }
+      return true;
+    }
+    const mentionsPermission = /^\s*(?:["“`]|(?:what|why|how|explain|if|when|suppose|imagine|repeat|quote)\b)/i.test(text);
+    const trust = upgrade || mentionsPermission ? null : spokenTrust(text);
+    if (trust) {
+      let note: string;
+      try { note = this.setTrust(s, trust === "on"); }
+      catch (e) {
+        this.d.log(`project self-approval save failed: ${String(e)}`);
+        note = "Could not save self-approval.";
+      }
+      this.permissionReply(s, text, note);
+      return text.trim().split(/\s+/).length <= 14;
+    }
+    return this.answerByVoice(s, text);
+  }
+
+  private permissionReply(s: Sess, text: string, note: string): void {
     this.emitHeard(s, text);
     this.remember(s, "person", text);
-    s.queue.push({ kind: "heard", text: `<trust_changed>${note} Confirm in a few words.</trust_changed>` });
-    this.setState(s, "thinking");
-    void this.pump(s);
-    return true;
+    this.sayNow(s, [note]);
+    this.closeVoice(s);
   }
 
   /** Approves without telling the agent (no tokens spent): self-approval, or a step the person already allowed. */
   private quietApprove(s: Sess, w: Worker, p: Approval): void {
-    if (!w.turnId) return;
-    try { this.d.turns.approve(w.turnId, p.call_id, true, undefined, undefined, "auto"); } catch { /* the turn ended */ }
+    const turnId = p.turn_id ?? w.turnId;
+    if (!turnId) return;
+    try { if (!this.d.turns.approve(turnId, p.call_id, true, undefined, undefined, "auto").resolved) return; } catch { return; }
     w.pending = w.pending.filter((x) => x.call_id !== p.call_id);
     this.emit(s, "worker", this.workerInfo(s, w));
     this.emit(s, "approval", { worker: w.id, call_id: p.call_id, allow: true, auto: true });
@@ -884,6 +946,8 @@ export class VoiceAgentService {
     const a = this.askedApproval(s);
     const said = a ? spokenAnswer(text) : null;
     if (!a || !said) return false;
+    // With an unread card, a bare answer is deliberate. A new instruction may start with "yes" too.
+    if (!a.p.asked && !/^(?:yes|no|approve|approved|deny|allow|go ahead|yes go ahead|do it|refuse|proceed)[.!]?$/i.test(text.trim())) return false;
     this.emitHeard(s, text);
     this.remember(s, "person", text);
     this.resolveApproval(s, a.w, a.p, said === "yes", `The person said "${clip(text, 120)}"`);
@@ -891,27 +955,29 @@ export class VoiceAgentService {
   }
 
   /** Answers a worker's approval (spoken yes/no, or the box's Allow/Deny) and tells the agent so it confirms in a few words. */
-  private resolveApproval(s: Sess, w: Worker, p: Approval, allow: boolean, why: string, who: "user" | "voice" = "voice"): void {
-    if (!w.turnId) return;
+  private resolveApproval(s: Sess, w: Worker, p: Approval, allow: boolean, why: string, who: "user" | "voice" = "voice", remember?: "allow"): boolean {
+    const turnId = p.turn_id ?? w.turnId;
+    if (!turnId) return false;
     this.emit(s, "act", { kind: "visit", worker: w.id });
     let done = false;
-    try { done = this.d.turns.approve(w.turnId, p.call_id, allow, undefined, undefined, who).resolved; } catch { /* the turn ended */ }
+    try { done = this.d.turns.approve(turnId, p.call_id, allow, remember, undefined, who).resolved; } catch { /* the turn ended */ }
     w.pending = w.pending.filter((x) => x.call_id !== p.call_id);
     this.emit(s, "worker", this.workerInfo(s, w));
     this.emit(s, "approval", { worker: w.id, call_id: p.call_id, allow });
     s.queue.push({ kind: "heard", text: `<approval_answered worker="${w.id}" title="${w.title}">${why}. ${done ? (allow ? "It was approved" : "It was refused") : "It had already been answered"}: ${clip(p.summary, 200)}. Confirm in a few words (for example "Done, it's going ahead."). Do not call work_approve.</approval_answered>` });
     this.setState(s, "thinking");
     void this.pump(s);
+    return done;
   }
 
   /** The Allow / Deny buttons on a worker's box. */
-  approve(session: string, callId: string, allow: boolean): { ok: boolean } {
+  approve(session: string, callId: string, allow: boolean, remember?: "allow", chatId?: string): { ok: boolean } {
     const s = this.require(session);
-    for (const w of s.workers) {
-      const p = w.pending.find((x) => x.call_id === callId);
-      if (p) { this.resolveApproval(s, w, p, allow, `The person pressed ${allow ? "Allow" : "Deny"} on the worker's box`, "user"); return { ok: true }; }
-    }
-    return { ok: false };
+    const matches = s.workers.filter((w) => !chatId || w.chatId === chatId)
+      .flatMap((w) => this.openApprovals(w).filter((p) => p.call_id === callId).map((p) => ({ w, p })));
+    const a = matches.length === 1 ? matches[0] : undefined;
+    if (!a) return { ok: false };
+    return { ok: this.resolveApproval(s, a.w, a.p, allow, `The person pressed ${allow ? "Allow" : "Deny"} on the worker's box`, "user", remember) };
   }
 
   // ---- the front agent ----------------------------------------------------------------------------------------------------------
@@ -1166,7 +1232,7 @@ export class VoiceAgentService {
   private onWorkerEvent(s: Sess, w: Worker, ev: TurnEvent): void {
     switch (ev.type) {
       case "started":
-        Object.assign(w, { turnId: ev.turn_id, status: "running", startedAt: Date.now(), endedAt: undefined, current: undefined, recent: [], pending: [], text: "", error: undefined });
+        if (w.turnId !== ev.turn_id) Object.assign(w, { turnId: ev.turn_id, status: "running", startedAt: Date.now(), endedAt: undefined, current: undefined, recent: [], pending: [], text: "", error: undefined });
         this.emit(s, "worker", this.workerInfo(s, w));
         break;
       case "delta": w.text += ev.text ?? ""; if (w.text.length > 20_000) w.text = w.text.slice(-12_000); break;
@@ -1182,15 +1248,15 @@ export class VoiceAgentService {
       case "approval_request": {
         // The summary comes with the card; fall back to the tool name.
         const summary = ev.summary ?? w.current ?? ev.tool ?? "a tool";
-        const ap: Approval = { call_id: String(ev.call_id ?? ""), tool: String(ev.tool ?? ""), summary, ...(ev.detail ? { detail: ev.detail } : {}) };
+        const ap: Approval = { call_id: String(ev.call_id ?? ""), turn_id: ev.turn_id, tool: String(ev.tool ?? ""), summary,
+          ...(ev.detail ? { detail: ev.detail } : {}), ...(ev.permission ? { permission: ev.permission } : {}),
+          ...(ev.branch ? { branch: true } : {}), ...(ev.choices?.length ? { choices: true } : {}) };
         w.pending = [...w.pending.filter((p) => p.call_id !== ev.call_id), ap];
-        // Self-approval: anything short of deleting, migrating, pushing or deploying goes ahead without a word.
-        if (!w.upgrade && s.trusted && approvalRisk(ap) !== "high") { this.quietApprove(s, w, ap); break; }
         this.emit(s, "worker", this.workerInfo(s, w));
         this.news(s, `<worker_update worker="${w.id}" title="${w.title}" status="waiting_for_approval">Wants to: ${clip(summary, 160)}${ev.detail && ev.detail !== summary ? ` (${clip(ev.detail, 160)})` : ""}. call_id ${ev.call_id}. Ask the person yes or no in one short sentence, no explanation.</worker_update>`);
         break;
       }
-      case "approval_resolved": w.pending = w.pending.filter((p) => p.call_id !== ev.call_id); this.emit(s, "worker", this.workerInfo(s, w)); break;
+      case "approval_resolved": w.pending = w.pending.filter((p) => p.call_id !== ev.call_id || (p.turn_id ?? w.turnId) !== ev.turn_id); this.emit(s, "worker", this.workerInfo(s, w)); break;
       case "completed": case "failed": case "interrupted": {
         w.status = ev.type === "completed" ? "complete" : ev.type;
         w.endedAt = Date.now();
@@ -1291,13 +1357,20 @@ export class VoiceAgentService {
   private workerInfo(s: Sess, w: Worker): Record<string, unknown> {
     const ask = w.pending[0];
     const meta = this.d.chats.get(w.chatId);
-    return { engine: meta?.engine ?? "api", ...(meta?.model ? { model: meta.model } : {}), ...(meta?.effort ? { effort: meta.effort } : {}), project: w.project, workspace_id: w.workspaceId, id: w.id, title: w.title, status: w.status, started_at: w.startedAt, ended_at: w.endedAt, current: w.current, files: this.filesChanged(w).length, waiting: w.pending.length, chat_id: w.chatId, view: w.chatId === s.viewChat, ...(ask ? { ask: { call_id: ask.call_id, summary: clip(ask.summary, 160), ...(ask.detail ? { detail: clip(ask.detail, 240) } : {}) } } : {}) };
+    return { engine: meta?.engine ?? "api", ...(meta?.model ? { model: meta.model } : {}), ...(meta?.effort ? { effort: meta.effort } : {}), project: w.project, workspace_id: w.workspaceId, id: w.id, title: w.title, status: w.status, started_at: w.startedAt, ended_at: w.endedAt, current: w.current, files: this.filesChanged(w).length, waiting: w.pending.length, chat_id: w.chatId, view: w.chatId === s.viewChat, ...(ask ? { ask: { call_id: ask.call_id, summary: clip(ask.summary, 160), ...(ask.detail ? { detail: clip(ask.detail, 240) } : {}), ...(ask.permission ? { permission: ask.permission } : {}) } } : {}) };
   }
 
   private addWorker(s: Sess, chatId: string, title: string, ws: Workspace): Worker {
     const w: Worker = { id: `w${s.workers.length + 1}`, chatId, workspaceId: ws.id, project: ws.name, title: clip(title.trim() || "Work", 60), status: "none", recent: [], pending: [], text: "", stoppedByAgent: new Set(), later: [], continues: 0, verifies: 0, chainStart: new Date().toISOString(), chainTools: [] };
     s.workers.push(w);
-    if (s.trusted) this.d.turns.setTrusted?.(chatId, true);
+    const active = this.d.turns.pendingApprovals?.(chatId);
+    if (active) {
+      w.status = "running";
+      w.turnId = active.turnId;
+      w.pending = active.cards.map((p) => ({ call_id: p.call_id, turn_id: active.turnId, tool: p.tool, summary: p.summary,
+        ...(p.detail ? { detail: p.detail } : {}), ...(p.permission ? { permission: p.permission } : {}),
+        ...(p.branch ? { branch: true } : {}), ...(p.choices?.length ? { choices: true } : {}) }));
+    }
     return w;
   }
 
@@ -1381,7 +1454,7 @@ export class VoiceAgentService {
     if (old.engine && old.engine !== "api") chat = d.chats.setEngine(chat.id, { engine: old.engine, ...(old.model ? { model: old.model } : {}), ...(old.effort ? { effort: old.effort } : {}) }) ?? chat;
     d.chats.rename(chat.id, w.title);
     w.chatId = chat.id;
-    if (s.trusted) d.turns.setTrusted?.(chat.id, true);
+    if (!d.permissions && s.trusted) d.turns.setTrusted?.(chat.id, true);
     // The list first: the window can only show a chat it knows.
     d.broadcast({ method: "chat.changed", params: { chats: d.chats.list() } });
     if (s.viewChat === was) { s.viewChat = chat.id; this.emit(s, "bind", { chat_id: chat.id }); }
@@ -1400,7 +1473,7 @@ export class VoiceAgentService {
     s.filesToWorker.clear();
     // The first message names a chat after its first words; the agent's own short title is better.
     if (fresh) { this.d.chats.rename(w.chatId, w.title); this.d.broadcast({ method: "chat.changed", params: { chats: this.d.chats.list() } }); }
-    Object.assign(w, { turnId: r.turn_id, status: "running", startedAt: Date.now(), endedAt: undefined, current: undefined, recent: [], pending: [], text: "", error: undefined });
+    if (w.turnId !== r.turn_id) Object.assign(w, { turnId: r.turn_id, status: "running", startedAt: Date.now(), endedAt: undefined, current: undefined, recent: [], pending: [], text: "", error: undefined });
     this.emit(s, "worker", this.workerInfo(s, w));
     return r.turn_id;
   }
@@ -1601,14 +1674,17 @@ export class VoiceAgentService {
         return `Stopped ${w.id}.`;
       },
       workApprove: (callId, allow) => {
-        const w = s.workers.find((x) => x.pending.some((p) => p.call_id === callId));
-        if (!w || !w.turnId) throw new Error("No worker is waiting on that approval.");
-        if (w.upgrade) throw new Error("Ask the person to say yes or no to the pending Upgrade approval, or use the approval card.");
-        this.emit(s, "act", { kind: "visit", worker: w.id });
-        const r = this.d.turns.approve(w.turnId, callId, allow, undefined, undefined, "voice");
+        const candidates = s.workers.flatMap((w) => this.openApprovals(w).filter((p) => p.call_id === callId).map((p) => ({ w, p })));
+        const a = candidates.length === 1 ? candidates[0] : undefined;
+        const turnId = a?.p.turn_id ?? a?.w.turnId;
+        if (!a || !turnId) throw new Error("No worker is waiting on that approval.");
+        if (!allow || !this.relayAllows(s, a.w, a.p)) throw new Error("Ask the person to say yes or no, or use the approval card.");
+        this.emit(s, "act", { kind: "visit", worker: a.w.id });
+        const r = this.d.turns.approve(turnId, a.p.call_id, allow, undefined, undefined, "auto");
         return r.resolved ? (allow ? "Approved." : "Refused.") : "That approval had already been answered.";
       },
-      workTrust: (on) => this.setTrust(s, on, on ? "the person told you to decide approvals yourself" : "the person wants to be asked again"),
+      workTrust: (on) => this.d.permissions ? `Self-approval is ${this.d.permissions.trusted(s.workspaceId) ? "on" : "off"} in this project.`
+        : this.setTrust(s, on),
       budget: () => s.budget.take(),
       projectHistory: (project, count, savedChats, query) => {
         const ws = project ? this.projectNamed(project) : this.d.workspace(s.workspaceId);

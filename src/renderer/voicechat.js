@@ -186,7 +186,7 @@ export function createVoiceMode(o) {
     const rec = workers.get(id);
     if (!rec?.callId || !session) return;
     rec.el.dataset.answered = allow ? "allow" : "deny";
-    void call("voiceagent.approve", { session, call_id: rec.callId, allow }).catch((e) => toast(e.message));
+    void call("voiceagent.approve", { session, call_id: rec.callId, chat_id: rec.info.chat_id, allow }).catch((e) => toast(e.message));
   }
   function upsertWorker(w) {
     let rec = workers.get(w.id);
@@ -593,8 +593,9 @@ export function createVoiceMode(o) {
   // A worker's box in the saved chat: the chat leaves a slot where the worker started; the live box goes into it (renderer/workerbox.js).
   const lastWorker = new Map(); // worker chat id -> its latest event
   const boxHandlers = {
-    approve: (i) => { if (session && i.ask) void call("voiceagent.approve", { session, call_id: i.ask.callId, allow: true }).catch((e) => toast(e.message)); },
-    refuse: (i) => { if (session && i.ask) void call("voiceagent.approve", { session, call_id: i.ask.callId, allow: false }).catch((e) => toast(e.message)); },
+    approve: (i) => { if (session && i.ask) void call("voiceagent.approve", { session, call_id: i.ask.callId, chat_id: i.chatId, allow: true }).catch((e) => toast(e.message)); },
+    always: (i) => { if (session && i.ask) void call("voiceagent.approve", { session, call_id: i.ask.callId, chat_id: i.chatId, allow: true, remember: "allow" }).catch((e) => toast(e.message)); },
+    refuse: (i) => { if (session && i.ask) void call("voiceagent.approve", { session, call_id: i.ask.callId, chat_id: i.chatId, allow: false }).catch((e) => toast(e.message)); },
     open: (i) => nav.selectChat?.(i.chatId),
   };
   const slotsOf = (chatId) => [...o.root.querySelectorAll("[data-worker-box][data-chat]")].filter((el) => el.dataset.chat === chatId);

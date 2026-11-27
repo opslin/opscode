@@ -1,7 +1,7 @@
 // What the notch shows, worked out from the runtime's own events (turn.event, chat.changed). Pure: no Electron, no
 // timers, so scripts/test-phase56.mjs drives it directly. Main feeds it events and sends snapshot() to the notch page.
 
-import type { ChatMeta, TurnEvent, Workspace } from "../shared/protocol";
+import type { ChatMeta, PermissionOffer, TurnEvent, Workspace } from "../shared/protocol";
 
 export type NotchStatus = "working" | "needs" | "done" | "failed" | "idle";
 export type NotchPose = "sleeping" | "working" | "needs" | "done" | "error";
@@ -15,6 +15,7 @@ export interface NotchApproval {
   detail?: string;
   choices?: { id: string; label: string; hint?: string }[];
   branch?: boolean;
+  permission?: PermissionOffer;
   at: number;
 }
 
@@ -187,6 +188,7 @@ export class NotchModel {
           turn_id: ev.turn_id, call_id: ev.call_id, tool: ev.tool ?? "tool", summary: oneLine(ev.summary ?? ""),
           ...(ev.detail ? { detail: ev.detail.slice(0, 1200) } : {}),
           ...(ev.choices?.length ? { choices: ev.choices.slice(0, 4) } : {}),
+          ...(ev.permission ? { permission: ev.permission } : {}),
           ...(ev.branch ? { branch: true } : {}),
           at: now,
         });

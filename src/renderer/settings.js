@@ -17,6 +17,7 @@ export const SECTIONS = [
   { id: "devices", label: "Devices", icon: "monitor", keywords: "android phone pair qr code internet relay connection disconnect" },
   { id: "appearance", label: "Appearance", icon: "sun", keywords: "theme light dark text size density font" },
   { id: "models", label: "Models & keys", icon: "chat", keywords: "api key provider anthropic openai model base url gateway openrouter ollama secret" },
+  { id: "permissions", label: "Permissions", icon: "sliders", keywords: "approval rules allow ask forbid project deploy" },
   { id: "memory", label: "Memory", icon: "file", keywords: "notes remember brief draft pin scope" },
   { id: "mcp", label: "MCP servers", icon: "link", keywords: "mcp server tools plugin connector url command" },
   { id: "skills", label: "Skills", icon: "file", keywords: "skill steps slash command reusable instructions import" },
@@ -703,7 +704,34 @@ function devices() {
   ];
 }
 
-const BUILDERS = { voice: () => [header("Voice", "Local listening and your choice of speaking voice."), group("Voice", ...voiceRows(state.settings))], general, devices, appearance, models, memory, mcp, skills, agents, plugins, computer, import: importPage, keyboard };
+function permissions() {
+  const list = h("div", { class: "set-card", role: "region", "aria-label": "Saved permission rules" },
+    row("Loading permissions…", null, null));
+  const date = (value) => value ? new Date(value).toLocaleString() : "—";
+  const load = async () => {
+    try {
+      const { rules } = await state.client.call("permissions.list", {});
+      list.replaceChildren(...(rules.length ? rules.map((rule) => {
+        const pattern = rule.pattern.join(" ");
+        const remove = h("button", { class: "btn btn-ghost btn-sm", type: "button", "aria-label": `Delete rule for ${pattern}`, onclick: async () => {
+          remove.disabled = true;
+          try { await state.client.call("permissions.delete", { id: rule.id }); await load(); }
+          catch (e) { remove.disabled = false; toast(e.message); }
+        } }, "Delete");
+        return row(h("code", { style: "overflow-wrap:anywhere" }, pattern),
+          h("div", {}, h("div", {}, `${rule.decision} · ${rule.project} · ${rule.uses} uses`),
+            h("div", {}, rule.source), h("div", {}, `Last used ${date(rule.last_used)} · ${rule.expires ? `Expires ${date(rule.expires)}` : "No expiry"}`)), remove);
+      }) : [row("No saved rules", null, null)]));
+    } catch (e) {
+      list.replaceChildren(row("Could not load permissions", e.message,
+        h("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => void load() }, "Retry")));
+    }
+  };
+  void load();
+  return [header("Permissions", "Rules and task grants saved for your projects."), list];
+}
+
+const BUILDERS = { voice: () => [header("Voice", "Local listening and your choice of speaking voice."), group("Voice", ...voiceRows(state.settings))], general, devices, appearance, models, permissions, memory, mcp, skills, agents, plugins, computer, import: importPage, keyboard };
 
 // ---- page -----------------------------------------------------------------------------------
 let host = null;

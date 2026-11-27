@@ -6,6 +6,7 @@
 //  - Stopped run when stopped (continue in one tap), Error state when it failed (retry).
 // Markdown is Opscode's own renderer (safe DOM built from text nodes), mounted as nodes.
 
+import type { PermissionOffer } from "../shared/protocol";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { BookOpenIcon, GitBranchIcon, FileTextIcon, GlobeIcon, SearchIcon, ShieldAlertIcon, SquareTerminalIcon, UsersIcon, WrenchIcon } from "lucide-react";
 import { RunActivity, type RunActivityEntry } from "@/components/assistant-ui/elements/run-activity";
@@ -24,7 +25,7 @@ export type MsgPart =
   | { kind: "plan"; steps: PlanStepV[]; by?: string; missing?: string[] }
   | { kind: "check"; items: { level: "fail" | "warn"; text: string }[]; review?: { state: "running" | "done" | "failed"; by: string; count?: number; note?: string } }
   | { kind: "route"; role: "plan" | "build" | "chore" | "fix"; tier: string; engine: string; model?: string; effort?: string; reasons: string[]; from?: { engine?: string; model?: string }; fresh?: boolean; note?: string }
-  | { kind: "tool"; call_id: string; tool: string; summary: string; detail?: string; status: "awaiting_approval" | "awaiting_answer" | "running" | "done" | "error" | "denied"; output?: string; branch?: { names: string[]; current: string }; choices?: { id: string; label: string; hint?: string }[]; questions?: AskQ[]; answers?: { id: string; picks: string[]; other?: string }[]; skipped?: boolean };
+  | { kind: "tool"; call_id: string; tool: string; summary: string; detail?: string; status: "awaiting_approval" | "awaiting_answer" | "running" | "done" | "error" | "denied"; output?: string; branch?: { names: string[]; current: string }; choices?: { id: string; label: string; hint?: string }[]; permission?: PermissionOffer; questions?: AskQ[]; answers?: { id: string; picks: string[]; other?: string }[]; skipped?: boolean };
 interface PlanStepV { step: string; status: "pending" | "in_progress" | "done"; size?: "hard" | "normal" | "chore"; done_when?: string; risks?: string[] }
 interface AskQ { id: string; header?: string; question: string; options: { label: string; description?: string }[]; multi?: boolean }
 export interface MsgSnap { turnId: string; parts: MsgPart[]; status: "streaming" | "complete" | "interrupted" | "failed"; error?: string; startedAt?: number; endedAt?: number }
@@ -309,7 +310,10 @@ export function Message({ m, on }: { m: MsgSnap; on: MsgHandlers }) {
       ) : (
         <ApprovalCard key={p.call_id} className="max-w-none" data-call={p.call_id} state="request" variant={COMMANDS.has(p.tool) ? "destructive" : "default"}
           icon={<ShieldAlertIcon className="size-4" />} title={COMMANDS.has(p.tool) ? "Run this command?" : EDITS.has(p.tool) ? "Change this file?" : "Allow this?"} subtitle={p.tool}
-          command={p.detail ? p.detail.slice(0, 1200) : p.summary} allowOnceLabel="Allow" denyLabel="Deny"
+          command={p.detail ? p.detail.slice(0, 1200) : p.summary} denyLabel="Deny"
+          description={p.permission ? `${p.permission.label}${p.permission.suggested ? "?" : ""}` : undefined}
+          alwaysAllowLabel="Always for this project"
+          onAlwaysAllow={p.permission ? () => on.approve(p.call_id, true, "allow") : undefined}
           onAllowOnce={() => on.approve(p.call_id, true)} onDeny={() => on.approve(p.call_id, false)} />
       ))}
       {m.status === "interrupted" ? (

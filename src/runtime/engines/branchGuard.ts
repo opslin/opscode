@@ -7,6 +7,8 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { readJson, writeJsonAtomic } from "../jsonFile";
 import { shipBlocked, shipRefusal } from "../upgrade";
+import { commandParts } from "./safety";
+import { commandText } from "../permissionFloor";
 
 export type BranchRule = "ask" | "current" | "allow";
 export const BRANCH_RULES: readonly BranchRule[] = ["ask", "current", "allow"];
@@ -66,12 +68,14 @@ export interface BranchHost {
   remember(rule: BranchRule): void;
 }
 
-export interface BranchVerdict { allow: boolean; message?: string }
+export interface BranchVerdict { allow: boolean; message?: string; checkCommand?: boolean }
 
 const stay = (cur: string): string => `The person wants to keep working on the current branch${cur ? ` (${cur})` : ""} in this project, so do not create a new branch. Make the change and commit on it if asked, or say what you would have named a branch.`;
 
 /** Whether guardBranch has anything to say about this command (a new branch, or a ship command in the Upgrade chat). */
-export const guarded = (host: { noShip?: boolean }, command: string): boolean => branchCreations(command).length > 0 || (!!host.noShip && !!shipBlocked(command));
+export function guarded(host: { noShip?: boolean }, command: string, allowBranch = true): boolean {
+  return (allowBranch && branchCreations(command).length > 0) || (!!host.noShip && !!shipBlocked(command));
+}
 
 /** null when the command creates no branch (and ships nothing in the Upgrade chat); otherwise the verdict (asking the person when the project's rule says ask). */
 export async function guardBranch(
@@ -85,10 +89,15 @@ export async function guardBranch(
   if (!names.length || !host.branch) return null;
   const cur = host.branch.current();
   const rule = host.branch.policy();
-  if (rule === "allow") { host.recordApproval?.("shell", command, "allow", "rule"); return { allow: true }; }
+  // The branch answer covers branch creation. A combined command still needs its own decision.
+  const checkCommand = commandParts(commandText(command)).length > 1;
+  if (rule === "allow") {
+    if (!checkCommand) host.recordApproval?.("shell", command, "allow", "rule");
+    return { allow: true, checkCommand };
+  }
   if (rule === "current") { host.recordApproval?.("shell", command, "deny", "rule"); return { allow: false, message: stay(cur) }; }
   if (!host.askBranch) return null;
   const a = await host.askBranch(callId, { names, current: cur });
   if (a.remember) host.branch.remember(a.remember);
-  return a.allow ? { allow: true } : { allow: false, message: stay(cur) };
+  return a.allow ? { allow: true, checkCommand } : { allow: false, message: stay(cur) };
 }

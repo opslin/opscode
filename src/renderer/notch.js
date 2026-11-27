@@ -510,7 +510,7 @@ function approvalCard(s, a, i) {
     ? [h("button", { class: "wbtn", type: "button", onclick: deny }, "Deny"), ...a.choices.slice(0, 3).map((ch, k) => h("button", { class: `wbtn${k === 0 ? " lit" : ""}`, type: "button", title: ch.hint ?? "", onclick: (e) => allow(e, { choice: ch.id }) }, ch.label))]
     : [
       h("button", { class: "wbtn", type: "button", onclick: deny }, "Deny"),
-      h("button", { class: "wbtn", type: "button", title: "Allow, and don't ask again for this in this project", onclick: (e) => allow(e, { remember: "allow" }) }, "Always"),
+      ...(a.branch || a.permission ? [h("button", { class: "wbtn", type: "button", onclick: (e) => allow(e, { remember: "allow" }) }, "Always")] : []),
       h("button", { class: "wbtn lit", type: "button", onclick: (e) => allow(e) }, "Allow"),
     ];
   return h("div", { class: "card stagger", style: `--i:${i}` },
@@ -520,6 +520,7 @@ function approvalCard(s, a, i) {
       h("span", { class: "tag" }, led("needs"), "Approval")),
     h("div", { class: "what" }, h("b", {}, a.tool.replace(/_/g, " ")), a.summary ? ` · ${a.summary}` : ""),
     a.detail ? h("pre", {}, a.detail) : null,
+    a.permission ? h("div", { class: "what" }, a.permission.label + (a.permission.suggested ? "?" : "")) : null,
     h("div", { class: "btns" }, ...btns),
   );
 }

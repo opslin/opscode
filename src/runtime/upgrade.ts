@@ -143,6 +143,7 @@ export interface OpenDeps {
   /** Today's report (no AI step: the chat's own agent does the thinking). */
   report(): Promise<DailyReport>;
   lessonsText?(): string;
+  permissionsText?(): string;
   pick(): EnginePick;
   mode: PermissionMode;
   candidates?: string[];
@@ -161,7 +162,8 @@ export async function openUpgrade(d: OpenDeps, now = new Date()): Promise<OpenRe
   const seen = readSeen(d.stateDir);
   const fresh = newProblems(report, seen);
   const learned = d.lessonsText?.();
-  const md = [reportMarkdown(report, { chatLinks: true }), learned].filter(Boolean).join("\n\n");
+  const permissions = d.permissionsText?.();
+  const md = [reportMarkdown(report, { chatLinks: true }), learned, permissions].filter(Boolean).join("\n\n");
   let chat = todaysChat(d.chats.list(workspace.id), workspace.id, day);
   let created = false;
   let added = false;
@@ -175,10 +177,13 @@ export async function openUpgrade(d: OpenDeps, now = new Date()): Promise<OpenRe
     d.chats.save(chat.id);
     created = true;
     added = true;
-  } else if (fresh.length || learned && !d.chats.transcript(chat.id).some((m) => m.turn_id.startsWith("upgrade-report-") && m.text.includes(learned))) {
-    d.chats.transcript(chat.id).push(reportMessage(md, `upgrade-report-${day}-${now.getTime()}`, true, now));
-    d.chats.save(chat.id);
-    added = true;
+  } else {
+    const transcript = d.chats.transcript(chat.id);
+    if (fresh.length || [learned, permissions].some((section) => section && !transcript.some((m) => m.turn_id.startsWith("upgrade-report-") && m.text.includes(section)))) {
+      transcript.push(reportMessage(md, `upgrade-report-${day}-${now.getTime()}`, true, now));
+      d.chats.save(chat.id);
+      added = true;
+    }
   }
   const nowSeen = markSeen(d.stateDir, report, now);
   return { chat, workspace, created, workspace_created: workspaceCreated, report_added: added, status: upgradeStatus(report, nowSeen, chat.id) };
@@ -279,6 +284,7 @@ export interface UpgradeToolDeps {
   today?(): string;
   reflectLessons?(workspaceId?: string): Promise<number>;
   lessonsText?(): string;
+  permissionsText?(): string;
 }
 
 const clip = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n)}\n… (${s.length - n} more characters)` : s);
@@ -328,7 +334,7 @@ export function upgradeTools(d: UpgradeToolDeps, _scope?: ToolScope): Tool[] {
       async run(i) {
         if (i.date !== undefined && (typeof i.date !== "string" || !DATE_RE.test(i.date))) return { output: "date must be YYYY-MM-DD", is_error: true };
         const r = await buildReport(d.stateDir, { date: day(i.date, d) });
-        return { output: clip([reportMarkdown(r, { chatLinks: true }), d.lessonsText?.()].filter(Boolean).join("\n\n"), 14_000), is_error: false };
+        return { output: clip([d.permissionsText?.(), reportMarkdown(r, { chatLinks: true }), d.lessonsText?.()].filter(Boolean).join("\n\n"), 14_000), is_error: false };
       },
     },
     {
