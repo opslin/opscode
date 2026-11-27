@@ -10,6 +10,7 @@ import { readJson, writeJsonAtomic } from "./jsonFile";
 import { killTree, spawnProgram } from "./proc";
 import { localDay } from "./report";
 import { launchSelfChange, type CheckOutput } from "./selfchangeLaunch";
+import { sourceTree, type ShipSource } from "./shipSource";
 import { scriptsIn, testMap, testScript } from "./selfchangeTestMap";
 
 export interface SelfChangeWorktree {
@@ -18,6 +19,7 @@ export interface SelfChangeWorktree {
   branch: string;
   base: string;
   lastUsed: number;
+  gate?: { tree: string; callId: string };
 }
 
 export interface GateStep {
@@ -47,7 +49,8 @@ export class SelfChange {
   private readonly worktrees: Record<string, SelfChangeWorktree>;
   private readonly testing = new Set<string>();
 
-  constructor(stateDir: string, private readonly inUse: (chatId: string) => boolean = () => false, private readonly onRemoved: (chatId: string) => void = () => {}) {
+  constructor(stateDir: string, private readonly inUse: (chatId: string) => boolean = () => false, private readonly onRemoved: (chatId: string) => void = () => {},
+    private readonly runGate: typeof gate = gate) {
     this.file = join(stateDir, "selfchange.json");
     this.worktrees = (readJson(this.file) ?? {}) as Record<string, SelfChangeWorktree>;
   }
@@ -122,15 +125,30 @@ export class SelfChange {
     return removed;
   }
 
-  async gate(w: SelfChangeWorktree, chatId: string, signal?: AbortSignal): Promise<GateResult> {
+  shipSource(repo: string, chatId: string, callId?: string): (ShipSource & { callId: string }) | undefined {
+    const w = this.get(repo, chatId);
+    if (!w?.gate || this.testing.has(w.path) || (callId && callId !== w.gate.callId)) return undefined;
+    if (w.gate.tree !== sourceTree(w.path)) return undefined;
+    return { repo: w.repo, path: w.path, branch: w.branch, tree: w.gate.tree, callId: w.gate.callId };
+  }
+
+  async gate(w: SelfChangeWorktree, chatId: string, signal?: AbortSignal, callId?: string): Promise<GateResult> {
     if (this.testing.has(w.path)) throw new Error("The test gate is already running.");
     this.testing.add(w.path);
     try {
-      const result = await gate(w, { signal });
+      delete w.gate;
+      this.save();
+      const tree = callId ? sourceTree(w.path) : undefined;
+      const result = await this.runGate(w, { signal });
+      if (result.ok && !signal?.aborted && tree && callId && tree === sourceTree(w.path)) {
+        w.gate = { tree, callId };
+        this.save();
+      }
       jot({ kind: "upgrade", what: "tested", ok: result.ok, chat_id: chatId, detail: w.branch });
       return result;
     } finally { this.testing.delete(w.path); }
   }
+
 }
 
 const untracked = (cwd: string) => paths(git(cwd, "ls-files", "-z", "--others", "--exclude-standard"))

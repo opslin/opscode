@@ -27,6 +27,10 @@ export interface SupervisorOptions {
   /** The launch gate can stop Electron and its runtime with one group signal. */
   sharedProcessGroup?: boolean;
   appVersion: string;
+  shipKey?: string;
+  shipStartup?: boolean;
+  onUnexpectedExit?(): void;
+  onMessage?(message: unknown): void;
   log(line: string): void;
 }
 
@@ -64,6 +68,8 @@ export class RuntimeSupervisor {
     return new RuntimeSupervisor(options, await freePort(), randomBytes(32).toString("hex"));
   }
 
+  finishShipStartup(): void { this.options.shipStartup = false; }
+
   get pid(): number | undefined {
     return this.child?.pid;
   }
@@ -73,7 +79,7 @@ export class RuntimeSupervisor {
     const { command, args, env, log } = this.options;
     const child = spawn(command, args, {
       env,
-      stdio: ["ignore", "pipe", "pipe", "pipe"],
+      stdio: ["ignore", "pipe", "pipe", "pipe", ...(this.options.onMessage ? ["ipc" as const] : [])],
       detached: !WINDOWS && !this.options.sharedProcessGroup, // own process group, so stop() can signal the whole tree
       windowsHide: true,
     });
@@ -88,6 +94,8 @@ export class RuntimeSupervisor {
       stateDir: this.options.stateDir,
       appVersion: this.options.appVersion,
       parentPid: process.pid,
+      shipKey: this.options.shipKey,
+      shipStartup: this.options.shipStartup,
     };
     const fd3 = child.stdio[3] as Writable | null;
     fd3?.on("error", () => undefined);
@@ -106,6 +114,7 @@ export class RuntimeSupervisor {
       for (const line of chunk.split("\n")) if (line.trim()) log(`runtime(stderr): ${line}`);
     });
 
+    if (this.options.onMessage) child.on("message", this.options.onMessage);
     child.on("error", (err) => log(`runtime: spawn error ${err.message}`));
     child.on("exit", (code, signal) => this.onExit(child, code, signal));
   }
@@ -162,6 +171,7 @@ export class RuntimeSupervisor {
       this.options.log(`runtime: stopped code=${code} signal=${signal}`);
       return;
     }
+    this.options.onUnexpectedExit?.();
     this.options.log(`runtime: exited unexpectedly code=${code} signal=${signal}`);
     jot({ kind: "crash", where: "runtime", message: `runtime process exited unexpectedly (code ${code}${signal ? `, ${signal}` : ""})` });
 

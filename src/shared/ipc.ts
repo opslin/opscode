@@ -49,6 +49,8 @@ export const CH = {
   NOTCH_VIEWING: "opscode:notch-viewing",
   /** main -> main window: open a chat or a new chat because the notch asked ({ chat_id?, workspace_id?, draft? }). */
   NOTCH_OPEN: "opscode:notch-open",
+  SHIP: "opscode:ship",
+  SHIP_READY: "opscode:ship-ready",
   MOBILE_DEVICES: "opscode:mobile-devices",
 } as const;
 

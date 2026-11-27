@@ -11,6 +11,7 @@ import type { PermissionMode } from "../../shared/protocol";
 import type { ToolDef } from "./llm";
 
 export interface ToolCtx {
+  callId?: string;
   root: string;
   signal: AbortSignal;
   /** Saves a draft note for this project; throws if memory is off. */

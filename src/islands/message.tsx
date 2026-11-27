@@ -28,7 +28,7 @@ export type MsgPart =
   | { kind: "tool"; call_id: string; tool: string; summary: string; detail?: string; status: "awaiting_approval" | "awaiting_answer" | "running" | "done" | "error" | "denied"; output?: string; branch?: { names: string[]; current: string }; choices?: { id: string; label: string; hint?: string }[]; permission?: PermissionOffer; questions?: AskQ[]; answers?: { id: string; picks: string[]; other?: string }[]; skipped?: boolean };
 interface PlanStepV { step: string; status: "pending" | "in_progress" | "done"; size?: "hard" | "normal" | "chore"; done_when?: string; risks?: string[] }
 interface AskQ { id: string; header?: string; question: string; options: { label: string; description?: string }[]; multi?: boolean }
-export interface MsgSnap { turnId: string; parts: MsgPart[]; status: "streaming" | "complete" | "interrupted" | "failed"; error?: string; startedAt?: number; endedAt?: number }
+export interface MsgSnap { turnId: string; parts: MsgPart[]; status: "streaming" | "complete" | "interrupted" | "failed"; error?: string; shipCallId?: string; startedAt?: number; endedAt?: number }
 export interface MsgHandlers {
   approve(callId: string, allow: boolean, remember?: "allow" | "current", choice?: string): void;
   /** Opens the question card of this call again (it sits on top of the message box). */
@@ -39,6 +39,7 @@ export interface MsgHandlers {
   fixChecks?(items: { level: "fail" | "warn"; text: string }[]): void;
   continue?(): void;
   retry?(): void;
+  ship?(callId: string): void;
   /** Opscode's markdown renderer: text -> a DOM node. */
   markdown(text: string): Node;
 }
@@ -189,13 +190,16 @@ function AskLine({ p, open }: { p: Extract<MsgPart, { kind: "tool" }>; open?: ()
   );
 }
 
-function UpgradeGateCard({ p }: { p: Extract<MsgPart, { kind: "tool" }> }) {
+function UpgradeGateCard({ p, ready, ship }: { p: Extract<MsgPart, { kind: "tool" }>; ready: boolean; ship?: (id: string) => void }) {
   const text = p.output ?? "";
   const matches = [...text.matchAll(/^- (Pass|Fail|Skip) — (Type check|Changed files|Voice tests|Launch|New tests)$/gm)];
   const title = p.status === "running" ? "Running Upgrade tests" : p.status === "done" ? "Test gate passed" : "Test gate failed";
   return (
     <div className="check-card" data-slot="upgrade-test-gate" data-state={p.status === "error" ? "fail" : "review"}>
-      <div className="check-head"><span className="check-title">{title}</span></div>
+      <div className="check-head">
+        <span className="check-title">{title}</span>
+        {ship ? <button type="button" className="btn btn-primary btn-sm pxwave ml-auto" disabled={!ready || p.status !== "done"} onClick={() => ship(p.call_id)}>Ship</button> : null}
+      </div>
       {matches.length ? (
         <ul className="check-items">
           {matches.map(([, status, name]) => <li key={name} data-level={status === "Fail" ? "fail" : undefined}>
@@ -297,7 +301,7 @@ export function Message({ m, on }: { m: MsgSnap; on: MsgHandlers }) {
       {route ? <RouteChip r={route} /> : null}
       {plan ? <PlanCard plan={plan} finished={m.status === "complete"} {...(on.continuePlan ? { onContinue: on.continuePlan } : {})} /> : null}
       {check ? <CheckCard items={check.items} {...(check.review ? { review: check.review } : {})} {...(on.fixChecks ? { onFix: () => on.fixChecks!(check.items) } : {})} /> : null}
-      {gates.map((p) => <UpgradeGateCard key={p.call_id} p={p} />)}
+      {gates.map((p) => <UpgradeGateCard key={p.call_id} p={p} ready={m.shipCallId === `${m.turnId}:${p.call_id}`} {...(on.ship ? { ship: (id: string) => on.ship!(`${m.turnId}:${id}`) } : {})} />)}
       {questions.map((p) => <AskLine key={p.call_id} p={p} {...(on.openQuestion ? { open: () => on.openQuestion!(p.call_id) } : {})} />)}
       {asking.map((p) => p.choices?.length ? (
         // More than one way to say yes (where a skill is installed): one button per choice, what each means in the details.

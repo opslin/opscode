@@ -305,6 +305,7 @@ lines.on("line", (line) => {
   touch();
   try {
     switch (req.cmd) {
+      case "ping": out({ ev: "pong" }); break;
       case "start": void begin("dictate", req); break;
       case "converse": void begin("converse", req); break;
       case "audio": if (s && !s.stopping && typeof req.pcm === "string") accept(s, pcmFromBase64(req.pcm)); break;

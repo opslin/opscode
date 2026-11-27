@@ -3,10 +3,9 @@
 // Servers run with your permissions, so every MCP tool call asks for approval.
 
 import { type ChildProcessWithoutNullStreams } from "node:child_process";
-import { delimiter, PROGRAM_EXTS, spawnProgram, userToolDirs } from "./proc";
+import { resolveProgram, spawnProgram } from "./proc";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { accessSync, constants, readdirSync } from "node:fs";
 import type { McpServerInfo, McpState } from "../shared/protocol";
 import { validateBaseUrl } from "./agent/llm";
 import { ensurePrivateDir, readJson, writeJsonAtomic } from "./jsonFile";
@@ -93,27 +92,6 @@ export function checkSecrets(env?: Record<string, string>, headers?: Record<stri
 /** "https://host/…": enough to see where it goes, nothing of the key. */
 export const maskUrl = (u: string): string => { try { return `${new URL(u).origin}/…`; } catch { return "…"; } };
 const NEEDS_KEY = /\b(401|403)\b|unauthori[sz]ed|forbidden|auth(entication|orization)? (required|failed)|invalid (api )?(key|token)|missing (api )?(key|token)|access token|api key/i;
-
-/** Finds a bare program name (npx, uvx…) also in the usual install places an app launched from the Dock doesn't see. */
-function resolveProgram(command: string): { command: string; pathAdd?: string } {
-  if (command.includes("/") || command.includes("\\")) return { command };
-  const home = process.env.HOME || process.env.USERPROFILE || "";
-  const dirs = [...(process.env.PATH ?? "").split(delimiter), "/opt/homebrew/bin", "/usr/local/bin", join(home, ".local/bin"), join(home, ".bun/bin"), join(home, ".cargo/bin"), ...userToolDirs()];
-  try {
-    const nvm = join(home, ".nvm/versions/node");
-    const versions = readdirSync(nvm).filter((v) => /^v\d/.test(v)).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-    for (const v of versions) dirs.push(join(nvm, v, "bin"));
-  } catch { /* no nvm */ }
-  for (const d of dirs.filter(Boolean)) {
-    for (const ext of PROGRAM_EXTS) {
-      try {
-        accessSync(join(d, `${command}${ext}`), constants.X_OK);
-        return { command: join(d, `${command}${ext}`), pathAdd: d };
-      } catch { /* keep looking */ }
-    }
-  }
-  return { command };
-}
 
 /** "npx -y @acme/mcp" -> ["npx","-y","@acme/mcp"]; honours simple quotes, no shell. */
 export function splitCommand(line: string): string[] {

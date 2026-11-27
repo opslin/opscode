@@ -1,3 +1,5 @@
+import { ResumeStore } from "./resume";
+import { RestartControl } from "./restartControl";
 // Runtime entry. Started by main with a JSON bootstrap on fd 3 (never argv/env):
 // reads it, opens the settings store, starts the session server on loopback,
 // prints READY_LINE, and exits cleanly on SIGTERM or if its parent disappears.
@@ -126,6 +128,7 @@ async function main(): Promise<void> {
   lessons.importDrafts(memory.list());
   watchJournal((event) => { if (settings.get().memory_enabled) lessons.observe(event); });
   const chats = new ChatStore(boot.stateDir);
+  const resume = new ResumeStore(boot.stateDir);
   // What happened in each chat, for hand-offs between engines (docs/cross-engine-handoff-plan.md).
   const ledger = new LedgerStore(boot.stateDir, log);
   // Local voice input: Whisper Large-v3 Turbo Q5.
@@ -245,6 +248,7 @@ async function main(): Promise<void> {
   let automations: AutomationRunner | undefined;
   let chief: ChiefManager | undefined;
   let voiceAgent: VoiceAgentService | undefined;
+  let restart: RestartControl | undefined;
   let devicesRef: DeviceBridge | undefined;
   let simsRef: IosSimulators | undefined;
 
@@ -301,7 +305,7 @@ async function main(): Promise<void> {
         return [...own, ...baseTools(scope), ...userMcpTools(false)];
       };
       const memoryOn = (): boolean => settings.get().memory_enabled;
-      turns = new TurnManager({ selfChange, permissions, lessons, lessonsOn: memoryOn, ledger, secondReview: () => settings.get().second_review, autoModel: { codexModelIds: () => engines.codexModelIds(), codexInstalled: () => !!engines.codexPath(), opusBlocked: () => opusBlocked(limits.all().find((l) => l.engine === "claude-code")) }, freshSessionTokens: () => settings.get().fresh_session_tokens, toolOutputTokens: () => settings.get().tool_output_tokens, autoContinue: () => settings.get().auto_continue, doneCheckOn: () => settings.get().done_check, brainSource: (root) => compileBrain(root, { tasteFile: join(boot.stateDir, "taste.md") }), noAsk: (c) => (voiceAgent?.isWorkerChat(c.id) ? "Nobody can answer now: the person is talking with the voice agent, which reads your reply. Put the open question at the end of your reply." : undefined), accounts: { resolve: (e, c) => accounts.resolve(e, c), touch: (e, id) => accounts.touch(e, id), authFailed: (e, id) => void accounts.invalidate(e, id) }, autoSwitch: new AutoSwitch({ enabled: () => engines.settings().auto_switch, installed: (e) => !!(e === "claude-code" ? engines.claudePath() : engines.codexPath()), limits: () => limits.all(), limitsFor: (e, id) => limits.forAccount(e, id ?? "default"), accountOf: (e, c) => accounts.resolve(e, c) }), branches: branchRules, turnEnded: (chatId) => { skillFinder.touch(chatId); }, chatDeleted: (chatId) => { skillFinder.chatGone(chatId); }, agents: { catalog: (wid) => agentSet.list(wid).map((x) => ({ name: x.name, description: x.description })), get: (wid, name) => { const a = agentSet.get(wid, name); return a ? { name: a.def.name, access: a.def.access, body: a.def.body } : undefined; } }, skills: { catalog: (wid) => skillset.list(wid).map((x) => ({ name: x.name, description: x.description })), read: (wid, name) => skillset.get(wid, name)?.body, files: (wid) => skillset.files(wid) }, chats, defaultMode: () => settings.get().default_mode, extraTools: mcpTools, devices: { tools: deviceTools, grants: deviceGrants, url: () => `http://127.0.0.1:${boot.port}${DEVICES_MCP_PATH}` }, memory: {
+      turns = new TurnManager({ resume, selfChange, permissions, lessons, lessonsOn: memoryOn, ledger, secondReview: () => settings.get().second_review, autoModel: { codexModelIds: () => engines.codexModelIds(), codexInstalled: () => !!engines.codexPath(), opusBlocked: () => opusBlocked(limits.all().find((l) => l.engine === "claude-code")) }, freshSessionTokens: () => settings.get().fresh_session_tokens, toolOutputTokens: () => settings.get().tool_output_tokens, autoContinue: () => settings.get().auto_continue, doneCheckOn: () => settings.get().done_check, brainSource: (root) => compileBrain(root, { tasteFile: join(boot.stateDir, "taste.md") }), noAsk: (c) => (voiceAgent?.isWorkerChat(c.id) ? "Nobody can answer now: the person is talking with the voice agent, which reads your reply. Put the open question at the end of your reply." : undefined), accounts: { resolve: (e, c) => accounts.resolve(e, c), touch: (e, id) => accounts.touch(e, id), authFailed: (e, id) => void accounts.invalidate(e, id) }, autoSwitch: new AutoSwitch({ enabled: () => engines.settings().auto_switch, installed: (e) => !!(e === "claude-code" ? engines.claudePath() : engines.codexPath()), limits: () => limits.all(), limitsFor: (e, id) => limits.forAccount(e, id ?? "default"), accountOf: (e, c) => accounts.resolve(e, c) }), branches: branchRules, turnEnded: (chatId) => { skillFinder.touch(chatId); }, chatDeleted: (chatId) => { skillFinder.chatGone(chatId); }, agents: { catalog: (wid) => agentSet.list(wid).map((x) => ({ name: x.name, description: x.description })), get: (wid, name) => { const a = agentSet.get(wid, name); return a ? { name: a.def.name, access: a.def.access, body: a.def.body } : undefined; } }, skills: { catalog: (wid) => skillset.list(wid).map((x) => ({ name: x.name, description: x.description })), read: (wid, name) => skillset.get(wid, name)?.body, files: (wid) => skillset.files(wid) }, chats, defaultMode: () => settings.get().default_mode, extraTools: mcpTools, devices: { tools: deviceTools, grants: deviceGrants, url: () => `http://127.0.0.1:${boot.port}${DEVICES_MCP_PATH}` }, memory: {
         enabled: memoryOn,
         stable: (wid) => memoryOn() ? memory.stablePrompt(wid) : "",
         prompt: (wid, query) => (memoryOn() ? (query === undefined ? memory.promptFor(wid) : memory.recall(wid, query).text) : ""),
@@ -317,7 +321,12 @@ async function main(): Promise<void> {
       for (const id of chats.reviewChatIds()) { try { tm.deleteChat(id); } catch { /* gone */ } } // a review that was cut short by a stop or a crash leaves its hidden chat
       // Voice mode: a front agent you talk to that briefs the worker chat (src/runtime/voiceagent, docs/voice-mode-plan.md).
       broadcastAct = (params) => hub.broadcast({ method: "computer.act", params });
-      voiceAgent = new VoiceAgentService({ permissions, learnLessons: (wid, chatId, text) => { if (memoryOn()) lessons.learn(wid, chatId, text); },
+      voiceAgent = new VoiceAgentService({
+        resumeNote: (note) => { try { resume.setVoice(note); } catch (e) { log(`voice resume notes: ${String(e)}`); } },
+        ...(boot.shipKey && process.send ? { shipWord: (chatId, session, action) => {
+          if (process.connected) process.send?.({ type: "ship-word", chatId, session, action }, () => {});
+        } } : {}),
+        permissions, learnLessons: (wid, chatId, text) => { if (memoryOn()) lessons.learn(wid, chatId, text); },
         broadcast: hub.broadcast, log, voice, tts, turns: tm, chats,
         // The person's Mac for voice mode: the same tools, instant commands and learned tasks as chats.
         ...(hands ? { computer: {
@@ -435,7 +444,6 @@ async function main(): Promise<void> {
         },
         log,
       });
-      automations.startScheduler();
       const runner = automations;
       chief = new ChiefManager({
         stateDir: boot.stateDir,
@@ -471,7 +479,9 @@ async function main(): Promise<void> {
       // Learn this Codex's model ids once (a short app-server, no model run), so a mode's Codex pick applies from the first worker.
       // Right after start the agents are read again in the background (the windows already have the last answer from disk).
       engineRefresher.revalidate(0);
-      cm.startTicker(Number(process.env.OPSCODE_CHIEF_TICK_MS) || undefined);
+      // Timed work waits while a new build is being health-checked: a turn cannot start then, so it would be marked failed.
+      const startTimed = (): void => { runner.startScheduler(); cm.startTicker(Number(process.env.OPSCODE_CHIEF_TICK_MS) || undefined); };
+      if (!boot.shipStartup) startTimed();
       hub.onHttp(CHIEF_MCP_PATH, chiefMcpHandler((token) => cm.toolsFor(token) ?? voiceAgent?.toolsFor(token), boot.appVersion));
       hub.onSessionClosed((sessionId) => t.sessionClosed(sessionId));
       // The report is built on demand; reflection also gets a daily timer so learning
@@ -487,7 +497,21 @@ async function main(): Promise<void> {
       const reflectDaily = (): void => { void reflectLessons(undefined, false).catch((e: unknown) => log(`lessons: ${String(e)}`)); };
       const reflectTimer = setInterval(reflectDaily, 60 * 60_000); reflectTimer.unref();
       const reflectStart = setTimeout(reflectDaily, 60_000); reflectStart.unref();
-      return buildMethods({ permissions, lessons, reflectLessons, stateDir: boot.stateDir, brain: { compile: (root) => compileBrain(root, { tasteFile: join(boot.stateDir, "taste.md") }), tasteGet: () => { try { return readFileSync(join(boot.stateDir, "taste.md"), "utf8"); } catch { return ""; } }, tasteSet: (text) => writeFileSync(join(boot.stateDir, "taste.md"), text, { mode: 0o600 }) }, branches: branchRules, version: boot.appVersion, settings, workspaces, terminals: t, turns, providers, memory, chats, plugins, skillset, agents: agentSet, actions: new ActionStore(boot.stateDir), engines: { store: engines, codex: codexEngine, acp: acpEngines, refresher: engineRefresher, limits, accounts }, imageGen, usage, library, leads, automations: () => automations as AutomationRunner, chief: () => chief as ChiefManager, mcp, computer, hands: { hands, replays, ready: handsReady, askAccess, known: (ok: boolean) => { axKnown = { ok, at: Date.now() }; }, steps: chatSteps, act: (p: Record<string, unknown>) => broadcastAct(p) }, voice, tts, sarvam, voiceAgent: () => voiceAgent as VoiceAgentService, devices: () => devicesRef as DeviceBridge, ios: () => simsRef, broadcast: hub.broadcast });
+      restart = new RestartControl({
+        onStarted: startTimed,
+        key: boot.shipKey, startupPending: boot.shipStartup === true, turns: tm, resume, chats, selfChange, voiceAgent, voice,
+        root: (chatId) => {
+          const chat = chats.get(chatId);
+          const ws = chat?.upgrade && workspaces.get(chat.workspace_id);
+          return ws ? rootOf(ws) : undefined;
+        },
+        flush: () => {
+          chats.flush();
+          if (chats.saveError) throw new Error("Could not save chats before restarting.");
+          ledger.flush();
+        },
+      });
+      return buildMethods({ restart, permissions, lessons, reflectLessons, stateDir: boot.stateDir, brain: { compile: (root) => compileBrain(root, { tasteFile: join(boot.stateDir, "taste.md") }), tasteGet: () => { try { return readFileSync(join(boot.stateDir, "taste.md"), "utf8"); } catch { return ""; } }, tasteSet: (text) => writeFileSync(join(boot.stateDir, "taste.md"), text, { mode: 0o600 }) }, branches: branchRules, version: boot.appVersion, settings, workspaces, terminals: t, turns, providers, memory, chats, plugins, skillset, agents: agentSet, actions: new ActionStore(boot.stateDir), engines: { store: engines, codex: codexEngine, acp: acpEngines, refresher: engineRefresher, limits, accounts }, imageGen, usage, library, leads, automations: () => automations as AutomationRunner, chief: () => chief as ChiefManager, mcp, computer, hands: { hands, replays, ready: handsReady, askAccess, known: (ok: boolean) => { axKnown = { ok, at: Date.now() }; }, steps: chatSteps, act: (p: Record<string, unknown>) => broadcastAct(p) }, voice, tts, sarvam, voiceAgent: () => voiceAgent as VoiceAgentService, devices: () => devicesRef as DeviceBridge, ios: () => simsRef, broadcast: hub.broadcast });
     },
     log,
   );
@@ -499,6 +523,7 @@ async function main(): Promise<void> {
     log(`stopping (${why})`);
     automations?.stopScheduler();
     chief?.stopTicker();
+    try { restart?.preserve(); } catch (e) { log(`resume notes: ${String(e)}`); }
     turns?.abortAll();
     ledger.flush();
     mcp.closeAll();
@@ -522,6 +547,7 @@ async function main(): Promise<void> {
     }
   }, 2000).unref();
 
+  if (!boot.shipStartup) restart?.resume();
   process.stdout.write(`${READY_LINE} ${server.port}\n`);
   log(`listening on ws://${boot.host}:${server.port}/session/v1`);
 }

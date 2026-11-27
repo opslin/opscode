@@ -78,6 +78,7 @@ export type { AnyMethod, CallContext } from "./rpc";
 
 export interface MethodDeps {
   version: string;
+  restart?: import("./restartControl").RestartControl;
   /** The runtime state folder (the daily report reads the journal, ledgers and chats there). */
   stateDir?: string;
   settings: SettingsStore;
@@ -442,13 +443,14 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
   }));
   def(
     "voiceagent.start",
-    method(true, object({ workspace_id: optional(id), chat_id: optional(id), brain: pick, worker: optional(object({ engine: optional(str({ min: 1, max: 40 })), model: optional(str({ min: 1, max: 120 })), effort: optional(str({ min: 1, max: 40 })), account_id: optional(str({ min: 1, max: 40 })), mode: optional(oneOf(...PERMISSION_MODES)) })) }), async (p) => {
+    method(true, object({ workspace_id: optional(id), chat_id: optional(id), record_id: optional(id), muted: optional(bool), brain: pick, worker: optional(object({ engine: optional(str({ min: 1, max: 40 })), model: optional(str({ min: 1, max: 120 })), effort: optional(str({ min: 1, max: 40 })), account_id: optional(str({ min: 1, max: 40 })), mode: optional(oneOf(...PERMISSION_MODES)) })) }), async (p) => {
       if (p.workspace_id) workspaceOr404(p.workspace_id);
       try { return await deps.voiceAgent().start(p); } catch (e) { throw fail.conflict(e instanceof Error ? e.message : String(e)); }
     }),
   );
   // The microphone, ~10 chunks a second: 100 ms of 16 kHz Int16 is 3.2 kB (4.3 kB as base64); a 64 kB cap leaves room.
   def("voiceagent.audio", method(true, object({ session: id, pcm: str({ max: 65536 }) }), (p) => { deps.voiceAgent().audio(p.session, p.pcm); return { ok: true }; }));
+  def("voiceagent.mute", method(true, object({ session: id, muted: bool }), (p) => { deps.voiceAgent().setMuted(p.session, p.muted); return { ok: true }; }));
   def("voiceagent.playback", method(true, object({ session: id, playing: bool }), (p) => { deps.voiceAgent().playback(p.session, p.playing); return { ok: true }; }));
   def("voiceagent.interrupt", method(true, object({ session: id }), (p) => { deps.voiceAgent().interrupt(p.session); return { ok: true }; }));
   def("voiceagent.attach", method(true, object({ session: id, paths: list(str({ min: 1, max: 4096 }), 50) }), (p) => { try { deps.voiceAgent().attach(p.session, p.paths); } catch (e) { throw fail.conflict(e instanceof Error ? e.message : String(e)); } return { ok: true }; }));
@@ -564,6 +566,34 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
           model: chat.model, effort: chat.effort } } : {}) };
     }),
   );
+
+  def("upgrade.shipStatus", method(true, object({ chat_id: id }), (p) => {
+    try { return { call_id: deps.restart?.source(p.chat_id)?.callId }; }
+    catch { return {}; }
+  }));
+  def("restart.take", method(true, object({}), () => deps.restart?.takeStartup() ?? { pending: false }));
+  def("ship.control", method(true, object({
+    key: str({ min: 64, max: 64 }),
+    action: oneOf("source", "work", "freeze", "thaw", "voice", "health", "resume", "note"),
+    chat_id: optional(id), call_id: optional(str({ min: 1, max: 300 })),
+    idle: optional(bool), session: optional(id), text: optional(str({ max: 3000 })), ask: optional(bool),
+    result: optional(object({ id, chatId: id, version: str({ max: 80 }), ok: bool, message: str({ max: 4000 }) })),
+  }), async (p) => {
+    const r = deps.restart;
+    if (!r) throw fail.conflict("Shipping is unavailable.");
+    r.checkKey(p.key);
+    switch (p.action) {
+      case "source": return p.chat_id ? r.source(p.chat_id, p.call_id) ?? null : null;
+      case "work": return r.work();
+      case "freeze": return r.freeze(p.idle === true);
+      case "thaw": r.thaw(); break;
+      case "voice": if (p.session) r.say(p.session, p.text ?? "", p.ask === true); break;
+      case "health": await r.health(); break;
+      case "resume": r.resume(p.result); break;
+      case "note": if (p.chat_id && p.text && p.call_id) r.announce(p.chat_id, p.text, p.call_id); break;
+    }
+    return null;
+  }));
 
   // ---- chats ----------------------------------------------------------------
   const mode = oneOf(...PERMISSION_MODES);

@@ -726,6 +726,22 @@ function setWorkspaces(next) {
 /** How many workspace.changed / chat.changed pushes arrived (newer than a list fetched before them). */
 const pushed = { workspaces: 0, chats: 0 };
 const endpoint = bridge?.runtime?.endpoint ?? null;
+async function restoreAfterRestart(client) {
+  try {
+    const { pending, chatId, voice } = await client.call("restart.take", {});
+    if (pending) {
+      if (state.conn === "ready") setTimeout(() => void restoreAfterRestart(client), 400);
+      return;
+    }
+    if (chatId) selectChat(chatId);
+    if (voice && state.chats.some((c) => c.id === voice.chat_id)) {
+      selectChat(voice.chat_id);
+      await selectedChat(activeWorkspace()).resumeVoice?.(voice);
+      if (chatId && chatId !== voice.chat_id) toast("Update result is in the Upgrade chat.");
+    }
+  } catch { /* handled by the next connection if the runtime restarted */ }
+}
+
 if (endpoint) {
   let everReady = false;
   const client = connectRuntime(endpoint, {
@@ -759,6 +775,8 @@ if (endpoint) {
           setPlugins(pl.plugins, pl.marketplaces);
           setMcp(mcp.servers);
           setComputer(computer.status);
+          bridge?.shipReady?.();
+          void restoreAfterRestart(client);
           // Plan limits for the sidebar badge, a little after start (the check runs no model).
           setTimeout(() => void client.call("limits.get", {}).then((r) => { state.limits = r.limits; renderSidebar(); }).catch(() => {}), 8000);
           void loadChiefs();
@@ -813,6 +831,7 @@ if (endpoint) {
   client.on("provider.changed", ({ providers }) => setProviders(providers));
   client.on("workspace.changed", ({ workspaces }) => { pushed.workspaces++; setWorkspaces(workspaces); });
   client.on("chat.changed", ({ chats }) => { pushed.chats++; setChats(chats); });
+  client.on("chat.restart_notice", (p) => views.get(p.workspace_id)?.chats.get(p.chat_id)?.onRestartNotice(p.message));
   client.on("chat.voice", (p) => views.get(p.workspace_id)?.chats.get(p.chat_id)?.onVoiceLine(p));
   client.on("turn.event", (ev) => {
     views.get(ev.workspace_id)?.chats.get(ev.chat_id)?.onEvent(ev);

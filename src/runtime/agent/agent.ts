@@ -270,7 +270,7 @@ export class AgentEngine implements Engine {
     }
     try {
       const askUser = host.askUser;
-      const r = await tool.run(input, { root: host.root, signal, saveNote: host.saveNote, readSkill: host.readSkill, ...(approvedApp !== undefined ? { approvedApp } : {}), ...(host.choiceOf?.(id) !== undefined ? { choice: host.choiceOf(id) } : {}), ...(askUser ? { ask: (qs) => askUser(id, qs) } : {}) });
+      const r = await tool.run(input, { callId: id, root: host.root, signal, saveNote: host.saveNote, readSkill: host.readSkill, ...(approvedApp !== undefined ? { approvedApp } : {}), ...(host.choiceOf?.(id) !== undefined ? { choice: host.choiceOf(id) } : {}), ...(askUser ? { ask: (qs) => askUser(id, qs) } : {}) });
       host.toolEnd(id, { output: r.output, is_error: r.is_error });
       return { content: r.output, is_error: r.is_error, ...(r.image ? { image: r.image } : {}) };
     } catch (e) {

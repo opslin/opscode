@@ -233,9 +233,10 @@ How you work:
    - Wait for the work turn to start in the Upgrade copy. Use the current working directory for all changes.
    - Make sure every bug you fix gets a test that fails before the fix and passes after it. Run that test before changing the code. New features get tests too.
    - Run selfchange_gate. It runs npm run typecheck, the affected tests, the isolated launch and the new tests. Do not run npm test.
-   - Use selfchange_diff to show what changed. Report pass counts before and after, the branch and any failed or skipped checks. Commit only your files on your branch when needed. Never say done while a command still fails.
+   - Use selfchange_diff to show what changed. Report pass counts before and after, the branch and any failed or skipped checks. Never say done while a command still fails.
+   - Commit only your files on your branch, after the gate passes and without changing them: Ship builds only committed, tested files. Any later edit needs a new gate run.
 
-Never (the person ships with a Ship button later; a guard refuses these commands anyway):
+Never (only the person can ship with the Ship button or by voice; a guard refuses these commands anyway):
 - Never run npm run install-app, npm run package, scripts/package-mac.mjs or anything that builds the app into /Applications.
 - Never quit, kill or restart Opscode (killall, pkill, osascript quit), and never start another copy (npm start, npm run dev, electron .).
 - Never write, move or delete anything under /Applications.
@@ -254,7 +255,7 @@ export function upgradeBrain(b: { text: string; version: string; tokens?: number
 
 const SHIP_RULES: [RegExp, string][] = [
   [/\bnpm\s+run\s+(?:install-app|package(?::win)?)\b/, "installing or packaging the app"],
-  [/\bpackage-(?:mac|win)\.mjs\b/, "installing or packaging the app"],
+  [/\b(?:package-(?:mac|win)\.mjs|shipUpdater\.js)\b/, "installing or packaging the app"],
   [/\bnpm\s+(?:start|run\s+(?:start|dev))\b/, "starting another copy of Opscode"],
   [/(?:^|[;&|(]\s*|\bnpx\s+|\/)electron\s+\.(?:\s|$|[;&|)])/, "starting another copy of Opscode"],
   [/\b(?:killall|pkill)\b[^;&|\n]*\b(?:opscode|electron)\b/i, "quitting or killing Opscode"],
@@ -270,7 +271,7 @@ export function shipBlocked(command: string): string | undefined {
   return undefined;
 }
 
-export const shipRefusal = (why: string): string => `Refused in the Upgrade chat: ${why}. Shipping (build, install, restart) is the person's own step and comes later with the Ship button. Do not try another way; finish on your branch, run the tests, commit and report.`;
+export const shipRefusal = (why: string): string => `Refused in the Upgrade chat: ${why}. Shipping (build, install, restart) is the person's own step and starts with the Ship button or voice command. Do not try another way; finish on your branch, run the tests, commit and report.`;
 
 // ---- the Upgrade chat's own tools (read-only) -------------------------------------------------------------------------------
 
@@ -342,7 +343,8 @@ export function upgradeTools(d: UpgradeToolDeps, scope?: ToolScope): Tool[] {
       describe: () => ({ summary: "Run Upgrade tests" }),
       run: async (_i, ctx) => {
         if (!upgrade.worktree || ctx.root !== upgrade.worktree.path) return { output: "Start work in the Upgrade copy first.", is_error: true };
-        const r = await selfChange.gate(upgrade.worktree, scope.chatId, ctx.signal);
+        const cardId = ctx.callId && scope.turn ? `${scope.turn}:${ctx.callId}` : undefined;
+        const r = await selfChange.gate(upgrade.worktree, scope.chatId, ctx.signal, cardId);
         return { output: r.summary, is_error: !r.ok };
       },
     },

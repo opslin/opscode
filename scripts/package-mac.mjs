@@ -13,6 +13,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { productionPackages } from "./lib/package-deps.mjs";
 import { prepareLocalVoice } from "./build-local-voice.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -36,7 +37,8 @@ if (!existsSync(icns)) throw new Error(`missing ${icns}`);
 console.log("1/6 build");
 run("npm", ["run", "build"], { cwd: root, stdio: "inherit" });
 
-const voiceRuntime = prepareLocalVoice();
+const cache = process.argv.find((arg) => arg.startsWith("--voice-cache="))?.slice("--voice-cache=".length);
+const voiceRuntime = prepareLocalVoice(undefined, cache);
 
 console.log("2/6 copy Electron");
 rmSync(app, { recursive: true, force: true });
@@ -90,11 +92,9 @@ cpSync(join(root, "dist"), join(resources, "dist"), {
   filter: (source) => source !== join(root, "dist/native/opscode-voice"),
 });
 cpSync(join(root, "assets/brand"), join(resources, "assets/brand"), { recursive: true });
-// Production dependencies only (and what they need), found by npm itself.
-const prod = run("npm", ["ls", "--omit=dev", "--all", "--parseable"], { cwd: root }).split("\n").map((s) => s.trim()).filter((p) => p && p !== root && p.startsWith(join(root, "node_modules")));
-for (const dir of prod) {
-  const rel = dir.slice(root.length + 1);
-  cpSync(dir, join(resources, rel), { recursive: true, dereference: false });
+const prod = productionPackages(root);
+for (const { source, path } of prod) {
+  cpSync(source, join(resources, path), { recursive: true, dereference: false });
 }
 console.log(`   ${prod.length} production packages`);
 // node-pty's spawn-helper must stay executable.

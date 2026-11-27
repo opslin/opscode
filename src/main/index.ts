@@ -1,7 +1,7 @@
 // App entry: single-instance lock, scheme registration, runtime supervisor,
 // window + IPC wiring, and orderly shutdown of the runtime on quit.
 
-import { app, BrowserWindow, ipcMain, Menu, MenuItem } from "electron";
+import { app, BrowserWindow, ipcMain, Menu, MenuItem, dialog } from "electron";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { execFileSync } from "node:child_process";
@@ -14,6 +14,7 @@ import { registerIpc } from "./ipc";
 import { RuntimeSupervisor } from "./runtime";
 import { dailyLog } from "./logfile";
 import { initJournal, jot } from "../runtime/journal";
+import { ShipManager } from "./ship";
 import { MainRpcClient } from "./rpcClient";
 import { BrowserHost } from "./browserHost";
 import { rendererBridge } from "./rendererBridge";
@@ -68,6 +69,7 @@ let shuttingDown = false;
 /** Set once the person really quits (⌘Q, the menu): then the window closes instead of hiding. */
 let quitting = false;
 let notch: Notch | null = null;
+let ship: ShipManager | undefined;
 
 // The app's own log file (a packaged Windows app has no console): <app data>/logs/opscode.log is today's; earlier days are
 // opscode-YYYY-MM-DD.log, kept 14 days (logfile.ts).
@@ -81,6 +83,7 @@ const fileLog = (line: string): void => {
 };
 const log = (line: string): void => { console.log(line); fileLog(line); };
 const logException = (line: string): void => {
+  ship?.fatal(line);
   if (SELFCHANGE_LAUNCH) console.error(`OPSCODE_SELFCHANGE: error ${line}`);
   fileLog(line);
 };
@@ -1596,11 +1599,34 @@ if (!app.requestSingleInstanceLock()) {
     // build would flip the RunAsNode fuse off and ship a separate node instead.
     // The journal (self-improve part 1) lives with the runtime's state; the app writes crashes it sees from outside (the runtime died).
     if (!SMOKE) initJournal(join(app.getPath("userData"), "runtime"), log);
+    const data = app.getPath("userData");
+    const runtime = join(data, "runtime");
+    const applications = "/Applications";
+    const appName = "Opscode";
+    const canShip = app.isPackaged && process.platform === "darwin" && !SMOKE && !process.env.OPSCODE_REALTEST &&
+      process.execPath === join(applications, `${appName}.app`, "Contents", "MacOS", appName);
+    ship = new ShipManager({
+      runtime, updaterDir: join(data, "updater"), applications, appName, version: app.getVersion(), supported: canShip,
+      node: runtimeCommand(),
+      supervisor: () => supervisor,
+      ask: async (message) => {
+        if (!mainWindow) return "cancel";
+        const { response } = await dialog.showMessageBox(mainWindow, {
+          type: "question", message, buttons: ["Wait", "Restart now", "Cancel"], defaultId: 0, cancelId: 2,
+        });
+        return response === 0 ? "wait" : response === 1 ? "now" : "cancel";
+      },
+      close: () => app.quit(), log,
+    });
     supervisor = await RuntimeSupervisor.create({
       command: runtimeCommand(),
       args: [join(__dirname, "..", "runtime", "index.js")],
       env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-      stateDir: join(app.getPath("userData"), "runtime"),
+      stateDir: runtime,
+      shipKey: ship.key,
+      shipStartup: ship.startupPending,
+      onUnexpectedExit: () => ship?.fatal("The runtime closed during startup."),
+      ...(canShip ? { onMessage: (message: unknown) => ship?.word(message) } : {}),
       sharedProcessGroup: SELFCHANGE_LAUNCH,
       appVersion: app.getVersion(),
       log,
@@ -1613,6 +1639,30 @@ if (!app.requestSingleInstanceLock()) {
 
     const preloadPath = join(__dirname, "..", "preload", "index.js");
     mainWindow = attachMain(createMainWindow(preloadPath));
+    const wc = mainWindow.webContents;
+    if (ship.startupPending) {
+      process.on("SIGTERM", () => app.quit()); // The updater asks a failed candidate to close before rollback.
+      wc.on("render-process-gone", () => ship?.fatal("The window closed during startup."));
+      const loaded = new Promise<void>((resolve, reject) => {
+        wc.once("did-finish-load", resolve);
+        wc.on("did-fail-load", (_event, _code, description, _url, mainFrame) => { if (mainFrame) reject(new Error(description)); });
+      });
+      void loaded.catch((e: unknown) => ship?.fatal(String(e)));
+      const rendererReady = new Promise<void>((resolve) => {
+        const ready = (event: Electron.IpcMainEvent): void => {
+          if (event.sender !== wc || event.senderFrame !== wc.mainFrame || !isOwnFrame(event.senderFrame?.url)) return;
+          ipcMain.removeListener(CH.SHIP_READY, ready);
+          resolve();
+        };
+        ipcMain.on(CH.SHIP_READY, ready);
+      });
+      void ship.startup(Promise.all([loaded, rendererReady]).then(() => undefined));
+    }
+    ipcMain.handle(CH.SHIP, async (event, chatId: unknown, callId: unknown) => {
+      if (!isOwnFrame(event.senderFrame?.url) || event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame ||
+          typeof chatId !== "string" || chatId.length > 100 || typeof callId !== "string" || callId.length > 300) return;
+      await ship?.request(chatId, callId);
+    });
     // The notch: always on at the top of the screen, with its own runtime connection (works with the window closed).
     if (!SMOKE && !process.env.OPSCODE_REALTEST && process.env.OPSCODE_NOTCH !== "0" && (process.platform === "darwin" || process.platform === "win32")) {
       notch = new Notch({

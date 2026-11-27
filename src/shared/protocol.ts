@@ -339,6 +339,8 @@ export interface Bootstrap {
   token: string;
   stateDir: string;
   appVersion: string;
+  shipKey?: string;
+  shipStartup?: boolean;
   /** The runtime exits if this process goes away (no orphans). */
   parentPid: number;
 }

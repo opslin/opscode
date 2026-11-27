@@ -293,6 +293,7 @@ export function createVoiceMode(o) {
 
   function setMuted(m) {
     muted = !!m;
+    if (session) void call("voiceagent.mute", { session, muted }).catch(() => {});
     cap?.setMuted(muted || away);
     paint();
   }
@@ -661,7 +662,9 @@ export function createVoiceMode(o) {
   }
 
   // ---- enter / leave --------------------------------------------------------------------------------------------------------------
-  async function enter() {
+  async function enter(resume) {
+    // The runtime restarted under an open window: that session is gone, so close it here before coming back.
+    if (resume && phase === "on") await finish(false);
     if (phase !== "off") return;
     phase = "entering";
     early.length = 0;
@@ -669,11 +672,11 @@ export function createVoiceMode(o) {
       if (voiceEngine() === "sarvam" && (await call("sarvam.status")).status !== "connected") {
         toast("Test and connect your Sarvam key in Settings → Voice to start Voice Mode."); phase = "off"; return;
       }
-      if (!(await ensureSpeechModel()) || (voiceEngine() === "local" && !(await ensureVoice()))) { phase = "off"; return; }
+      if (!resume && (!(await ensureSpeechModel()) || (voiceEngine() === "local" && !(await ensureVoice())))) { phase = "off"; return; }
     } catch (e) { toast(e.message); phase = "off"; return; }
     o.onActive?.(true);
     const anim = animateIn();
-    muted = false;
+    muted = !!resume?.muted;
     away = false;
     agent = "starting";
     userLine.textContent = "";
@@ -692,12 +695,14 @@ export function createVoiceMode(o) {
       await abort();
       return;
     }
+    cap.setMuted(muted);
     const w = o.getWorker();
     const b = brainValue();
     const sameAccount = w.account_id && w.engine === b.engine ? { account_id: w.account_id } : {};
     let r;
     try {
-      r = await call("voiceagent.start", { workspace_id: o.workspace.id, ...(o.getChatId() ? { chat_id: o.getChatId() } : {}), brain: { engine: b.engine, ...(b.model ? { model: b.model } : {}), ...(b.effort ? { effort: b.effort } : {}), ...sameAccount }, worker: { ...(w.engine ? { engine: w.engine } : {}), ...(w.model ? { model: w.model } : {}), ...(w.effort ? { effort: w.effort } : {}), ...(w.account_id ? { account_id: w.account_id } : {}), ...(w.mode ? { mode: w.mode } : {}) } });
+      const start = resume ? { workspace_id: resume.workspace_id, chat_id: resume.chat_id, record_id: resume.record_id, muted: resume.muted, brain: resume.brain, worker: resume.worker } : { workspace_id: o.workspace.id, ...(o.getChatId() ? { chat_id: o.getChatId() } : {}), brain: { engine: b.engine, ...(b.model ? { model: b.model } : {}), ...(b.effort ? { effort: b.effort } : {}), ...sameAccount }, worker: { ...(w.engine ? { engine: w.engine } : {}), ...(w.model ? { model: w.model } : {}), ...(w.effort ? { effort: w.effort } : {}), ...(w.account_id ? { account_id: w.account_id } : {}), ...(w.mode ? { mode: w.mode } : {}) } };
+      r = await call("voiceagent.start", start);
     } catch (e) {
       toast(e.message, 9000);
       if (/Claude Code or an API model|No API key|Claude Code is not installed/.test(e.message)) setTimeout(pickBrain, 300);
@@ -717,7 +722,7 @@ export function createVoiceMode(o) {
     paint();
     attachChanged(); // files added before talking go with the first words
     const typed = o.textarea.value.trim();
-    if (typed) { o.textarea.value = ""; o.textarea.dispatchEvent(new Event("input", { bubbles: true })); void call("voiceagent.say", { session, text: typed }).catch((e) => toast(e.message)); }
+    if (!resume && typed) { o.textarea.value = ""; o.textarea.dispatchEvent(new Event("input", { bubbles: true })); void call("voiceagent.say", { session, text: typed }).catch((e) => toast(e.message)); }
   }
 
   /** Something failed while opening: undo cleanly. */

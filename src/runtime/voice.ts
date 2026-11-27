@@ -237,6 +237,16 @@ export class VoiceService {
     this.broadcast({ method: "voice.event", params: { session: s.id, ...fixed } });
   }
 
+  isRecording(): boolean { return this.session !== null; }
+
+  async checkHelper(): Promise<void> {
+    const whisper = usesWhisper();
+    if (whisper && !localVoiceAvailable()) throw new Error(LOCAL_VOICE_ERROR);
+    // A newly installed app can take longer on its first start (macOS checks the new files).
+    const r = await this.ask({ cmd: whisper ? "ping" : "status" }, whisper ? "pong" : "status", 20_000);
+    if (r.ev === "error") throw new Error(String(r.message ?? "The voice helper could not start."));
+  }
+
   async status(): Promise<VoiceStatus> {
     if (usesWhisper()) {
       const helper = !!helperPath();

@@ -131,11 +131,20 @@ try {
   C = await session(rt);
   res = await C.call("chat.list", {});
   t.check("chats survive a restart", res.result.chats.length === before, `${res.result.chats.length} vs ${before}`);
-  t.check("nothing is running after a restart", res.result.running.length === 0);
   res = await C.call("turn.history", { chat_id: c2.id });
   t.check("transcripts survive a restart", res.result?.messages?.[0]?.text === "second chat" && res.result.messages.length === 4, why(res));
   res = await C.call("turn.history", { chat_id: c1.id });
-  t.check("a reply cut off by the restart loads as interrupted", res.result?.messages?.at(-1)?.status === "interrupted", why(res));
+  const afterRestart = res.result?.messages ?? [];
+  const resumed = afterRestart.find((m) => m.role === "user" && m.text.startsWith("Opscode restarted"));
+  t.check("the cut reply stays interrupted and its continuation appears once", afterRestart.find((m) => m.turn_id === tLong && m.role === "assistant")?.status === "interrupted" &&
+    !!resumed && afterRestart.filter((m) => m.role === "user" && m.text.startsWith("Opscode restarted")).length === 1, why(res));
+  // It may finish before this session connects, so read the saved reply instead of waiting for its events.
+  let continued = false;
+  for (const until = Date.now() + 8000; !continued && Date.now() < until; await sleep(40)) {
+    const history = (await C.call("turn.history", { chat_id: c1.id })).result?.messages ?? [];
+    continued = history.some((m) => m.turn_id === resumed?.turn_id && m.role === "assistant" && m.status === "complete");
+  }
+  t.check("the continuation finishes in the restarted runtime", continued);
   res = await C.call("chat.list", { workspace_id: wA });
   t.check("title, mode and ordering survive", res.result.chats.find((c) => c.id === c2.id)?.title === "Renamed" && res.result.chats.find((c) => c.id === c2.id).mode === "read");
 

@@ -430,6 +430,33 @@ export function createChat(workspace, opts = {}) {
     syncChips();
   }
 
+  let shipCallId;
+  let shipStatusRequest = 0;
+  let shipping = false;
+  const isUpgrade = () => state.chats.some((c) => c.id === chatId && c.upgrade);
+  const isGate = (p) => p?.tool === "selfchange_gate" || p?.tool?.endsWith("__selfchange_gate");
+  function repaintGates() {
+    for (const t of turns.values()) if (t.parts.some(isGate)) schedule(t);
+  }
+  async function refreshShip() {
+    if (!isUpgrade() || !state.bridge?.ship || shipping) return;
+    const check = ++shipStatusRequest;
+    try {
+      const { call_id } = await state.client.call("upgrade.shipStatus", { chat_id: chatId });
+      if (check === shipStatusRequest) { shipCallId = call_id; repaintGates(); }
+    } catch { /* unavailable while reconnecting */ }
+  }
+  async function ship(callId) {
+    if (shipping || shipCallId !== callId) return;
+    shipping = true;
+    shipStatusRequest++;
+    shipCallId = undefined;
+    repaintGates();
+    try { await state.bridge.ship(chatId, callId); }
+    catch (e) { toast(e.message.replace(/^Error invoking remote method .*?: (?:Error: )?/, ""), 8000); }
+    finally { shipping = false; void refreshShip(); }
+  }
+
   function ensureAssistant(turnId, parts = [], status = "streaming", error) {
     let t = turns.get(turnId);
     if (t) return t;
@@ -449,6 +476,7 @@ export function createChat(workspace, opts = {}) {
     t = { turnId, parts, status, error, body, note, el, worked, handoffEl, at, startedAt: status === "streaming" ? Date.now() : null, endedAt: null };
     // The reply itself is a React island of assistant-ui elements (src/islands/message.tsx).
     t.island = mountMessage(body, {
+      ...(isUpgrade() && state.bridge?.ship ? { ship: (callId) => void ship(callId) } : {}),
       approve: (callId, allow, remember, choice) => { const part = toolPart(t, callId); if (part) void decide(t, part, allow, remember, choice); },
       openQuestion: (callId) => showAsk(t.turnId, toolPart(t, callId)),
       ...(opts.chief ? {} : { fixChecks: (items) => resend(`Before I accept this as done, please fix these:\n${items.map((x, i) => `${i + 1}. ${x.text}`).join("\n")}\nThen prove it (run it, check it on screen) and tell me what you checked.`) }),
@@ -529,7 +557,7 @@ export function createChat(workspace, opts = {}) {
 
   function paint(t) {
     if (t.startedAt && t.status !== "streaming") t.endedAt ??= Date.now();
-    t.island.render({ turnId: t.turnId, parts: t.parts.map((p) => ({ ...p })), status: t.status, ...(t.error ? { error: t.error } : {}), ...(t.startedAt ? { startedAt: t.startedAt } : {}), ...(t.endedAt ? { endedAt: t.endedAt } : {}) });
+    t.island.render({ turnId: t.turnId, parts: t.parts.map((p) => ({ ...p })), status: t.status, shipCallId, ...(t.error ? { error: t.error } : {}), ...(t.startedAt ? { startedAt: t.startedAt } : {}), ...(t.endedAt ? { endedAt: t.endedAt } : {}) });
     // Stopped / failed / "Worked 6s" are drawn by the island (Stopped run, Error state, Run activity).
     t.note.hidden = true;
     t.worked.hidden = true;
@@ -583,6 +611,7 @@ export function createChat(workspace, opts = {}) {
         break;
       }
       case "tool_start":
+        if (isGate(ev)) { shipStatusRequest++; shipCallId = undefined; repaintGates(); }
         t.parts.push({ kind: "tool", call_id: ev.call_id, tool: ev.tool, summary: ev.summary, detail: ev.detail, status: "running" });
         schedule(t);
         break;
@@ -601,6 +630,7 @@ export function createChat(workspace, opts = {}) {
       case "tool_end": {
         const p = toolPart(t, ev.call_id);
         if (p) { p.status = ev.approved === false ? "denied" : ev.is_error ? "error" : "done"; p.output = ev.output; }
+        if (isGate(p)) void refreshShip();
         schedule(t);
         break;
       }
@@ -654,6 +684,7 @@ export function createChat(workspace, opts = {}) {
         t.dirty = false;
         paint(t);
         if (runningTurn === ev.turn_id) runningTurn = null;
+        if (isUpgrade()) void refreshShip();
     }
     // Only an approval or a question pulls you down (it needs you); other output waits behind the Latest pill.
     if (ev.type === "approval_request" || ev.type === "question") scrollDown();
@@ -816,6 +847,7 @@ export function createChat(workspace, opts = {}) {
       inner.replaceChildren();
       dated = false;
       turns.clear();
+      runningTurn = null;
       voiceEls.clear();
       userTexts.length = 0;
       for (const m of messages) {
@@ -828,6 +860,7 @@ export function createChat(workspace, opts = {}) {
         }
       }
       for (const t of turns.values()) paint(t);
+      void refreshShip();
       // A question still waiting (the app was reopened, or the chat was switched): show its card again.
       askCard.hide();
       askReopen.hidden = true;
@@ -916,5 +949,6 @@ export function createChat(workspace, opts = {}) {
     return submit();
   };
 
-  return { el: root, reveal, setDraft, sendNow, onEvent, onVoiceLine, loadHistory, refreshEngine, setMeta, syncChips, snapshot, refreshBranch, get chatId() { return chatId; }, get busy() { return runningTurn !== null; }, focus: () => textarea.focus() };
+  const onRestartNotice = (m) => { ensureAssistant(m.turn_id, [{ kind: "text", text: m.text }], "complete"); if (nearBottom()) scrollDown(); void refreshShip(); };
+  return { el: root, reveal, onRestartNotice, resumeVoice: (note) => vox?.enter(note), setDraft, sendNow, onEvent, onVoiceLine, loadHistory, refreshEngine, setMeta, syncChips, snapshot, refreshBranch, get chatId() { return chatId; }, get busy() { return runningTurn !== null; }, focus: () => textarea.focus() };
 }

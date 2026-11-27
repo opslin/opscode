@@ -1,3 +1,4 @@
+import type { ResumeVoice } from "../resume";
 // Voice mode: a front agent you talk to, and a worker it briefs.
 //
 //   window mic (echo-cancelled) -> voiceagent.audio -> Whisper Large-v3 Turbo Q5 -> utterance
@@ -41,7 +42,7 @@ export type AgentState = "starting" | "listening" | "hearing" | "thinking" | "sp
 export type BrainEngine = "api" | "claude-code" | "codex" | "antigravity" | "qoder";
 export const BRAIN_ENGINES: readonly string[] = ["claude-code", "codex", "antigravity", "qoder", "api"];
 export interface Pick { engine?: string; model?: string; effort?: string; account_id?: string }
-export interface StartOpts { workspace_id?: string; chat_id?: string; brain?: Pick; worker?: Pick & { mode?: PermissionMode } }
+export interface StartOpts { workspace_id?: string; chat_id?: string; record_id?: string; muted?: boolean; brain?: Pick; worker?: Pick & { mode?: PermissionMode } }
 
 /** The person's Mac, for the voice agent (src/runtime/hands.ts through the runtime). */
 export interface VoiceComputer {
@@ -62,6 +63,8 @@ export interface VoiceComputer {
 }
 
 export interface VoiceAgentDeps {
+  resumeNote?(note?: ResumeVoice): void;
+  shipWord?(chatId: string, session: string, action: "ship" | "wait" | "now" | "cancel"): void;
   permissions?: PermissionStore;
   learnLessons?(workspaceId: string, chatId: string, text: string): void;
   broadcast(n: RpcNotification): void;
@@ -312,11 +315,48 @@ export class VoiceAgentService {
   private setState(s: Sess, state: AgentState): void {
     if (s.state === state || s.ended) return;
     s.state = state;
+    this.saveResume(s);
     this.emit(s, "state", { state });
   }
 
+  private starting = false;
+  private restarting = false;
+  private shipQuestion?: string;
+  private muted = false;
+
+  hasWork(): boolean { return this.starting || !!this.s; }
+
+  pauseForRestart(on: boolean): void { this.restarting = on; }
+
+  private saveResume(s?: Sess): void {
+    this.d.resumeNote?.(s ? { workspace_id: s.workspaceId, chat_id: s.viewChat ?? s.record, record_id: s.record,
+      brain: s.brainPick, worker: s.workerPick, state: s.state, muted: this.muted } : undefined);
+  }
+
+  setMuted(session: string, muted: boolean): void {
+    const s = this.require(session);
+    this.muted = muted;
+    this.saveResume(s);
+  }
+
+  sayForShip(session: string, text: string, ask: boolean): void {
+    const s = this.require(session);
+    this.shipQuestion = ask ? session : undefined;
+    if (!text) return;
+    s.ttsProblem = false;
+    this.sayNow(s, [text]);
+    this.closeVoice(s);
+  }
+
   async start(o: StartOpts): Promise<{ session: string; chat_id: string | null; picks: Record<string, unknown> }> {
-    if (this.s) throw new Error("Voice mode is already running.");
+    if (this.restarting) throw new Error("Opscode is restarting.");
+    if (this.hasWork()) throw new Error("Voice mode is already running.");
+    this.starting = true;
+    try { return await this.startSession(o); }
+    finally { this.starting = false; }
+  }
+
+  private async startSession(o: StartOpts): Promise<{ session: string; chat_id: string | null; picks: Record<string, unknown> }> {
     const d = this.d;
     const ws = o.workspace_id ? d.workspace(o.workspace_id) : this.latestWorkspace();
     if (!ws) throw new Error(o.workspace_id ? "No such project." : "Add a project in Opscode first.");
@@ -347,6 +387,10 @@ export class VoiceAgentService {
       const hasWork = !!d.turns.ledger(c.id)?.turns.length || d.turns.runningChats().includes(c.id) || d.chats.transcript(c.id).some((m) => !m.voice && !m.worker);
       if (c.upgrade) workChat = c.id;
       else if (c.voice_record || !hasWork) record = c; else workChat = c.id;
+    }
+    if (o.record_id) {
+      const saved = d.chats.get(o.record_id);
+      if (saved?.workspace_id === ws.id && saved.voice_record && !saved.voice && !saved.chief && !saved.origin) record = saved;
     }
     let madeRecord = false;
     if (!record) {
@@ -398,20 +442,34 @@ export class VoiceAgentService {
       s.tools.push(...this.computerTools(s, full ? undefined : ["computer_open", "computer_apps"]));
       if (!full) s.tools.push(this.computerSetupTool(s));
     }
+    if (this.restarting) {
+      this.s = s;
+      this.end(s, "shutdown");
+      throw new Error("Opscode is restarting.");
+    }
     this.s = s;
-    // Opened in a chat that already has work: that chat is worker w1 (the agent can add to it or ask about it).
-    if (workChat) {
-      const meta = d.chats.get(workChat);
-      const l = d.turns.ledger(workChat);
+    this.muted = !!o.muted;
+    this.saveResume(s);
+    // Restore saved workers before listening, so their running turns and replies
+    // still reach the same voice conversation.
+    const savedWorkers = o.record_id ? d.chats.transcript(record.id).flatMap((m) => m.worker ? [m.worker] : []) : [];
+    const workerChats = new Set(savedWorkers.map((w) => w.chat_id));
+    if (workChat) workerChats.add(workChat);
+    for (const id of workerChats) {
+      const meta = d.chats.get(id);
+      const project = meta && d.workspace(meta.workspace_id);
+      if (!meta || !project) continue;
+      const l = d.turns.ledger(id);
       const lastTurn = l?.turns.at(-1);
-      const running = d.turns.runningChats().includes(workChat);
-      if (running || lastTurn || meta?.upgrade) {
-        const w = this.addWorker(s, workChat, meta?.title || "This chat", ws);
-        if (meta?.upgrade) w.upgrade = true;
-        this.noteWorker(s, w);
-        if (running) Object.assign(w, { status: "running", startedAt: Date.now() });
-        else if (lastTurn) Object.assign(w, { status: lastTurn.status === "running" ? "interrupted" : lastTurn.status, endedAt: Date.parse(lastTurn.ended_at ?? l!.updated_at), text: l!.last_reply ?? "" });
-      }
+      const running = d.turns.runningChats().includes(id);
+      if (!running && !lastTurn && !meta.upgrade) continue;
+      const saved = savedWorkers.find((w) => w.chat_id === id);
+      const w = this.addWorker(s, id, saved?.title || meta.title || "This chat", project);
+      if (saved && !s.workers.some((other) => other !== w && other.id === saved.id)) w.id = saved.id;
+      if (meta.upgrade) w.upgrade = true;
+      if (!saved) this.noteWorker(s, w);
+      if (running) Object.assign(w, { status: "running", startedAt: Date.now() });
+      else if (lastTurn) Object.assign(w, { status: lastTurn.status === "running" ? "interrupted" : lastTurn.status, endedAt: Date.parse(lastTurn.ended_at ?? l!.updated_at), text: l!.last_reply ?? "" });
     }
     for (const w of s.workers) this.emit(s, "worker", this.workerInfo(s, w));
     const picks = this.picksInfo(s);
@@ -537,6 +595,7 @@ export class VoiceAgentService {
       if (engine) { const problem = this.d.engineProblem(engine); if (problem) throw new Error(problem); }
       s.workerPick = { ...(s.workerPick.mode ? { mode: s.workerPick.mode } : {}), ...(engine ? { engine } : {}), ...(p.worker.model && engine !== "api" ? { model: p.worker.model } : {}), ...(p.worker.effort ? { effort: p.worker.effort } : {}) };
     }
+    this.saveResume(s);
     const info = this.picksInfo(s);
     this.emit(s, "picks", info);
     return info;
@@ -621,6 +680,8 @@ export class VoiceAgentService {
     if (s.ended) return;
     s.ended = true;
     this.s = null;
+    this.shipQuestion = undefined;
+    this.saveResume();
     try { this.d.voice.stop(true); } catch { /* not listening */ }
     if (s.ttsId) { try { this.d.tts.stop(s.ttsId); } catch { /* gone */ } }
     try { this.d.tts.release(); } catch { /* gone */ }
@@ -706,6 +767,7 @@ export class VoiceAgentService {
         // Said again while the agent was still thinking and has not said a word: one message in two pieces, answered once.
         const more = !!s.brainTurn && !s.playing && !s.ttsOpen && !s.saidNow.trim() && !!s.lastHeard && Date.now() - s.lastHeardAt < JOIN_WINDOW_MS;
         if (this.busyTalking(s)) this.bargeIn(s);
+        if (this.shipAction(s, text)) { this.heard(s, text); break; }
         if (this.permissionByVoice(s, text)) break;
         if (more) this.jotVoice(s, "joined_pieces");
         if (more) { const at = s.convo.length - 1; if (at >= 0 && s.convo[at]!.who === "person" && s.convo[at]!.text === clip(s.lastHeard, 600)) s.convo.splice(at, 1); text = joinPieces(s.lastHeard, text); }
@@ -982,6 +1044,16 @@ export class VoiceAgentService {
 
   // ---- the front agent ----------------------------------------------------------------------------------------------------------
 
+  private shipAction(s: Sess, text: string): "ship" | "wait" | "now" | "cancel" | undefined {
+    if (this.muted || !this.d.shipWord || !s.workers.some((w) => w.upgrade)) return undefined;
+    const said = text.toLowerCase().trim().replace(/[.!?]+$/, "").trim();
+    if (said === "ship it") return "ship";
+    if (this.shipQuestion !== s.id) return undefined;
+    if (said === "wait" || said === "cancel") return said;
+    if (said === "restart now") return "now";
+    return undefined;
+  }
+
   private heard(s: Sess, text: string, o: { join?: boolean; typed?: boolean } = {}): void {
     // Journal: the person had to say it again (close to one of their last 5 lines in this talk, or "phir se", "नहीं"…).
     try {
@@ -995,6 +1067,12 @@ export class VoiceAgentService {
     const upgrade = s.workers.find((w) => w.upgrade);
     if (upgrade) {
       this.remember(s, "person", text);
+      const action = o.typed ? undefined : this.shipAction(s, text);
+      if (action) {
+        if (action !== "ship") this.shipQuestion = undefined;
+        this.d.shipWord?.(upgrade.chatId, s.id, action);
+        return;
+      }
       if (this.running(upgrade)) {
         this.news(s, `<upgrade_status>The Upgrade chat is still working. The latest request was not submitted. Tell the person they can see progress in the Upgrade chat and can speak again after its reply.</upgrade_status>`);
       } else {
@@ -1361,7 +1439,9 @@ export class VoiceAgentService {
   }
 
   private addWorker(s: Sess, chatId: string, title: string, ws: Workspace): Worker {
-    const w: Worker = { id: `w${s.workers.length + 1}`, chatId, workspaceId: ws.id, project: ws.name, title: clip(title.trim() || "Work", 60), status: "none", recent: [], pending: [], text: "", stoppedByAgent: new Set(), later: [], continues: 0, verifies: 0, chainStart: new Date().toISOString(), chainTools: [] };
+    let number = s.workers.length + 1;
+    while (s.workers.some((w) => w.id === `w${number}`)) number++;
+    const w: Worker = { id: `w${number}`, chatId, workspaceId: ws.id, project: ws.name, title: clip(title.trim() || "Work", 60), status: "none", recent: [], pending: [], text: "", stoppedByAgent: new Set(), later: [], continues: 0, verifies: 0, chainStart: new Date().toISOString(), chainTools: [] };
     s.workers.push(w);
     const active = this.d.turns.pendingApprovals?.(chatId);
     if (active) {

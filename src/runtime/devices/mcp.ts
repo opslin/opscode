@@ -156,7 +156,7 @@ async function callTool(grant: Grant, grants: DeviceGrants, name: string, input:
   }
   try {
     const askUser = host.askUser;
-    const r = await tool.run(input, { root: host.root, signal: grant.abort.signal, saveNote: () => { throw new Error("not available"); }, readSkill: () => undefined, ...(host.choiceOf?.(callId) !== undefined ? { choice: host.choiceOf(callId) } : {}), ...(askUser ? { ask: (qs) => askUser(callId, qs) } : {}) });
+    const r = await tool.run(input, { callId, root: host.root, signal: grant.abort.signal, saveNote: () => { throw new Error("not available"); }, readSkill: () => undefined, ...(host.choiceOf?.(callId) !== undefined ? { choice: host.choiceOf(callId) } : {}), ...(askUser ? { ask: (qs) => askUser(callId, qs) } : {}) });
     finish(r.output, r.is_error);
     const content: Json[] = [{ type: "text", text: r.output }];
     if (r.image) content.push({ type: "image", data: r.image.data, mimeType: r.image.media_type });

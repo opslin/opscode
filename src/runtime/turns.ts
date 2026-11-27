@@ -1,3 +1,4 @@
+import { CONTINUE_AFTER_RESTART, type ResumeStore, type ResumeTurn } from "./resume";
 // Chat turns. A turn is one user message and the streamed assistant reply,
 // broadcast to every session as `turn.event`:
 //   started -> delta* -> completed | interrupted | failed
@@ -193,6 +194,8 @@ export class EchoEngine implements Engine {
 
 interface Running {
   turnId: string;
+  resume?: ResumeTurn;
+  activeTools: Set<string>;
   sentMs: number;
   decider?: ApprovalEvent["who"];
   approvalFailed?: boolean;
@@ -220,6 +223,7 @@ interface Running {
 interface LateCard { turnId: string; chatId: string; workspaceId: string; questions: AskQuestion[] }
 
 export interface TurnDeps {
+  resume?: ResumeStore;
   permissions?: PermissionStore;
   lessons?: import("./lessons").LessonStore;
   lessonsOn?(): boolean;
@@ -301,6 +305,7 @@ const STEP_LIMIT = /_\(Stopped after \d+ steps/;
 const APPROVAL_WAIT_MS = 2 * 60_000;
 
 export class TurnManager {
+  private restarting = false;
   private readonly running = new Map<string, Running>(); // by chat
   private readonly known = new Map<string, string>(); // turn -> chat
   /** Chats whose person said "decide yourself" (voice mode): in auto mode only high-risk steps ask. */
@@ -337,6 +342,60 @@ export class TurnManager {
     if (deps.ledger) deps.ledger.onPlan = (chatId, plan) => this.planSinks.get(chatId)?.(plan);
   }
 
+  pauseForRestart(on: boolean): void { this.restarting = on; }
+
+  private saveResume(f: (store: ResumeStore) => void): void {
+    try { if (this.deps.resume) f(this.deps.resume); }
+    catch (e) { this.deps.log(`resume notes: ${String(e)}`); }
+  }
+
+  resumeCutTurns(): void {
+    for (const note of this.deps.resume?.pendingTurns() ?? []) {
+      if (this.running.has(note.chatId)) continue;
+      const chat = this.deps.chats.get(note.chatId);
+      const old = chat && this.deps.chats.transcript(chat.id).find((m) => m.turn_id === note.turnId && m.role === "assistant");
+      // A Conductor's workers and automation steps are restarted (or marked stopped) by their owner. Resuming them here too would run the work twice.
+      const owned = !!chat?.origin || (!!chat?.chief && chat.chief.role !== "home");
+      if (!chat || chat.review || chat.voice || owned || (old && (old.status === "complete" || old.status === "failed"))) {
+        this.saveResume((store) => store.finish(note.chatId, note.turnId));
+        continue;
+      }
+      this.led((ledger) => {
+        if (ledger.get(chat.id)?.turns.some((turn) => turn.turn_id === note.turnId && turn.status === "running")) {
+          ledger.turnEnd(chat.id, { turn_id: note.turnId, status: "interrupted", reply: old?.text ?? "" });
+        }
+      });
+      for (const part of old?.parts ?? []) {
+        if (part.kind !== "tool") continue;
+        if (part.status === "awaiting_answer") { part.status = "done"; part.skipped = true; }
+        else if (part.status === "running" || part.status === "awaiting_approval") part.status = "error";
+      }
+      if (!note.resumed) {
+        try {
+          // An outside engine without a saved session knows nothing about the work: tell it what was asked. The built-in
+          // agent reads the chat history, so it needs that only when the message itself was not saved.
+          const knows = !!note.session || (!isAgentEngine(note.engine) && this.deps.chats.transcript(chat.id).some((m) => m.turn_id === note.turnId && m.role === "user"));
+          const engineText = knows ? undefined : `${CONTINUE_AFTER_RESTART}\n\nPrevious message: ${note.lastMessage}`;
+          this.submit(chat.workspace_id, chat.id, CONTINUE_AFTER_RESTART, { event: true, resume: note, engineText });
+          continue;
+        } catch (e) { this.deps.log(`resume ${chat.id}: ${String(e)}`); }
+      }
+      this.restartNotice(chat.id, "Stopped by a restart.", `restart-${note.turnId}`);
+      this.saveResume((store) => store.finish(note.chatId, note.turnId));
+    }
+  }
+
+  restartNotice(chatId: string, text: string, id: string): void {
+    const messages = this.deps.chats.transcript(chatId);
+    if (messages.some((m) => m.turn_id === id)) return;
+    const message: ChatMessage = { role: "assistant", turn_id: id, text, status: "complete", event: true };
+    messages.push(message);
+    this.deps.chats.save(chatId);
+    this.deps.chats.flush();
+    this.deps.broadcast({ method: "chat.restart_notice", params: { chat_id: chatId, workspace_id: this.deps.chats.get(chatId)?.workspace_id, message } });
+    this.chatsChanged();
+  }
+
   /** Ledger updates never break a turn. */
   private led(f: (l: LedgerStore) => void): void {
     const l = this.deps.ledger;
@@ -357,7 +416,8 @@ export class TurnManager {
    * Starts a turn. Without chat_id it continues the project's most recent chat
    * (creating one if there is none).
    */
-  submit(workspaceId: string, chatId: string | undefined, text: string, opts: { fromPerson?: boolean; engineText?: string; event?: boolean; images?: string[]; attachments?: string[]; attachNote?: string; limitFrom?: string; requestId?: string; routeSteps?: import("./ledger").PlanStep[] } = {}): { turn_id: string; chat_id: string; engine: string } {
+  submit(workspaceId: string, chatId: string | undefined, text: string, opts: { fromPerson?: boolean; engineText?: string; event?: boolean; images?: string[]; attachments?: string[]; attachNote?: string; limitFrom?: string; requestId?: string; routeSteps?: import("./ledger").PlanStep[]; resume?: ResumeTurn } = {}): { turn_id: string; chat_id: string; engine: string } {
+    if (this.restarting) throw fail.conflict("Opscode is restarting.");
     const sentMs = Date.now();
     const workspace = this.deps.workspace(workspaceId);
     if (!workspace) throw fail.notFound("no such workspace");
@@ -411,6 +471,10 @@ export class TurnManager {
         this.deps.accounts.touch(eng, acct);
       } catch (e) { this.deps.log(`account pin failed: ${String(e)}`); }
     }
+    if (opts.resume) {
+      if (opts.resume.engine !== this.deps.engine(chat).id || opts.resume.model !== chat.model) throw new Error("The saved engine or model changed.");
+      if (opts.resume.session) chat = this.deps.chats.setEngineState(chat.id, { engine_session: opts.resume.session }) ?? chat;
+    }
     const engine = this.deps.engine(chat);
 
     const turnId = randomUUID();
@@ -429,6 +493,10 @@ export class TurnManager {
     }
     transcript.push({ role: "user", text, turn_id: turnId, status: "complete", ...(opts.requestId ? { request_id: opts.requestId, request_hash: requestHash } : {}), ...(opts.event ? { event: true } : {}), ...(attached.length ? { attachments: attached.map((a) => ({ path: a.path, name: a.name, kind: a.kind, ...(a.files !== undefined ? { files: a.files } : {}), ...(a.ref ? { ref: true } : {}) })) } : {}) });
     const reply: ChatMessage = { role: "assistant", text: "", turn_id: turnId, status: "streaming", parts: routePart ? [routePart] : [] };
+    if (opts.resume) {
+      reply.text = "Continuing…\n\n";
+      reply.parts?.push({ kind: "text", text: reply.text });
+    }
     transcript.push(reply);
     const keep = this.deps.chats.historyMax(chat.id);
     if (transcript.length > keep) {
@@ -443,7 +511,7 @@ export class TurnManager {
     const started = chat;
     // A hand-off: the chat's last turn was by another engine (decided before this turn is recorded).
     let handoff: HandoffPlan | null = null;
-    try { handoff = this.deps.ledger ? planHandoff(this.deps.ledger.get(chat.id), engine.id, !!chat.engine_session) : null; } catch (e) { this.deps.log(`hand-off check failed: ${String(e)}`); }
+    try { handoff = !opts.resume && this.deps.ledger ? planHandoff(this.deps.ledger.get(chat.id), engine.id, !!chat.engine_session) : null; } catch (e) { this.deps.log(`hand-off check failed: ${String(e)}`); }
     let handoverAsk = false;
     // A long session costs more with every step and gets less accurate: past the limit, the next message starts a fresh
     // engine session with the hand-off pack (docs/master-plan.md, Phase 2). Only between messages, only Claude Code and
@@ -468,7 +536,7 @@ export class TurnManager {
     this.led((l) => l.turnStart(started.id, { turn_id: turnId, engine: engine.id, ...(started.model ? { model: started.model } : {}), ...(started.effort ? { effort: started.effort } : {}), text, root, ...(opts.event ? { event: true } : {}) }));
     this.chatsChanged();
 
-    const running: Running = { turnId, sentMs, controller, approvals: new Map(), permissionRequests: new Map(), remembered: new Map(), chosen: new Map(), offered: new Map(), questions: new Map(), ...(planTurn ? { planTurn: true } : {}) };
+    const running: Running = { turnId, sentMs, controller, activeTools: new Set(), approvals: new Map(), permissionRequests: new Map(), remembered: new Map(), chosen: new Map(), offered: new Map(), questions: new Map(), ...(planTurn ? { planTurn: true } : {}) };
     // Stopping a turn denies anything still waiting for approval, and closes open questions.
     controller.signal.addEventListener("abort", () => {
       for (const resolve of running.approvals.values()) resolve(false);
@@ -479,6 +547,12 @@ export class TurnManager {
     // A new message answers a question card left open by the last turn (the agent asked in its reply).
     for (const [id, late] of this.late) if (late.chatId === chat.id) this.late.delete(id);
     this.running.set(chat.id, running);
+    if (!chat.review && !chat.voice) {
+      const lastMessage = opts.resume?.lastMessage ?? (opts.event ? [...history].reverse().find((m) => m.role === "user" && !m.event)?.text ?? text : text);
+      running.resume = { chatId: chat.id, turnId, engine: engine.id, session: chat.engine_session, model: chat.model, lastMessage, midTool: false, resumed: !!opts.resume };
+      this.saveResume((store) => store.update(running.resume!));
+      this.deps.chats.flush();
+    }
     this.known.set(turnId, chat.id);
     const chatIdFinal = chat.id;
     let permissionNote: string | undefined;
@@ -691,6 +765,10 @@ export class TurnManager {
         // Drop sessions before persisting the new cwd, even if Opscode stops during this turn.
         const w = this.deps.selfChange!.start(o.upgrade!.repo, chatId, short, Date.now(), () => {
           this.deps.chats.forgetSession(chatId, true);
+          if (running.resume?.session) {
+            running.resume = { ...running.resume, session: undefined };
+            this.saveResume((store) => store.update(running.resume!));
+          }
         });
         upgradeStarted = !o.upgrade!.worktree;
         return w;
@@ -769,6 +847,11 @@ export class TurnManager {
           running.controller.abort();
           return;
         }
+        running.activeTools.add(c.call_id);
+        if (running.resume && !running.resume.midTool) {
+          running.resume = { ...running.resume, midTool: true };
+          this.saveResume((store) => store.update(running.resume!));
+        }
         this.led((l) => l.toolStart(chatId, c));
         if (needsApproval && c.permissionRequest) running.permissionRequests.set(c.call_id, c.permissionRequest);
         const choices = needsApproval && c.choices?.length ? c.choices : undefined;
@@ -806,7 +889,13 @@ export class TurnManager {
         if (upgradeStarted) {
           const { engine_session: _oldRootSession, brain: _oldRootBrain, ...state } = patch;
           this.deps.chats.setEngineState(chatId, state);
-        } else this.deps.chats.setEngineState(chatId, patch);
+        } else {
+          this.deps.chats.setEngineState(chatId, patch);
+          if (running.resume && patch.engine_session && patch.engine_session !== running.resume.session) {
+            running.resume = { ...running.resume, session: patch.engine_session };
+            this.saveResume((store) => store.update(running.resume!));
+          }
+        }
         this.chatsChanged();
       },
       askApproval: (callId, card) => {
@@ -928,6 +1017,11 @@ export class TurnManager {
       planUpdated: (steps, explanation) => this.led((l) => l.setPlan(chatId, steps, explanation)),
       toolEnd: (callId, r) => {
         if (callId === running.planStopCall || reportedResults.has(callId)) return;
+        running.activeTools.delete(callId);
+        if (running.resume) {
+          running.resume = { ...running.resume, midTool: running.activeTools.size > 0 };
+          this.saveResume((store) => store.update(running.resume!));
+        }
         if (r.authoritative) reportedResults.add(callId);
         if (/Tool permission request failed:.*(?:AbortError|Stream closed)/i.test(r.output)) {
           const pending = running.approvals.get(callId);
@@ -1032,6 +1126,7 @@ export class TurnManager {
       else parts.push({ kind: "text", text: delta });
       emit("delta", { text: delta });
     };
+    if (running.resume?.resumed) emit("delta", { text: "Continuing…\n\n" });
     if (o.permissionNote) say(`${o.permissionNote}\n\n`);
     const finishPlan = (): void => {
       say(PLAN_STOPPED);
@@ -1163,6 +1258,10 @@ export class TurnManager {
       }
       this.deps.chats.touch(chatId);
       this.deps.chats.save(chatId);
+      if (running.resume) {
+        this.deps.chats.flush();
+        this.saveResume((store) => store.finish(chatId, turnId));
+      }
       this.chatsChanged();
       setImmediate(() => this.flushContinue(chatId));
       if (upgradeStarted) {
