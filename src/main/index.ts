@@ -29,6 +29,7 @@ registerSchemePrivileges();
 // after any cleanup we could do in-process. Fallback: make our own and sweep
 // leftovers from earlier runs (our prefix only).
 const SMOKE = !!process.env.OPSCODE_SMOKE;
+const SELFCHANGE_LAUNCH = SMOKE && !!process.env.OPSCODE_SMOKE_PROFILE && process.env.OPSCODE_SELFCHANGE_LAUNCH === "1";
 const SMOKE_PREFIX = "opscode-smoke-profile-";
 let smokeUserData: string | undefined;
 // The real-model browser test (scripts/realtest-browser.mjs) also runs on a throwaway profile.
@@ -79,8 +80,12 @@ const fileLog = (line: string): void => {
   } catch { /* logging must never break the app */ }
 };
 const log = (line: string): void => { console.log(line); fileLog(line); };
-process.on("uncaughtException", (e) => { fileLog(`uncaught: ${e instanceof Error ? e.stack : String(e)}`); jot({ kind: "crash", where: "window", message: `main process: ${e instanceof Error ? e.message : String(e)}`, ...(e instanceof Error && e.stack ? { stack: e.stack } : {}) }); });
-process.on("unhandledRejection", (e) => fileLog(`unhandled rejection: ${e instanceof Error ? e.stack : String(e)}`));
+const logException = (line: string): void => {
+  if (SELFCHANGE_LAUNCH) console.error(`OPSCODE_SELFCHANGE: error ${line}`);
+  fileLog(line);
+};
+process.on("uncaughtException", (e) => { logException(`uncaught: ${e instanceof Error ? e.stack : String(e)}`); jot({ kind: "crash", where: "window", message: `main process: ${e instanceof Error ? e.message : String(e)}`, ...(e instanceof Error && e.stack ? { stack: e.stack } : {}) }); });
+process.on("unhandledRejection", (e) => logException(`unhandled rejection: ${e instanceof Error ? e.stack : String(e)}`));
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
@@ -103,6 +108,10 @@ async function runSmoke(win: BrowserWindow, sup: RuntimeSupervisor): Promise<voi
     console.log(`OPSCODE_SMOKE: [renderer level=${level}] ${message} (${sourceId}:${line})`);
   });
 
+  win.webContents.on("render-process-gone", (_event, details) => {
+    if (SELFCHANGE_LAUNCH) console.error(`OPSCODE_SELFCHANGE: error renderer exited (${details.reason})`);
+  });
+
   try {
     await new Promise<void>((resolve, reject) => {
       win.webContents.once("did-finish-load", () => resolve());
@@ -117,7 +126,7 @@ async function runSmoke(win: BrowserWindow, sup: RuntimeSupervisor): Promise<voi
     client.close();
     console.log(`OPSCODE_SMOKE: main RPC ok (runtime ${hello.version}, rev ${hello.protocol_revision}, pong=${pong.pong})`);
     // The runtime must not be a second visible app: on macOS it runs from the bundle's background-only Helper (no Dock icon).
-    if (process.platform === "darwin" && sup.pid) {
+    if (!SELFCHANGE_LAUNCH && process.platform === "darwin" && sup.pid) {
       // The runtime renames itself in `ps`, so ask which program file it is running.
       const cmd = execFileSync("lsof", ["-a", "-p", String(sup.pid), "-d", "txt", "-Fn"], { encoding: "utf8" }).split("\n").find((l) => l.startsWith("n")) ?? "";
       if (!/Helper/.test(cmd)) throw new Error(`the runtime runs from the app's own program (it would get a Dock icon): ${cmd.trim().slice(0, 120)}`);
@@ -136,6 +145,15 @@ async function runSmoke(win: BrowserWindow, sup: RuntimeSupervisor): Promise<voi
       throw new Error(`renderer RPC state is "${state}"; diagnostics ${diag}`);
     }
     console.log("OPSCODE_SMOKE: renderer RPC ready (origin + subprotocol auth ok)");
+
+    if (SELFCHANGE_LAUNCH) {
+      // Let startup effects report errors before the isolated instance exits.
+      await pause(500);
+      console.log("OPSCODE_SELFCHANGE: ready");
+      clearTimeout(watchdog);
+      await finish(0, "Upgrade launch complete");
+      return;
+    }
 
     if (process.env.OPSCODE_SMOKE_FOCUS === "voice-settings") {
       const result = await win.webContents.executeJavaScript(`(async () => {
@@ -1583,6 +1601,7 @@ if (!app.requestSingleInstanceLock()) {
       args: [join(__dirname, "..", "runtime", "index.js")],
       env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
       stateDir: join(app.getPath("userData"), "runtime"),
+      sharedProcessGroup: SELFCHANGE_LAUNCH,
       appVersion: app.getVersion(),
       log,
     });

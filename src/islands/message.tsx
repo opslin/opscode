@@ -189,6 +189,25 @@ function AskLine({ p, open }: { p: Extract<MsgPart, { kind: "tool" }>; open?: ()
   );
 }
 
+function UpgradeGateCard({ p }: { p: Extract<MsgPart, { kind: "tool" }> }) {
+  const text = p.output ?? "";
+  const matches = [...text.matchAll(/^- (Pass|Fail|Skip) — (Type check|Changed files|Voice tests|Launch|New tests)$/gm)];
+  const title = p.status === "running" ? "Running Upgrade tests" : p.status === "done" ? "Test gate passed" : "Test gate failed";
+  return (
+    <div className="check-card" data-slot="upgrade-test-gate" data-state={p.status === "error" ? "fail" : "review"}>
+      <div className="check-head"><span className="check-title">{title}</span></div>
+      {matches.length ? (
+        <ul className="check-items">
+          {matches.map(([, status, name]) => <li key={name} data-level={status === "Fail" ? "fail" : undefined}>
+            <span className="check-text">{name}</span><span className="check-count">{status}</span>
+          </li>)}
+        </ul>
+      ) : null}
+      {text ? <details className="check-review"><summary>Test output</summary><pre className="whitespace-pre-wrap break-words">{text}</pre></details> : null}
+    </div>
+  );
+}
+
 function Tool({ p }: { p: Extract<MsgPart, { kind: "tool" }> }) {
   const [open, setOpen] = useState(false);
   const target = after(p.summary);
@@ -250,10 +269,11 @@ export function Message({ m, on }: { m: MsgSnap; on: MsgHandlers }) {
   const answer = m.parts.slice(lastTool + 1).filter((p): p is { kind: "text"; text: string } => p.kind === "text").map((p) => p.text).join("");
   const asking = tools.filter((p) => p.status === "awaiting_approval");
   const questions = tools.filter((p) => !!p.questions?.length);
+  const gates = tools.filter((p) => p.tool === "selfchange_gate" || p.tool.endsWith("__selfchange_gate"));
   const entries: RunActivityEntry[] = m.parts.slice(0, lastTool + 1).flatMap((p, i): RunActivityEntry[] => {
     if (p.kind === "plan" || p.kind === "check" || p.kind === "route") return [];
     if (p.kind === "text") return p.text.trim() ? [{ id: `t${i}`, kind: "commentary", label: p.text.trim().split("\n")[0]!.slice(0, 120), content: <Markdown text={p.text} md={on.markdown} /> }] : [];
-    if (p.status === "awaiting_approval" || p.questions?.length) return [];
+    if (p.status === "awaiting_approval" || p.questions?.length || gates.includes(p)) return [];
     const Icon = ICON[p.tool] ?? WrenchIcon;
     return [{ id: p.call_id, kind: "tool", label: p.summary, content: <div className="flex flex-col gap-2"><span className="sr-only"><Icon /></span><Tool p={p} /></div> }];
   });
@@ -277,6 +297,7 @@ export function Message({ m, on }: { m: MsgSnap; on: MsgHandlers }) {
       {route ? <RouteChip r={route} /> : null}
       {plan ? <PlanCard plan={plan} finished={m.status === "complete"} {...(on.continuePlan ? { onContinue: on.continuePlan } : {})} /> : null}
       {check ? <CheckCard items={check.items} {...(check.review ? { review: check.review } : {})} {...(on.fixChecks ? { onFix: () => on.fixChecks!(check.items) } : {})} /> : null}
+      {gates.map((p) => <UpgradeGateCard key={p.call_id} p={p} />)}
       {questions.map((p) => <AskLine key={p.call_id} p={p} {...(on.openQuestion ? { open: () => on.openQuestion!(p.call_id) } : {})} />)}
       {asking.map((p) => p.choices?.length ? (
         // More than one way to say yes (where a skill is installed): one button per choice, what each means in the details.

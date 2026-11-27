@@ -170,10 +170,11 @@ export class ChatStore {
   }
 
   /** The engine's session is let go (the chat, its messages and its record stay): the next message starts a fresh session. */
-  forgetSession(id: string): ChatMeta | undefined {
+  forgetSession(id: string, allEngines = false): ChatMeta | undefined {
     const c = this.get(id);
     if (!c) return undefined;
-    if (isAgentEngine(c.engine) && c.engine_sessions?.[c.engine]) {
+    if (allEngines) delete c.engine_sessions;
+    else if (isAgentEngine(c.engine) && c.engine_sessions?.[c.engine]) {
       const s = { ...c.engine_sessions };
       delete s[c.engine];
       if (Object.keys(s).length) c.engine_sessions = s; else delete c.engine_sessions;

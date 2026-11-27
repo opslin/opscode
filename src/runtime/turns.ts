@@ -17,6 +17,7 @@ import type { Tool } from "./agent/tools";
 import { attachedNote, resolveAttached } from "./attachments";
 import { currentBranch, type BranchHost, type BranchRule } from "./engines/branchGuard";
 import { upgradeBrain } from "./upgrade";
+import type { SelfChange, SelfChangeWorktree } from "./selfchange";
 import type { DeviceGrants } from "./devices/mcp";
 import { devicesNote } from "./engines/claude";
 import type { ChatStore } from "./chats";
@@ -145,7 +146,7 @@ export interface TurnHost {
   chief?: ChiefBrain;
   /** Device tools (browser) for engines that run outside the runtime (MCP over HTTP, this turn's token). */
   devices?: { url: string; token: string; note: string; describe(name: string, input: Record<string, unknown>): { summary: string; detail?: string } | undefined };
-  toolEnd(callId: string, r: { output: string; is_error: boolean; denied?: boolean }): void;
+  toolEnd(callId: string, r: { output: string; is_error: boolean; denied?: boolean; authoritative?: boolean }): void;
   /** The engine's own plan changed (Codex turn/plan/updated, Claude TodoWrite): kept in the task ledger. */
   planUpdated?(steps: { step: string; status: unknown }[], explanation?: string): void;
   log?(line: string): void;
@@ -244,6 +245,7 @@ export interface TurnDeps {
   /** Device tools offered to outside engines (Claude Code, Codex) over MCP; none when no device is available. */
   devices?: { tools(scope: ToolScope): Tool[]; grants: DeviceGrants; url(): string };
   rootOf(w: Workspace): string;
+  selfChange?: SelfChange;
   broadcast(n: RpcNotification): void;
   /** Sees every turn event (the Chief follows its workers this way). */
   observe?(ev: TurnEvent): void;
@@ -287,6 +289,7 @@ export interface ToolScope {
   mode(): PermissionMode;
   /** The message (turn) these tools belong to. */
   turn?: string;
+  upgrade?: { repo: string; worktree?: SelfChangeWorktree; start(short: string): SelfChangeWorktree };
 }
 
 /** Added to a message Auto sends to the strongest model to make a plan (docs/routing-plan.md, R2): what the build steps need to know. */
@@ -326,6 +329,8 @@ export class TurnManager {
     if (d) return Promise.resolve(d);
     return new Promise((resolve) => this.waiters.set(turnId, [...(this.waiters.get(turnId) ?? []), resolve]));
   }
+
+  isRunning(chatId: string): boolean { return this.running.has(chatId); }
 
   constructor(private readonly deps: TurnDeps) {
     // A plan set for a chat that is working now (by the engine itself or by task_checkpoint) reaches the screen.
@@ -372,7 +377,9 @@ export class TurnManager {
       }
     }
     if (this.running.has(chat.id)) throw fail.conflict("a turn is already running in this chat");
-    const root = this.deps.rootOf(workspace); // throws if the folder vanished or was swapped
+    const repo = this.deps.rootOf(workspace); // throws if the folder vanished or was swapped
+    const upgrade = chat.upgrade && this.deps.selfChange ? { repo, worktree: this.deps.selfChange.get(repo, chat.id) } : undefined;
+    const root = upgrade?.worktree?.path ?? repo;
     // H4: the chat's engine is already at its plan limit: this turn starts on the other engine.
     let limitFrom = opts.limitFrom;
     if (!opts.event && !limitFrom) {
@@ -487,7 +494,7 @@ export class TurnManager {
     // Start after this call's response is sent, so clients learn the turn_id first.
     const engineText = (opts.engineText ?? text) + planNote + (handoverAsk ? HANDOVER_ASK : "") + (attached.length ? (opts.attachNote ?? attachedNote(attached)) : "");
     const images = [...new Set([...(opts.images ?? []).filter((x) => x.startsWith(root + "/")), ...attached.filter((a) => a.kind === "image").map((a) => a.abs)])].slice(0, 12);
-    setImmediate(() => void this.run({ engine, workspace, chatId: chatIdFinal, root, running, turnId, text: engineText, rawText: text, history, reply, images, handoff, ...(permissionNote ? { permissionNote } : {}), event: !!opts.event, ...(limitFrom ? { limitFrom } : {}) }));
+    setImmediate(() => void this.run({ engine, workspace, chatId: chatIdFinal, root, upgrade, running, turnId, text: engineText, rawText: text, history, reply, images, handoff, ...(permissionNote ? { permissionNote } : {}), event: !!opts.event, ...(limitFrom ? { limitFrom } : {}) }));
     return { turn_id: turnId, chat_id: chat.id, engine: engine.id };
   }
 
@@ -633,6 +640,7 @@ export class TurnManager {
     permissionNote?: string;
     /** H4: this turn runs here because that engine ran out of its limit. */
     limitFrom?: string;
+    upgrade?: { repo: string; worktree?: SelfChangeWorktree };
   }): Promise<void> {
     const { engine, workspace, chatId, root, running, turnId, text, history, reply, images } = o;
     const asks = o.event || !o.rawText ? [] : asksIn(o.rawText);
@@ -664,11 +672,30 @@ export class TurnManager {
     });
     const toolPart = (callId: string): Extract<MessagePart, { kind: "tool" }> | undefined =>
       parts.find((p): p is Extract<MessagePart, { kind: "tool" }> => p.kind === "tool" && p.call_id === callId);
+    const reportedResults = new Set<string>();
     const clip = (s: string): string => (s.length > 8000 ? `${s.slice(0, 8000)}\n… (output shortened)` : s);
 
     const meta = this.deps.chats.get(chatId);
     const chief = meta?.chief?.role === "home" || meta?.voice ? this.deps.chiefBrain?.(meta, turnId) : undefined;
-    const scope: ToolScope = { workspaceId: workspace.id, chatId, turn: turnId, mode: () => this.deps.chats.get(chatId)?.mode ?? "supervised" };
+    let upgradeStarted = false;
+    const mode = (): PermissionMode => {
+      const selected = this.deps.chats.get(chatId)?.mode ?? "supervised";
+      if (!meta?.upgrade) return selected;
+      if (!o.upgrade?.worktree) return "read";
+      return selected === "full" || selected === "auto" ? "auto_edits" : selected;
+    };
+    const scope: ToolScope = { workspaceId: workspace.id, chatId, turn: turnId, mode,
+      ...(o.upgrade ? { upgrade: { ...o.upgrade, start: (short: string) => {
+        if (signal.aborted) throw new Error("The turn stopped.");
+        if (meta?.mode === "read") throw new Error("This chat is read only. Change its permission mode first.");
+        // Drop sessions before persisting the new cwd, even if Opscode stops during this turn.
+        const w = this.deps.selfChange!.start(o.upgrade!.repo, chatId, short, Date.now(), () => {
+          this.deps.chats.forgetSession(chatId, true);
+        });
+        upgradeStarted = !o.upgrade!.worktree;
+        return w;
+      } } } : {}),
+    };
     let extraTools: Tool[] = [];
     // A Chief has only its own tools, so it starts no MCP servers.
     if (!chief) {
@@ -698,7 +725,7 @@ export class TurnManager {
       permissions,
       root,
       workspaceName: workspace.name,
-      mode: () => this.deps.chats.get(chatId)?.mode ?? "supervised",
+      mode,
       trusted: () => !meta?.upgrade && !chief && !meta?.review && this.trustedChats.has(chatId),
       ...(() => {
         const recalled = memoryEnabled ? this.deps.memory?.prompt(workspace.id, text) ?? "" : "";
@@ -776,7 +803,10 @@ export class TurnManager {
       ...(this.deps.accounts && isAgentEngine(engine.id) ? { account: this.deps.accounts.resolve(engine.id, this.deps.chats.get(chatId) as ChatMeta) } : {}),
       ...(chief ? { chief } : {}),
       setEngineState: (patch) => {
-        this.deps.chats.setEngineState(chatId, patch);
+        if (upgradeStarted) {
+          const { engine_session: _oldRootSession, brain: _oldRootBrain, ...state } = patch;
+          this.deps.chats.setEngineState(chatId, state);
+        } else this.deps.chats.setEngineState(chatId, patch);
         this.chatsChanged();
       },
       askApproval: (callId, card) => {
@@ -897,7 +927,8 @@ export class TurnManager {
       },
       planUpdated: (steps, explanation) => this.led((l) => l.setPlan(chatId, steps, explanation)),
       toolEnd: (callId, r) => {
-        if (callId === running.planStopCall) return;
+        if (callId === running.planStopCall || reportedResults.has(callId)) return;
+        if (r.authoritative) reportedResults.add(callId);
         if (/Tool permission request failed:.*(?:AbortError|Stream closed)/i.test(r.output)) {
           const pending = running.approvals.get(callId);
           if (pending) {
@@ -1126,7 +1157,7 @@ export class TurnManager {
       try { this.deps.lessons?.outcome(lessonIds, STEP_LIMIT.test(reply.text.slice(-300)) ? "step_limit" : reply.status ?? "failed", lessonProofPassed); }
       catch (e) { this.deps.log(`lesson outcome failed: ${String(e)}`); }
       // A second model from the other family reviews finished work (in the background; the reply is already complete).
-      if (reply.status === "complete" && !chief && !meta?.voice && !meta?.origin && !meta?.review) {
+      if (reply.status === "complete" && !chief && !meta?.voice && !meta?.origin && !meta?.review && !meta?.upgrade) {
         const checks = (parts.find((p): p is Extract<MessagePart, { kind: "check" }> => p.kind === "check")?.items ?? []).map((x) => x.text);
         void this.maybeReview({ workspaceId: workspace.id, chatId, root, engineId: engine.id, parts, emit, checks });
       }
@@ -1134,6 +1165,12 @@ export class TurnManager {
       this.deps.chats.save(chatId);
       this.chatsChanged();
       setImmediate(() => this.flushContinue(chatId));
+      if (upgradeStarted) {
+        if (reply.status === "complete") this.queueContinue(chatId, () => {
+          try { this.submit(workspace.id, chatId, "The Upgrade copy is ready. Carry out the approved plan here, then run the test gate.", { event: true }); }
+          catch (e) { this.deps.log(`Upgrade work could not start: ${String(e)}`); }
+        });
+      }
       if (reply.status === "complete") this.maybeContinue(workspace.id, chatId, engine.id, reply.text, parts);
       // H4: the turn failed on a plan limit: move the chat to the other engine and carry on there.
       if (reply.status === "failed") {

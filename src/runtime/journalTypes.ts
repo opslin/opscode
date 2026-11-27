@@ -12,7 +12,7 @@ export type JournalKind =
   | "voice"         // voice-mode events worth counting
   | "worker"        // voice-agent worker events (auto-continue, auto-verify, blocked, long approval wait)
   | "crash"         // runtime fatal, window error, helper exit
-  | "upgrade"       // self-upgrade lifecycle (part 5)
+  | "upgrade"       // self-upgrade lifecycle (parts 4 and 5)
   | "handoff";      // a model switch: the brief, the new worker's questions and the answers
 
 export interface JournalBase {
@@ -46,7 +46,7 @@ export interface VoiceEvent extends JournalBase {
 }
 export interface WorkerEvent extends JournalBase { kind: "worker"; what: "auto_continue" | "auto_verify" | "blocked" | "approval_wait" | "duplicate_blocked"; worker?: string; detail?: string; ms?: number }
 export interface CrashEvent extends JournalBase { kind: "crash"; where: "runtime" | "window" | "helper" | "engine"; message: string; stack?: string }
-export interface UpgradeEvent extends JournalBase { kind: "upgrade"; what: "built" | "tested" | "shipped" | "healthy" | "rolled_back" | "failed"; version?: string; detail?: string }
+export interface UpgradeEvent extends JournalBase { kind: "upgrade"; what: "built" | "tested" | "cleaned" | "shipped" | "healthy" | "rolled_back" | "failed"; version?: string; detail?: string; ok?: boolean }
 
 export interface HandoffEvent extends JournalBase {
   kind: "handoff"; what: "model_switch" | "brief" | "question" | "answer" | "skipped" | "plan_stop";

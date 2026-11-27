@@ -24,6 +24,8 @@ export interface SupervisorOptions {
   args: string[];
   env: NodeJS.ProcessEnv;
   stateDir: string;
+  /** The launch gate can stop Electron and its runtime with one group signal. */
+  sharedProcessGroup?: boolean;
   appVersion: string;
   log(line: string): void;
 }
@@ -72,7 +74,7 @@ export class RuntimeSupervisor {
     const child = spawn(command, args, {
       env,
       stdio: ["ignore", "pipe", "pipe", "pipe"],
-      detached: !WINDOWS, // own process group, so stop() can signal the whole tree
+      detached: !WINDOWS && !this.options.sharedProcessGroup, // own process group, so stop() can signal the whole tree
       windowsHide: true,
     });
     this.child = child;
@@ -182,7 +184,7 @@ export class RuntimeSupervisor {
     const pid = child.pid;
     if (pid === undefined) return;
     try {
-      if (WINDOWS) child.kill(sig);
+      if (WINDOWS || this.options.sharedProcessGroup) child.kill(sig);
       else process.kill(-pid, sig);
     } catch {
       try {

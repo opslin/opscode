@@ -82,6 +82,8 @@ export function policy(mode: PermissionMode, kind: ToolKind): "auto" | "ask" | "
 export interface Tool {
   def: ToolDef;
   kind: ToolKind;
+  /** Keep this result in the chat when an outside engine only reports a completion status. */
+  publishResult?: boolean;
   /** One-line summary and optional longer preview, shown to the user. */
   describe(input: Record<string, unknown>): { summary: string; detail?: string };
   /** Optional run-time decision that replaces the mode's rule when it is not "hide". */

@@ -83,7 +83,7 @@ export function createMainWindow(preloadPath: string): BrowserWindow {
     });
   });
 
-  win.once("ready-to-show", () => win.show());
+  if (process.env.OPSCODE_SELFCHANGE_LAUNCH !== "1") win.once("ready-to-show", () => win.show());
   void win.loadURL(APP_URL);
   return win;
 }
