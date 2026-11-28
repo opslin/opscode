@@ -1,6 +1,10 @@
 # Opscode improves Opscode: plan
 
-Status: proposal, 2026-11-26. Nothing built yet.
+Status: parts 1, 2 and 3 built 2026-11-26 (all three installed); parts 4-6 not started.
+
+> **2026-11-27 v2:** [self-improve-v2-plan.md](self-improve-v2-plan.md) adds the lesson loop, the model-routing fixes (Saver ran Opus: 28 M tokens), chief/worker/advisor split, skills.sh trigger and a live Upgrade conversation; it revises audit Parts 6-8.
+>
+> **2026-11-27 update:** a real-data audit found more problems and changed the order. See [quality-audit-2026-11-27.md](quality-audit-2026-11-27.md): new Part 1b (fix the measuring), Parts 4-5 with the restart/resume lessons, and new Parts 6-9 (permission taste, research-first and model policy, words and project facts, screen feel).
 
 ## What you asked for
 
@@ -48,9 +52,21 @@ A daily file `runtime/journal/2026-11-26.jsonl`, one line per event, local only,
 
 The log file also gets proper rotation (one file per day) instead of one mixed file.
 
+**Status: BUILT 2026-11-26, not installed.** `src/runtime/journal.ts` (writer `jot()` that never throws and pauses 60 s after a failed write such as ENOSPC; `readJournal(stateDir, from, to)` for part 2; repeat / "I told you" cues in English, Hinglish and Devanagari). Hooks: turn end, recall, repeat and approvals waiting > 2 min in `turns.ts`; proof in `turns.ts` and the voice agent's verify; failing commands and loops (3rd failure of the same command in a chat) in `ledger.ts`; voice events and worker events in `voiceagent/index.ts` (the whisper helper only adds `decode_ms` / `held` to events it already sends); helper exits in `voice.ts` and `tts/index.ts`; runtime crashes via `uncaughtExceptionMonitor` (crash behaviour unchanged) and the runtime dying seen from `main/runtime.ts`; window errors over RPC `journal.window_error` (`renderer/errorreport.js`). App log: `src/main/logfile.ts`, `logs/opscode.log` is today's, earlier days `opscode-YYYY-MM-DD.log`, 14 days. Tests: `scripts/test-journal.mjs` (79 checks). A bare "nahi"/"नहीं" counts as a repeat cue only in messages of 6 words or fewer.
+
 ### Part 2. The daily report: "What Opscode missed today"
 
 Built from the journal, the ledger and the chats.
+
+**Status: BUILT 2026-11-26, not installed.** `src/runtime/report.ts`, read only (plain file reads, never the stores, which create folders). `buildReport(stateDir, { date? })` covers a local day plus the 7 days before. For each kind and day the journal is used when it has events of that kind; otherwise the numbers are rebuilt: turns from the ledgers (a "running" turn older than 2 h = interrupted; "Stopped after N steps" = step limit), proof from the check card saved in each reply (`doneCheck` re-run, at most 10 turns / 8 s, on finished turns with no card, keeping only the checks that do not depend on today's files), failing commands and loops from the ledgers, repeats and "I told you before" with the journal's own `repeatOf` / `recallComplaint` (skipping worker briefs, hand-off packs and Chief/automation chats), and workers left with open plan steps. Voice errors and crashes come only from the journal (null = no data, not 0). Hidden review and voice-brain chats never count.
+
+- **Quality score** 0-100 = 50 × finished share + 20 × proven share + 15 × (1 − repeats / turns) + 15 × (1 − failing commands / commands run) − 5 per crash (max 20) − 1 per voice error (max 10). null on a day with no turns; the 7-day average uses only days with turns.
+- **Problems** are grouped (same error text, same command, same proof finding, same kind) and ranked by count. Each group has an id, the files seen, and 2 real examples (chat id, chat title, project, time, the exact short line).
+- **Optional AI step** `aiSummary`: at most 5 items (problem, cause, fix), prompt clipped to 6,000 characters, examples marked as data. Uses the configured API provider (`makeComplete`), else a hidden one-off chat on the default engine (like the second-model review). Any failure gives `items: []` with a reason.
+- **RPC:** `report.today { ai? }` and `report.day { date?: "YYYY-MM-DD", ai? }` return `{ report, markdown }` (about 7-10 KB). Types in `src/shared/protocol.ts`.
+- **Journal as written by part 1:** on a day with a journal file, rebuilt events count only before its first line (the install day is half and half, never double counted). The voice agent's own turns (`voice: true`) are not counted as turns; a failed one is a voice error. Journal proof lines hold check codes; the example shown is the saved card's text. Workers left with open plan steps always come from the ledger; the journal's worker `blocked` is its own group.
+- **Tests:** `scripts/test-report.mjs` (54 checks, plus a read-only run on the real data).
+- **Limit:** the ledger keeps the last 20 turns and 12 commands per chat, so until the journal has a week of data the 7-day baseline is low for busy chats (the report says so in its notes).
 
 - **Numbers first, no AI:** turns finished vs failed, times you repeated yourself, workers stopped before finishing, unproven "done" claims, voice errors, crashes, average wait. Each compared with the last 7 days.
 - **Then a short AI summary:** the top 5 problems ranked by how often they happened. Each comes with the real example (chat name and the exact line), a likely cause (file and function), and a suggested fix.
@@ -62,6 +78,42 @@ Built from the journal, the ledger and the chats.
 - **The chat:** a special chat that always works in the Opscode project folder. It opens with today's report.
 - **Its tools:** read the journal, search chats and ledgers, run the proof check, read the Opscode code (the step 7 research tools), web search with Firecrawl, and REA when it needs to look inside a built app or another product you want to learn from (as was done for Caveman Code).
 - **The conversation:** you talk ("fix the voice repeating", "add a marketing agent"). It proposes the change in plain words, with which tests will prove it, and waits for your OK.
+
+**Status: BUILT 2026-11-26, not installed.**
+- **Runtime** `src/runtime/upgrade.ts`. RPC `upgrade.status { fresh? }` returns the LED state (report cached 5 min). RPC `upgrade.open` makes or reuses today's chat and returns `{ chat, workspace, created, workspace_created, report_added, status }`.
+- **The Opscode project.** An existing project whose folder is this repository (package name `opscode` plus `src/runtime/turns.ts`) is reused. Otherwise `OPSCODE_SOURCE_DIR` or `~/Documents/opscode` is added as a project, with no question. Anything else is refused with the reason.
+- **One chat per day.** `ChatMeta.upgrade = { day }`, titled `Upgrade · YYYY-MM-DD`, in the person's default permission mode (never Full access: it becomes Auto, so Opscode is always asked). It is never auto-continued: a reply that ends with an open plan waits for the person. Its first message is the report (`reportMarkdown(r, { chatLinks: true })`). Each example chat is a link `opscode://chat/<id>`; clicking it opens the chat, and the agent reads the id from it. A second press the same day reuses the chat. If new problems came up since the last look, it first adds a "New since you last looked" message.
+- **LED.** It lights when today's report has a problem group that is new or whose count went up since the person last opened the chat. The "seen" state is stored in `runtime/upgrade.json`. The renderer asks 4 s after connecting, on window focus (at most every 2 min) and every 10 min.
+- **Button.** `src/renderer/upgrade.js`, styles `.sb-upgrade` in `styles.css`. It is neutral at rest. On hover it uses the notch pixel wave (a port of the gallery's `pxBurst`): pure black with white inside in light mode, the surface step in dark mode. The LED is a 7px ember square on the corner that blinks 3 times in steps, then holds. It respects reduced motion. Also ⌘U, a command palette entry, an icon on the chat's sidebar row and an "Upgrade" tag in its header.
+- **Agent.** `UPGRADE_PROMPT` goes first in the chat's brain, which every engine reads (Claude Code, Codex, ACP, API agent). Voice Mode started in Upgrade sends the user's words to the existing Upgrade chat and reads its results aloud. Voice Mode and Upgrade can search saved voice transcripts, read the app log and journal, and open linked worker ledgers. The prompt tells the agent to:
+  - explain each problem with the real example and read the chat first;
+  - find the cause in the code;
+  - propose a short plan with the exact tests;
+  - **wait for the OK**;
+  - then check `git status`, work on a branch `upgrade/<date>-<name>` and never stash or reset;
+  - add a test per bug that fails before the fix;
+  - run `npm run typecheck` and the affected scripts (not `npm test`);
+  - commit on the branch and report real results.
+- **Ship guard.** `shipBlocked`, run through `guardBranch` / `guarded` in Claude Code, Codex and ACP and in the API agent's `runTool`, refuses:
+  - `install-app`, `package` and `package-mac/win.mjs`;
+  - `npm start`, `npm run dev` and `electron .`;
+  - `killall`, `pkill`, `kill $(pgrep)` and `osascript quit` aimed at Opscode or Electron;
+  - opening `/Applications/Opscode.app`;
+  - writes under `/Applications`.
+
+  Limits: the guard only sees commands the engine asks Opscode about. If the person switches the chat to Full access, or has a user-level Claude Code allow rule that covers the command (for example `Bash(npm run:*)`), Claude Code runs it without asking, and the prompt is the only guard. Proven end to end for the API agent only; Claude Code, Codex and ACP share the same `guardBranch` call, checked by unit test and source check.
+- **Tools only in Upgrade chats** (all `read`): `opscode_report` (any day), `opscode_journal` (filter by days, kind, chat and words), `opscode_chat` (list, search or read other chats) and `opscode_ledger`. They come on top of the code tools, `web_search` / `web_read` and the person's MCP servers (REA included when enabled).
+- **Model.** Settings → General → Chats has "Upgrade chat model" (`upgrade_engine` / `upgrade_model` / `upgrade_effort`). Auto means Claude Code with its first Opus model at high effort when Claude Code is installed, else the default engine.
+- **Report.** Upgrade chats are left out of the daily report, like review and voice-brain chats: they run failing tests on purpose.
+- **API agent fix.** The built-in agent used to drop a chat's opening message when Opscode wrote it. That text now goes into the first user message as context, so the report reaches every engine.
+- **Tests.** `scripts/test-upgrade.mjs` (106 checks, esbuild-bundled, no build). An end-to-end run against the built runtime with a mock model confirmed that:
+  - the chat is made, then reused;
+  - the report is its first message;
+  - the rules are in the system prompt;
+  - the four tools are offered and the report tool runs;
+  - `npm run install-app` is refused;
+  - a normal chat gets neither the rules nor the tools.
+- **Not verified.** Inside the installed app (by hand), and with a real Claude Code / Codex session.
 
 ### Part 4. Safe self-change: build and test away from the running app
 

@@ -20,3 +20,7 @@ Added 2026-11-17 for the sign-in (OAuth) servers:
 - monday.svg: the monday.com mark from the monday.com brand page (monday.com brand guidelines).
 
 None of the files contains a script or an external link (checked).
+
+Added 2026-11-28:
+
+- higgsfield.svg: the Higgsfield mark, drawn as a vector from the icon that ships with Higgsfield's own Codex plugin (higgsfield.png). The mark belongs to Higgsfield AI, Inc.

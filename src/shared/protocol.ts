@@ -165,6 +165,7 @@ export type MessagePart =
       branch?: { names: string[]; current: string };
       /** Set while the person is asked to pick one of several ways to say yes. */
       choices?: ApprovalChoice[];
+      permission?: PermissionOffer;
       /** A question card: what the agent asked, and (once answered) what the person chose. */
       questions?: AskQuestion[];
       answers?: AskAnswer[];
@@ -173,7 +174,7 @@ export type MessagePart =
   | {
       /** "Check before done": what Opscode found when the reply ended (a failing command, a screen never looked at, an APK without .env, "tested" with nothing run). */
       kind: "check";
-      items: { level: "fail" | "warn"; text: string }[];
+      items: { level: "fail" | "warn"; text: string; code?: string }[];
       /** A second model (the other family) reviews the finished work: running, then done (count = findings shown) or failed. */
       review?: { state: "running" | "done" | "failed"; by: string; count?: number; note?: string };
     }
@@ -191,6 +192,11 @@ export type MessagePart =
       /** The switch went through a fresh session with the hand-off pack (the chat was big). */
       fresh?: boolean;
       note?: string;
+      /** For a fix: the plan step it is on, and whether advice was asked for it (a stuck fix). */
+      step?: string;
+      advice?: boolean;
+      /** The person's own model rule that chose this model; off after "Not for this". */
+      rule?: { id: string; label: string; off?: boolean };
     }
   | {
       /** The engine's plan as a checklist (live, and kept in the chat). */
@@ -200,6 +206,28 @@ export type MessagePart =
       /** Asks of the person's message that look missing from the plan (a local guess). */
       missing?: string[];
     };
+
+export interface PermissionOffer {
+  target: "command" | "tool";
+  pattern: string[];
+  label: string;
+  suggested: boolean;
+}
+
+export interface PermissionRule {
+  id: string;
+  pattern: string[];
+  target: "command" | "tool" | "deploy" | "server";
+  decision: "allow" | "ask" | "forbid";
+  scope: string;
+  source: string;
+  match: string[];
+  not_match: string[];
+  created: string;
+  last_used: string | null;
+  uses: number;
+  expires?: string;
+}
 
 /** Broadcast as the `turn.event` notification. `seq` orders events within a turn. */
 export interface TurnEvent {
@@ -220,6 +248,7 @@ export interface TurnEvent {
   branch?: { names: string[]; current: string };
   /** approval_request: the card offers these ways to say yes. */
   choices?: ApprovalChoice[];
+  permission?: PermissionOffer;
   /** plan: the checklist so far. */
   plan?: Extract<MessagePart, { kind: "plan" }>;
   /** check: what the done check found. */
@@ -238,6 +267,8 @@ export interface TurnEvent {
 }
 
 export interface ChatMessage {
+  /** Context delivered with this message, kept out of the visible chat text. */
+  reminder?: string;
   role: "user" | "assistant";
   text: string;
   turn_id: string;
@@ -313,6 +344,8 @@ export interface Bootstrap {
   token: string;
   stateDir: string;
   appVersion: string;
+  shipKey?: string;
+  shipStartup?: boolean;
   /** The runtime exits if this process goes away (no orphans). */
   parentPid: number;
 }
@@ -347,6 +380,8 @@ export interface Settings {
   second_review: "off" | "auto" | "always";
   /** When a reply ends, Opscode checks for proof (failing commands, screens never looked at, APKs without .env) and shows a card if something is missing. */
   done_check: boolean;
+  /** Voice mode says back what it understood, and waits for yes, before starting a worker on more than a small change. */
+  voice_say_back: boolean;
   /** Permission mode a new chat starts in. */
   default_mode: PermissionMode;
   /** Voice input language (BCP-47, e.g. "en-IN"), or "auto" = detect the spoken language. */
@@ -357,7 +392,10 @@ export interface Settings {
   voice_only_me: boolean;
   /** How sure a voice must be to count as yours. */
   voice_strictness: "loose" | "normal" | "strict";
-  /** Kitten speech output language and voice. Auto follows the language of the reply. */
+  /** Voice Mode speaking engine and its Sarvam voice. Local read-aloud callers keep their own voice. */
+  tts_engine: "local" | "sarvam";
+  sarvam_voice: string;
+  /** Speech output language. Auto follows the reply; hinglish uses Hindi with English software terms. */
   tts_locale: string;
   tts_voice: string;
   tts_speed: number;
@@ -370,6 +408,10 @@ export interface Settings {
   voice_tts_voice: string;
   voice_tts_speed: number;
   voice_tts_pitch: number;
+  /** The Upgrade chat's engine, model and effort ("" engine = auto: Claude Code with Opus when installed, else the default engine). */
+  upgrade_engine: string;
+  upgrade_model: string;
+  upgrade_effort: string;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -383,6 +425,7 @@ export const DEFAULT_SETTINGS: Settings = {
   tool_output_tokens: 8_000,
   auto_continue: 2,
   done_check: true,
+  voice_say_back: true,
   second_review: "auto",
   web_research: true,
   default_mode: "auto",
@@ -390,7 +433,9 @@ export const DEFAULT_SETTINGS: Settings = {
   voice_background: false,
   voice_only_me: true,
   voice_strictness: "normal",
-  tts_locale: "auto",
+  tts_engine: "local",
+  sarvam_voice: "shubh_enhi_companion",
+  tts_locale: "en",
   tts_voice: "auto",
   tts_speed: 1,
   voice_brain_engine: "",
@@ -400,6 +445,9 @@ export const DEFAULT_SETTINGS: Settings = {
   voice_tts_voice: "",
   voice_tts_speed: 1,
   voice_tts_pitch: 0,
+  upgrade_engine: "",
+  upgrade_model: "",
+  upgrade_effort: "",
 };
 
 /**
@@ -424,6 +472,8 @@ export interface ChatUsage {
   input_tokens: number;
   output_tokens: number;
   cached_tokens: number;
+  /** Tokens written to the provider's cache so far (already inside input_tokens). Claude Code reports it; Codex does not. */
+  cache_write?: number;
   /** Tokens in the model's context after the last request, and the window size, when the engine says. */
   context_tokens?: number;
   context_window?: number;
@@ -452,8 +502,12 @@ export interface ChatMeta {
   auto?: { level: "max" | "balanced" | "saver"; codex_for_build?: boolean; last_tier?: "fast" | "base" | "frontier" | "opus" };
   /** The engine's own session/thread id, to resume its context. */
   engine_session?: string;
+  /** Set when a plan or fix turn passed its context budget: the next message on that engine starts a fresh session. */
+  fresh_next?: { engine: string; context: number };
   /** The version of the project brain this chat was last given (a changed rules file is sent once). */
   brain?: string;
+  /** Lessons already sent in this chat, also across runtime restarts. */
+  lessons_given?: string[];
   /** Each engine's own session in this chat, kept when the chat moves to another engine, so coming back resumes it. */
   engine_sessions?: Partial<Record<AgentEngineId, string>>;
   /** The account each engine runs on in this chat ("default" = the Mac's own sign-in), set on the first message and kept. */
@@ -472,6 +526,8 @@ export interface ChatMeta {
   voice?: { session: string };
   /** Set on a chat that holds a saved voice conversation (listed like any chat, with a voice icon; voice mode can continue in it). */
   voice_record?: { sessions: number };
+  /** Set on the Upgrade chat (one per day, in Opscode's own project): it opened with that day's report (docs/self-improve-plan.md, part 3). */
+  upgrade?: { day: string };
 }
 
 export type NoteState = "kept" | "draft";
@@ -568,6 +624,87 @@ export interface McpServerInfo {
   signing_in?: boolean;
   /** When the stored sign-in runs out (it is renewed by itself when the service allows). */
   expires_at?: string;
+  /** Who is signed in (an email or user name), when the service says. */
+  account?: string;
   /** The server said "sign in first" and there is no sign-in yet. */
   needs_signin?: boolean;
+}
+
+// ---- daily report "What Opscode missed today" (docs/self-improve-plan.md part 2; built in src/runtime/report.ts) ----
+
+/** One day's numbers. null = no data for it (voice errors and crashes come from the journal only). */
+export interface ReportDayMetrics {
+  date: string;
+  turns: { total: number; complete: number; failed: number; interrupted: number; step_limit: number };
+  repeats: number;
+  recall_complaints: number;
+  /** Finished turns whose proof check found something; unproven_red: with at least one red item. */
+  unproven: number;
+  unproven_red: number;
+  failing_commands: number;
+  command_loops: number;
+  commands_run: number;
+  workers_stopped: number;
+  voice_errors: number | null;
+  crashes: number | null;
+  avg_wait_ms: number | null;
+  /** 0-100 (formula in report.ts qualityScore); null on a day with no turns. */
+  score: number | null;
+}
+export type ReportProblemKind = "turn" | "proof" | "proof_review" | "command" | "repeat" | "recall" | "voice" | "worker" | "crash" | "upgrade";
+/** A real example of a problem: where it happened and the exact short line. chat_id links to the chat (absent when unknown). */
+export interface ReportExample { chat_id?: string; chat_title: string; project: string; at: string; line: string }
+export interface ReportProblemGroup {
+  id: string;
+  kind: ReportProblemKind;
+  title: string;
+  count: number;
+  /** In how many chats it happened. */
+  chats: number;
+  level: "high" | "medium" | "low";
+  files?: string[];
+  examples: ReportExample[];
+}
+export interface ReportAiItem { problem: string; cause: string; fix: string; group?: string }
+export interface ReportAiSummary { items: ReportAiItem[]; by?: string; error?: string }
+export interface DailyReport {
+  date: string;
+  generated_at: string;
+  today: ReportDayMetrics;
+  /** Averages over the previous 7 days that had turns (days = how many). */
+  prev7: { days: number; avg: Omit<ReportDayMetrics, "date"> };
+  /** Ranked by count, at most 10. */
+  groups: ReportProblemGroup[];
+  sources: { journal_days: number; used: Partial<Record<string, "journal" | "rebuilt" | "mixed" | "none">>; rechecked: number; undated: number; notes: string[] };
+  records?: {
+    tokens: Record<string, { fresh: number; cache_read: number; cache_write: number }>;
+    handoffs: { switches: number; questions: number; quoted: number; escalated: number; not_found: number };
+    approvals: { total: number; voice: number; median_seconds: number | null; repeated: { prefix: string; count: number }[] };
+    ignored_voice: { count: number; score: number | null; threshold: number | null; false_rejects: number };
+    timing: { first_ms: number | null; longest_gap_ms: number | null };
+    skills: { name: string; used: number; checked: number; passed: number }[];
+    /** Tokens by model and Auto level, biggest first; role and reason: what most of those tokens were for. */
+    models?: { model: string; level?: string; tokens: number; turns: number; role?: string; reason?: string }[];
+    search: { used: number; saved_tokens: number };
+  };
+  ai?: ReportAiSummary;
+}
+/** report.today { ai? } and report.day { date?: "YYYY-MM-DD", ai? } return this: the JSON and a short markdown version for a chat. */
+export interface ReportResult { report: DailyReport; markdown: string }
+
+// Learned lessons: lessons.list { workspace_id? }, lessons.delete { id }, lessons.reflect { workspace_id? }.
+export type LessonKind = "env" | "taste" | "avoid" | "permission" | "model";
+export interface Lesson {
+  id: string;
+  text: string;
+  kind: LessonKind;
+  workspaces: string[];
+  all: boolean;
+  example: { chat_id: string; at: string };
+  seen: number;
+  used: number;
+  helped: number;
+  hurt: number;
+  created: string;
+  last_used: string | null;
 }

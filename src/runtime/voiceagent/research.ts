@@ -69,7 +69,8 @@ export function researchTools(o: ResearchOpts): Tool[] {
     };
   };
 
-  const code = codeTools(scope).map((t) => wrap(t, { project: true, limit: t.def.name === "code_read" ? READ_CHARS : FIND_CHARS, hint: "Read-only. Each call counts toward your research limit for this brief: make it count." }));
+  // These answers are cut shorter after the tool, so a search never counts a line as already shown.
+  const code = codeTools(scope, { seen: false }).map((t) => wrap(t, { project: true, limit: t.def.name === "code_read" ? READ_CHARS : FIND_CHARS, hint: "Read-only. Each call counts toward your research limit for this brief: make it count." }));
   const web = o.web ? webTools(scope, o.web).map((t) => wrap(t, { project: false, limit: WEB_CHARS, hint: "Only for outside facts (an API, a library, a price). Counts toward your research limit." })) : [];
   return [...code, ...web];
 }

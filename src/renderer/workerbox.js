@@ -58,7 +58,7 @@ export function normalizeWorker(w) {
     id: w.id ?? w.chat_id, chatId: w.chat_id, title: w.title ?? "Work", engine: w.engine ?? "api", model: w.model ?? "", ...(w.project ? { project: w.project } : {}),
     state, startedAt: w.started_at ?? Date.now(), ...(w.ended_at ? { endedAt: w.ended_at } : {}),
     ...(w.current ? { current: w.current } : {}), files,
-    ...(w.ask ? { ask: { callId: w.ask.call_id, summary: w.ask.summary, ...(w.ask.detail ? { detail: w.ask.detail } : {}) } } : {}),
+    ...(w.ask ? { ask: { callId: w.ask.call_id, summary: w.ask.summary, ...(w.ask.permission ? { permission: w.ask.permission } : {}), ...(w.ask.detail ? { detail: w.ask.detail } : {}) } } : {}),
     ...(w.last ? { last: w.last } : {}), ...(w.result ? { result: w.result } : {}),
   };
 }
@@ -257,7 +257,9 @@ function paint(rec) {
     body.push(h("div", { class: "wb-ask", role: "alertdialog", "aria-label": "Needs your OK" },
       h("div", { class: "wb-ask-q" }, i.ask.summary || "This worker needs your OK."),
       i.ask.detail ? h("div", { class: "wb-ask-d" }, i.ask.detail) : null,
-      h("div", { class: "wb-ask-btns" }, ok, no)));
+      i.ask.permission ? h("div", { class: "wb-ask-d" }, i.ask.permission.label + (i.ask.permission.suggested ? "?" : "")) : null,
+      h("div", { class: "wb-ask-btns" }, ok, no, i.ask.permission && rec.handlers.always
+        ? h("button", { class: "wb-btn", type: "button", disabled: answered, onclick: () => { rec.answered = i.ask.callId; paint(rec); rec.handlers.always(i); } }, "Always for this project") : null)));
   }
   // Replace body only when its shape changed enough to matter: simple and flicker-free enough at this size.
   rec.body.replaceChildren(...body);

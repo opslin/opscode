@@ -1,7 +1,7 @@
 // What the notch shows, worked out from the runtime's own events (turn.event, chat.changed). Pure: no Electron, no
 // timers, so scripts/test-phase56.mjs drives it directly. Main feeds it events and sends snapshot() to the notch page.
 
-import type { ChatMeta, TurnEvent, Workspace } from "../shared/protocol";
+import type { ChatMeta, PermissionOffer, TurnEvent, Workspace } from "../shared/protocol";
 
 export type NotchStatus = "working" | "needs" | "done" | "failed" | "idle";
 export type NotchPose = "sleeping" | "working" | "needs" | "done" | "error";
@@ -15,6 +15,7 @@ export interface NotchApproval {
   detail?: string;
   choices?: { id: string; label: string; hint?: string }[];
   branch?: boolean;
+  permission?: PermissionOffer;
   at: number;
 }
 
@@ -74,6 +75,16 @@ export class NotchModel {
   private tails = new Map<string, string>();
   private pulse: NotchPulse | null = null;
   private seq = 0;
+  private sarvamProblem: NotchSession | null = null;
+
+  sarvam(code: string, enabled = true, now = Date.now()): void {
+    if (!enabled || code === "connected" || code === "none") { this.sarvamProblem = null; return; }
+    if (code !== "no_credits" && code !== "bad_key") return;
+    const line = code === "no_credits" ? "Sarvam credits are finished" : "Your Sarvam key stopped working";
+    if (this.sarvamProblem?.line === line) return;
+    this.sarvamProblem = { chat_id: "sarvam-voice", workspace_id: "", title: line, project: "Voice", engine: "sarvam", status: "needs", line, approvals: [], unseen: false, updated: now };
+    this.bump("needs", "sarvam-voice");
+  }
   /** The chat on screen in a focused main window, or null. */
   private viewing: string | null = null;
 
@@ -177,6 +188,7 @@ export class NotchModel {
           turn_id: ev.turn_id, call_id: ev.call_id, tool: ev.tool ?? "tool", summary: oneLine(ev.summary ?? ""),
           ...(ev.detail ? { detail: ev.detail.slice(0, 1200) } : {}),
           ...(ev.choices?.length ? { choices: ev.choices.slice(0, 4) } : {}),
+          ...(ev.permission ? { permission: ev.permission } : {}),
           ...(ev.branch ? { branch: true } : {}),
           at: now,
         });
@@ -220,6 +232,7 @@ export class NotchModel {
   snapshot(): NotchFeed {
     const rank: Record<NotchStatus, number> = { needs: 0, working: 1, failed: 2, done: 3, idle: 4 };
     const all = [...this.sessions.values()].filter((s) => this.chats.has(s.chat_id) || s.status !== "idle");
+    if (this.sarvamProblem) all.push(this.sarvamProblem);
     all.sort((a, b) => rank[a.status] - rank[b.status] || b.updated - a.updated);
     const counts = {
       working: all.filter((s) => s.status === "working").length,

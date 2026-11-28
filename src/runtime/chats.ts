@@ -88,6 +88,15 @@ export class ChatStore {
     return { ...c };
   }
 
+  /** Marks a chat as the day's Upgrade chat (listed like any chat, with its own icon). */
+  setUpgrade(id: string, upgrade: { day: string }): ChatMeta | undefined {
+    const c = this.get(id);
+    if (!c) return undefined;
+    c.upgrade = { day: upgrade.day };
+    this.saveMeta();
+    return { ...c };
+  }
+
   /** How many messages a chat keeps: a saved voice conversation keeps far more (every spoken line counts). */
   historyMax(id: string): number { return this.get(id)?.voice_record ? LIMITS.VOICE_RECORD_MAX_MESSAGES : LIMITS.TURN_HISTORY_MAX_MESSAGES; }
 
@@ -161,10 +170,11 @@ export class ChatStore {
   }
 
   /** The engine's session is let go (the chat, its messages and its record stay): the next message starts a fresh session. */
-  forgetSession(id: string): ChatMeta | undefined {
+  forgetSession(id: string, allEngines = false): ChatMeta | undefined {
     const c = this.get(id);
     if (!c) return undefined;
-    if (isAgentEngine(c.engine) && c.engine_sessions?.[c.engine]) {
+    if (allEngines) delete c.engine_sessions;
+    else if (isAgentEngine(c.engine) && c.engine_sessions?.[c.engine]) {
       const s = { ...c.engine_sessions };
       delete s[c.engine];
       if (Object.keys(s).length) c.engine_sessions = s; else delete c.engine_sessions;
@@ -248,6 +258,22 @@ export class ChatStore {
     if (patch.connectors) c.connectors = patch.connectors;
     this.saveMeta();
     return { ...c };
+  }
+
+  /** A turn passed its context budget: the next message on that engine starts a fresh session (undefined: done). */
+  setFreshNext(id: string, fresh: ChatMeta["fresh_next"]): void {
+    const c = this.get(id);
+    if (!c || (!fresh && !c.fresh_next)) return;
+    if (fresh) c.fresh_next = fresh; else delete c.fresh_next;
+    this.saveMeta();
+  }
+
+  /** Persist delivery separately from the visible transcript and the engine session. */
+  setLessonsGiven(id: string, ids: string[]): void {
+    const c = this.get(id);
+    if (!c) return;
+    c.lessons_given = [...ids];
+    this.saveMeta();
   }
 
   /** Bumps recency; names an unnamed chat after its first message. */

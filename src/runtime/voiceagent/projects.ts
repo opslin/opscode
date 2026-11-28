@@ -85,14 +85,20 @@ export interface ProjectRef { id: string; name: string; path: string }
 export interface Match { id: string; name: string; path: string; score: number; why: string }
 
 /** Projects matching spoken words, best first (score 0..1). Looks at the name, the folder, the package name and the README start. */
-export function findProjects(list: ProjectRef[], query: string, facts: (p: ProjectRef) => ProjectFacts = (p) => describeProject(p.path, p.name)): Match[] {
+export function findProjects<T extends ProjectRef>(list: T[], query: string, facts: (p: T) => ProjectFacts = (p) => describeProject(p.path, p.name)): Match[] {
   const q = query.trim();
   if (!q) return [];
   const qWords = words(q).filter((w) => w.length > 1 && !["app", "the", "project", "folder", "my", "one", "in", "of"].includes(w));
   const out: Match[] = [];
   for (const p of list) {
     const f = facts(p);
-    const byName = Math.max(similar(q, p.name), similar(q, basename(p.path)), qWords.length ? Math.max(...qWords.map((w) => similar(w, p.name))) * 0.92 : 0);
+    const nameWords = words(p.name);
+    // A spoken name can keep its consonants while changing vowels, e.g. "Dilkar" for "Dealker".
+    const bySound = qWords.some((w) => {
+      const consonants = w.replace(/[aeiou]/g, "");
+      return consonants.length >= 4 && nameWords.some((part) => part.replace(/[aeiou]/g, "") === consonants);
+    }) ? 0.78 : 0;
+    const byName = Math.max(bySound, similar(q, p.name), similar(q, basename(p.path)), qWords.length ? Math.max(...qWords.map((w) => similar(w, p.name))) * 0.92 : 0);
     const text = `${f.what} ${f.kind.join(" ")} ${f.top.join(" ")}`.toLowerCase();
     const hits = qWords.filter((w) => w.length > 2 && text.includes(w)).length;
     const byText = qWords.length ? (hits / qWords.length) * 0.7 : 0;

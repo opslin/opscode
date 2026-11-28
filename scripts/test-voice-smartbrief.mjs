@@ -28,7 +28,7 @@ const { ChatStore } = await import(join(out, "chats.mjs"));
 const { voicePrompt } = await import(join(out, "prompt.mjs"));
 const { blockerIn, verdictOf, VERIFY_ROUNDS } = await import(join(out, "verify.mjs"));
 const { researchTools, ResearchBudget, RESEARCH_CAP } = await import(join(out, "research.mjs"));
-const { projectHistory, goalOf } = await import(join(out, "hist.mjs"));
+const { projectHistory, savedChatHistory, goalOf } = await import(join(out, "hist.mjs"));
 const { LedgerStore } = await import(join(out, "ledger.mjs"));
 
 // ---- 1. the prompt ----------------------------------------------------------------------------------------------------------
@@ -137,12 +137,38 @@ const voice = { status: async () => ({ helper: true, available: true, mic: "ok",
 let checkCalls = 0;
 let checkResult = () => [];
 const checked = [];
-const svc = new VoiceAgentService({ broadcast: (m) => sent.push(m), log: () => {}, voice, tts, turns, chats, workspace: (id) => (id === wsx.id ? wsx : undefined), rootOf: () => proj, workspaces: () => [wsx], settings: () => settings, mcpUrl: () => "http://x", defaultEngine: () => ({ engine: "claude-code" }), engineProblem: () => undefined, web: () => webHost, notes: () => [], saveSummary: (wid, title, body) => saved.push({ wid, title, body }), doneCheck: async (input) => { checkCalls++; checked.push(input); return checkResult(checkCalls); } });
+const stale = { id: "w2", name: "Old test workspace", path: join(out, "missing") };
+const dealker = { id: "w3", name: "dealker X shotlin", path: join(out, "dealker X shotlin") };
+const workspaces = [stale, wsx, dealker];
+const computer = {
+  ready: async () => true,
+  tools: () => [{
+    def: { name: "computer_screenshot", schema: {} },
+    gate: async () => ({ rule: "auto", app: "com.google.Chrome" }),
+    run: async (_i, ctx) => {
+      if (ctx.approvedApp !== "com.google.Chrome") throw new Error("The capture requires the approved app.");
+      return { output: "Chrome capture", image: { media_type: "image/jpeg", data: "c2hvdA==" }, is_error: false };
+    },
+  }],
+};
+const svc = new VoiceAgentService({ broadcast: (m) => sent.push(m), log: () => {}, voice, tts, turns, chats, computer, workspace: (id) => workspaces.find((w) => w.id === id), rootOf: (w) => { if (w === stale) throw new Error("the project folder no longer exists"); return proj; }, workspaces: () => workspaces, settings: () => settings, mcpUrl: () => "http://x", defaultEngine: () => ({ engine: "claude-code" }), engineProblem: () => undefined, web: () => webHost, notes: () => [], saveSummary: (wid, title, body) => saved.push({ wid, title, body }), doneCheck: async (input) => { checkCalls++; checked.push(input); return checkResult(checkCalls); } });
 const saved = [];
 await svc.start({ workspace_id: wsx.id, brain: { engine: "claude-code" } });
 const s = svc.s;
 const tool = (n) => s.tools.find((x) => x.def.name === n);
 const run = async (n, i) => tool(n).run(i, { root: proj, signal: new AbortController().signal, saveNote() {}, readSkill: () => undefined });
+const projects = await run("projects_list", {});
+t.check("a stale workspace does not hide registered projects", !projects.is_error && /Old test workspace.*no longer exists/.test(projects.output) && /Shop/.test(projects.output));
+t.check("a stale workspace does not break fuzzy project lookup", /project "Shop"/.test((await run("project_find", { query: "Sho" })).output));
+t.check("a stale workspace does not break named history", /Project "Shop"/.test((await run("project_history", { project: "Shopp" })).output));
+t.check("Dilkar resolves to the registered Dealker workspace", /Project "dealker X shotlin"/.test((await run("project_history", { project: "Dilkar" })).output));
+const oldVoice = chats.create(stale.id, "auto");
+chats.rename(oldVoice.id, "Inspect Chrome profile");
+chats.markVoiceRecord(oldVoice.id);
+const prior = await run("project_history", { project: stale.id, chats: true, query: "Chrome" });
+t.check("saved voice chats remain searchable when the checkout is gone", !prior.is_error && /Inspect Chrome profile/.test(prior.output));
+const capture = await run("computer_screenshot", {}).catch((e) => ({ output: e.message }));
+t.check("the approved app is forwarded and the voice agent gets the actual image", capture.image?.data === "c2hvdA==", capture.output);
 t.check("the agent has the research tools, project_history and project_summary_save", ["code_find", "code_outline", "code_read", "web_search", "web_read", "project_history", "project_summary_save", "peek"].every((n) => tool(n)));
 const BRIEF = "Goal: Add the exchange toggle to the vendor add-product form.\nWhere: vendor-app/lib/screens/add_product_screen.dart (verified)\nDone when: toggle visible before submit and on the list; you ran it and saw it.\nReport: five lines.";
 const started = await run("work_start", { brief: BRIEF, title: "Exchange toggle" });
@@ -204,7 +230,33 @@ const capped = await run("peek", {});
 t.check("peek and the code tools share one budget in the live agent", /Research limit reached/.test(capped.output));
 await run("work_tell", { worker: "w1", message: "One more thing." });
 t.check("a brief going out starts a fresh budget", s.budget.left() === RESEARCH_CAP);
+// Opscode paused the worker at its context limit: that is not "finished"
+mark = submitted.length;
+const b4 = toWorker().length;
+const checksBefore = checked.length;
+await finish(w1, "Half way.\n\n_(Opscode paused here to keep this chat cheap: it grew to 130k tokens (limit 120k). Not done yet: Run npm test. The next message goes on in a fresh session. Send \"continue\" if nothing starts by itself.)_");
+t.check("a worker paused at its context limit is carried on, not checked and not reported as finished", toWorker().length === b4 + 1 && /carry on with the same task/.test(toWorker().at(-1).text) && news().length === 0 && checked.length === checksBefore, `${toWorker().length - b4} ${news()[0]?.slice(0, 120)}`);
 svc.end?.(s, "test");
+
+const upgrade = chats.create(wsx.id, "auto");
+chats.setUpgrade(upgrade.id, { day: "2026-11-26" });
+chats.rename(upgrade.id, "Upgrade · 2026-11-26");
+const link = await svc.start({ workspace_id: wsx.id, chat_id: upgrade.id, brain: { engine: "claude-code" } });
+const firstUpgradeMessage = "Check my last voice session, then plan the fix";
+const upgradeOffset = submitted.length;
+svc.say(link.session, firstUpgradeMessage);
+await sleep(30);
+t.check("voice from an Upgrade chat sends the person's exact request to that Upgrade chat", submitted.slice(upgradeOffset).some((x) => x.chat === upgrade.id && x.text === firstUpgradeMessage));
+const upgradedWorker = svc.s.workers.find((w) => w.chatId === upgrade.id);
+if (upgradedWorker) {
+  const sentBefore = submitted.length;
+  await finish(upgradedWorker, "Here is the proposed fix. Please approve the plan.");
+  t.check("voice does not auto-continue or verify an Upgrade plan", submitted.slice(sentBefore).every((x) => x.chat !== upgrade.id));
+  svc.say(link.session, "Yes, go ahead with that plan");
+  await sleep(30);
+  t.check("the person's follow-up goes to the same Upgrade chat", submitted.some((x) => x.chat === upgrade.id && x.text === "Yes, go ahead with that plan"));
+}
+svc.stop(link.session);
 
 // ---- 6. the real dealker chats on this Mac (read-only: a copy is read) -------------------------------------------------------------
 const real = join(homedir(), "Library/Application Support/Opscode/runtime");
@@ -218,7 +270,11 @@ if (existsSync(join(real, "chats.json")) && existsSync(join(real, "ledger"))) {
   const dealker = rc.list().filter((c) => /exchange/i.test(c.title) && c.engine === "codex");
   if (dealker.length >= 2) {
     const wid = dealker[0].workspace_id;
-    const txt = projectHistory({ chats: (w) => rc.list(w), transcript: (id) => rc.transcript(id), ledger: (id) => led.get(id), notes: () => [] }, { workspaceId: wid, name: "dealker X shotlin", root: "/", count: 8 });
+    if (rc.list(wid).some((c) => c.voice_record && c.title === "I need price summary")) {
+      const prior = savedChatHistory({ chats: (w) => rc.list(w), transcript: (id) => rc.transcript(id) }, { workspaceId: wid, name: "dealker X shotlin", count: 5, query: "Who's using Chrome?" });
+      t.check("REAL dealker: saved chat search finds the Chrome profile-picker incident", /"I need price summary" · voice chat/.test(prior) && prior.includes("Who's using Chrome?"));
+    }
+    const txt = projectHistory({ chats: (w) => rc.list(w).filter((c) => c.title === "Category exchange toggle"), transcript: (id) => rc.transcript(id), ledger: (id) => led.get(id), notes: () => [] }, { workspaceId: wid, name: "dealker X shotlin", root: "/", count: 8 });
     t.check("REAL dealker: project_history finds both 'Category exchange toggle' chats with their Goal line", (txt.match(/Category exchange toggle/g) ?? []).length >= 2 && /Goal: Add an exchange on\/off setting/.test(txt), txt.slice(0, 200));
     t.check("REAL dealker: it shows the end of the final report and no summary saved yet", /Report \(its end\):/.test(txt) && /No project or database summary is saved/.test(txt), txt.slice(-400));
     const lastChat = dealker.sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0];

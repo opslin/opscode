@@ -1,8 +1,8 @@
 // App entry: single-instance lock, scheme registration, runtime supervisor,
 // window + IPC wiring, and orderly shutdown of the runtime on quit.
 
-import { app, BrowserWindow, ipcMain, Menu, MenuItem } from "electron";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { app, BrowserWindow, ipcMain, Menu, MenuItem, dialog } from "electron";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -12,6 +12,9 @@ import { lockDownPermissions } from "./permissions";
 import { createMainWindow, focusWindow } from "./window";
 import { registerIpc } from "./ipc";
 import { RuntimeSupervisor } from "./runtime";
+import { dailyLog } from "./logfile";
+import { initJournal, jot } from "../runtime/journal";
+import { ShipManager } from "./ship";
 import { MainRpcClient } from "./rpcClient";
 import { BrowserHost } from "./browserHost";
 import { rendererBridge } from "./rendererBridge";
@@ -27,6 +30,7 @@ registerSchemePrivileges();
 // after any cleanup we could do in-process. Fallback: make our own and sweep
 // leftovers from earlier runs (our prefix only).
 const SMOKE = !!process.env.OPSCODE_SMOKE;
+const SELFCHANGE_LAUNCH = SMOKE && !!process.env.OPSCODE_SMOKE_PROFILE && process.env.OPSCODE_SELFCHANGE_LAUNCH === "1";
 const SMOKE_PREFIX = "opscode-smoke-profile-";
 let smokeUserData: string | undefined;
 // The real-model browser test (scripts/realtest-browser.mjs) also runs on a throwaway profile.
@@ -65,25 +69,26 @@ let shuttingDown = false;
 /** Set once the person really quits (⌘Q, the menu): then the window closes instead of hiding. */
 let quitting = false;
 let notch: Notch | null = null;
+let ship: ShipManager | undefined;
 
-// The app's own log file (a packaged Windows app has no console): <app data>/logs/opscode.log, 2 MB, one older copy kept.
-let logFile: string | null = null;
+// The app's own log file (a packaged Windows app has no console): <app data>/logs/opscode.log is today's; earlier days are
+// opscode-YYYY-MM-DD.log, kept 14 days (logfile.ts).
+let dayLog: ((line: string) => void) | null = null;
 const fileLog = (line: string): void => {
   if (SMOKE) return;
   try {
-    if (!logFile) {
-      const dir = join(app.getPath("userData"), "logs");
-      mkdirSync(dir, { recursive: true });
-      logFile = join(dir, "opscode.log");
-      try { if (statSync(logFile).size > 2_000_000) renameSync(logFile, `${logFile}.1`); } catch { /* new file */ }
-      appendFileSync(logFile, `\n---- ${new Date().toISOString()} Opscode ${app.getVersion()} ${process.platform} ${process.arch} Electron ${process.versions.electron} ----\n`);
-    }
-    appendFileSync(logFile, `${new Date().toISOString().slice(11, 23)} ${line}\n`);
+    dayLog ??= dailyLog(join(app.getPath("userData"), "logs"), () => `Opscode ${app.getVersion()} ${process.platform} ${process.arch} Electron ${process.versions.electron}`);
+    dayLog(line);
   } catch { /* logging must never break the app */ }
 };
 const log = (line: string): void => { console.log(line); fileLog(line); };
-process.on("uncaughtException", (e) => fileLog(`uncaught: ${e instanceof Error ? e.stack : String(e)}`));
-process.on("unhandledRejection", (e) => fileLog(`unhandled rejection: ${e instanceof Error ? e.stack : String(e)}`));
+const logException = (line: string): void => {
+  ship?.fatal(line);
+  if (SELFCHANGE_LAUNCH) console.error(`OPSCODE_SELFCHANGE: error ${line}`);
+  fileLog(line);
+};
+process.on("uncaughtException", (e) => { logException(`uncaught: ${e instanceof Error ? e.stack : String(e)}`); jot({ kind: "crash", where: "window", message: `main process: ${e instanceof Error ? e.message : String(e)}`, ...(e instanceof Error && e.stack ? { stack: e.stack } : {}) }); });
+process.on("unhandledRejection", (e) => logException(`unhandled rejection: ${e instanceof Error ? e.stack : String(e)}`));
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
@@ -106,6 +111,10 @@ async function runSmoke(win: BrowserWindow, sup: RuntimeSupervisor): Promise<voi
     console.log(`OPSCODE_SMOKE: [renderer level=${level}] ${message} (${sourceId}:${line})`);
   });
 
+  win.webContents.on("render-process-gone", (_event, details) => {
+    if (SELFCHANGE_LAUNCH) console.error(`OPSCODE_SELFCHANGE: error renderer exited (${details.reason})`);
+  });
+
   try {
     await new Promise<void>((resolve, reject) => {
       win.webContents.once("did-finish-load", () => resolve());
@@ -120,7 +129,7 @@ async function runSmoke(win: BrowserWindow, sup: RuntimeSupervisor): Promise<voi
     client.close();
     console.log(`OPSCODE_SMOKE: main RPC ok (runtime ${hello.version}, rev ${hello.protocol_revision}, pong=${pong.pong})`);
     // The runtime must not be a second visible app: on macOS it runs from the bundle's background-only Helper (no Dock icon).
-    if (process.platform === "darwin" && sup.pid) {
+    if (!SELFCHANGE_LAUNCH && process.platform === "darwin" && sup.pid) {
       // The runtime renames itself in `ps`, so ask which program file it is running.
       const cmd = execFileSync("lsof", ["-a", "-p", String(sup.pid), "-d", "txt", "-Fn"], { encoding: "utf8" }).split("\n").find((l) => l.startsWith("n")) ?? "";
       if (!/Helper/.test(cmd)) throw new Error(`the runtime runs from the app's own program (it would get a Dock icon): ${cmd.trim().slice(0, 120)}`);
@@ -139,6 +148,15 @@ async function runSmoke(win: BrowserWindow, sup: RuntimeSupervisor): Promise<voi
       throw new Error(`renderer RPC state is "${state}"; diagnostics ${diag}`);
     }
     console.log("OPSCODE_SMOKE: renderer RPC ready (origin + subprotocol auth ok)");
+
+    if (SELFCHANGE_LAUNCH) {
+      // Let startup effects report errors before the isolated instance exits.
+      await pause(500);
+      console.log("OPSCODE_SELFCHANGE: ready");
+      clearTimeout(watchdog);
+      await finish(0, "Upgrade launch complete");
+      return;
+    }
 
     if (process.env.OPSCODE_SMOKE_FOCUS === "voice-settings") {
       const result = await win.webContents.executeJavaScript(`(async () => {
@@ -233,6 +251,142 @@ async function runSmoke(win: BrowserWindow, sup: RuntimeSupervisor): Promise<voi
       const img = await win.webContents.capturePage();
       writeFileSync(join(shotDir, `${name}.png`), img.toPNG());
     };
+
+    async function sarvamSteps(): Promise<void> {
+      const key = 'smoke-sarvam-private-key-7391';
+      const fixture = process.env.OPSCODE_SARVAM_URL;
+      if (!fixture) throw new Error('Sarvam smoke requires the fake server from scripts/smoke.mjs (OPSCODE_SARVAM_URL missing)');
+      const responseCode = async (code: number): Promise<void> => {
+        const r = await fetch(`${fixture}/_smoke/status`, { method: 'POST', body: JSON.stringify({ code }) });
+        if (!r.ok) throw new Error(`Sarvam fake-server switch failed: ${r.status}`);
+      };
+      const privateDom = async (): Promise<void> => {
+        const leaked = await ev<boolean>(`(() => {
+          const key = ${JSON.stringify(key)};
+          return document.documentElement.outerHTML.includes(key) || [...document.querySelectorAll('input,textarea')].some(el => el.value.includes(key));
+        })()`);
+        if (leaked) throw new Error('Sarvam credential leaked into DOM markup or an input value; only the last four characters may be displayed');
+      };
+      const capture = async (theme: string, name: string): Promise<void> => {
+        if (!shotDir) throw new Error('Sarvam screenshots require OPSCODE_SHOT_DIR (scripts/smoke.mjs sets a default)');
+        await until(`document.documentElement.dataset.theme === ${JSON.stringify(theme)}`, `apply ${theme} theme before the screenshot`);
+        await privateDom();
+        await ev(`(() => {
+          for (const el of document.querySelectorAll('.settings, .vtone, .composer-wrap, .pane-header')) {
+            if (el.checkVisibility() && /null|undefined/i.test(el.innerText)) throw new Error('Visible null/undefined in ' + el.className + ': ' + el.innerText);
+          }
+          for (const card of document.querySelectorAll('.vtone-voice')) {
+            if (card.scrollHeight > card.clientHeight) throw new Error('Clipped Kitten voice card: ' + card.innerText + ' (' + card.scrollHeight + ' > ' + card.clientHeight + ')');
+          }
+          if (document.querySelector('.toast')) throw new Error('Unexpected toast during Sarvam screenshot: ' + document.querySelector('.toast').innerText);
+        })()`);
+        await shot(`${theme}-${name}`);
+        if (!existsSync(join(shotDir, `${theme}-${name}.png`))) throw new Error(`Missing Sarvam screenshot: ${theme}-${name}.png`);
+      };
+      const settings = () => ev(`import('./store.js').then(m => m.nav.openSettings('voice'))`);
+      const closeSettings = () => ev(`import('./store.js').then(m => m.nav.closeSettings())`);
+      const vc = '.chat:not([hidden])';
+      const button = (selector: string, text: string) => ev(`[...document.querySelectorAll(${JSON.stringify(selector)})].find(el => el.textContent.trim() === ${JSON.stringify(text)})?.click()`);
+      const closePanel = async (): Promise<void> => {
+        await ev(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+        await until(`!document.querySelector('.vtone')`, 'close the Agent voice panel with Escape');
+      };
+      // The deliberate runtime kill above interrupts the renderer's startup RPCs.
+      // Let its transient connection-closed toast expire before testing Sarvam;
+      // capture() rejects any new toast instead of hiding a Sarvam failure.
+      await until(`!document.querySelector('.toast')`, 'clear crash-recovery toasts before the Sarvam steps');
+      await c.call('settings.set', { patch: { tts_engine: 'local', voice_brain_engine: 'claude-code', voice_brain_model: 'sonnet', voice_only_me: false } });
+      for (const theme of ['light', 'dark']) {
+        await responseCode(200);
+        await c.call('settings.set', { patch: { theme, tts_engine: 'local' } });
+        await c.call('sarvam.clearKey', {});
+        await c.call('sarvam.setKey', { key });
+        await settings();
+        await until(`document.querySelector('.sv-key')?.value === '•••• 7391' && document.querySelector('.sv-status')?.textContent.includes('Not tested')`, 'show only the saved key hint and Not tested');
+        await until(`document.querySelector('.settings [data-engine=sarvam]')?.disabled`, 'disable Sarvam before a successful connection test');
+        await ev(`document.querySelector('.sv-key-card').scrollIntoView({ block: 'center' })`);
+        await capture(theme, 'settings-voice-untested');
+        // Exercise the real paste handler: the complete credential never becomes the field's value.
+        await ev(`(() => { const input = document.querySelector('.sv-key'); const data = new DataTransfer(); data.setData('text', ${JSON.stringify(key)}); input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true })); })()`);
+        await privateDom();
+        await button('.sv-key-card button', 'Test and connect');
+        await until(`document.querySelector('.sv-status')?.dataset.status === 'connected'`, 'connect Sarvam through the real key card and fake REST endpoint');
+        await ev(`(() => { const input = document.querySelector('.sv-key'); const data = new DataTransfer(); data.setData('text', ${JSON.stringify(key)}); input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true })); })()`);
+        await until(`document.querySelector('.sv-status')?.dataset.status === 'untested' && document.querySelector('.settings [data-engine=sarvam]')?.disabled`, 'drop a previously connected key back to Not tested when edited');
+        await privateDom();
+        await button('.sv-key-card button', 'Test and connect');
+        await until(`document.querySelector('.sv-status')?.dataset.status === 'connected'`, 'reconnect the edited key');
+        await ev(`document.querySelector('.settings [data-engine=sarvam]').click()`);
+        await until(`document.querySelector('select[aria-label="Speaking voice"] option[value="shubh_enhi_companion"]') && document.querySelector('.settings [data-engine=sarvam]')?.getAttribute('aria-checked') === 'true'`, 'show the active Sarvam catalog in Settings');
+        await capture(theme, 'settings-voice-connected');
+        await closeSettings();
+        await ev(`document.querySelector('.sb-new').click()`);
+        await until(`!!document.querySelector('${vc} .vox-launch') && !document.querySelector('${vc} .vox-launch').hidden`, 'offer Voice Mode for the Sarvam chat');
+        await ev(`document.querySelector('${vc} .vox-launch').click()`);
+        await until(`document.querySelector('${vc}')?.dataset.voice === 'on' && !document.querySelector('${vc} .vox')?.hidden`, 'open real Voice Mode with Sarvam', 15000);
+        await ev(`document.querySelector('${vc} .cmp-voice-tts').click()`);
+        await until(`document.querySelector('.vtone-sub')?.textContent === 'Bulbul V4 Flash · Sarvam' && document.querySelectorAll('.sv-voice-group').length === 4`, 'open the real Sarvam Agent voice panel with four language groups');
+        await ev(`(() => { const input = document.querySelector('.sv-search'); input.value = 'Shubh companion'; input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+        await until(`document.querySelector('.sv-voice-group summary')?.textContent.includes('English + Hindi') && !!document.querySelector('.sv-voice-select')`, 'search Shubh companion with all four language group headings visible');
+        await capture(theme, 'agent-voice-panel-sarvam');
+        await ev(`document.querySelector('.sv-search').focus(); document.querySelector('.sv-search').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))`);
+        await until(`document.activeElement?.classList.contains('sv-voice-select')`, 'move from search to a voice using ArrowDown');
+        await ev(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))`);
+        const selected = await ev<string>(`document.activeElement.dataset.voice`);
+        await until(`document.querySelector('.sv-voice-select[aria-checked=true]')?.dataset.voice === ${JSON.stringify(selected)}`, 'select the Sarvam voice');
+        // Flush the debounced preference before changing engines.
+        await pause(400);
+        const saved = await c.call<{ settings: { sarvam_voice: string } }>('settings.get', {});
+        if (saved.settings.sarvam_voice !== selected) throw new Error('Agent voice selection did not save sarvam_voice');
+        if (theme === 'light') {
+          let heardSample = false;
+          c.on<{ ev: string; pcm?: string; rate?: number }>('tts.event', v => { if (v.ev === 'audio' && v.pcm && v.rate === 24000) heardSample = true; });
+          await until(`document.querySelector('${vc} .vox')?.dataset.state === 'listening'`, 'wait for Voice Mode before previewing');
+          await ev(`document.querySelector('.sv-play').click()`);
+          for (const end = Date.now() + 5000; !heardSample && Date.now() < end;) await pause(50);
+          if (!heardSample) throw new Error('Sarvam sample did not emit the fake server PCM tone at 24 kHz');
+          const fixtureState = await (await fetch(`${fixture}/_smoke/status`)).json() as { requests: { path: string; speaker: string; codec: string }[] };
+          if (!fixtureState.requests.some(r => r.path.endsWith('/stream') && r.speaker === selected && r.codec === 'linear16')) throw new Error('Sarvam row sample did not request the selected persona from the real stream endpoint');
+        }
+        await ev(`document.querySelector('.vtone [data-engine=local]').click()`);
+        await until(`document.querySelector('.vtone-sub')?.textContent === 'Kitten TTS 2 Mini · local' && !!document.querySelector('.vtone-voice')`, 'switch to the remembered local catalog');
+        await capture(theme, 'agent-voice-panel-local');
+        await ev(`document.querySelector('.vtone [data-engine=sarvam]').click()`);
+        await until(`document.querySelector('.vtone-sub')?.textContent === 'Bulbul V4 Flash · Sarvam'`, 'switch back to Sarvam');
+        await closePanel();
+        await responseCode(402);
+        await c.call('tts.speak', { engine: 'sarvam', text: `Credits smoke sentence in ${theme} theme.` });
+        await until(`document.querySelector('${vc} .sv-composer-problem')?.textContent.includes('Sarvam credits are finished') && !document.querySelector('${vc} .sv-composer-problem').hidden`, 'show the composer credits signal after a real stream 402');
+        const active = await c.call<{ settings: { tts_engine: string } }>('settings.get', {});
+        if (active.settings.tts_engine !== 'sarvam') throw new Error('A credit failure silently switched away from Sarvam');
+        await capture(theme, 'composer-credits-box');
+        await settings();
+        await until(`document.querySelector('.sv-key-card .sv-signal')?.textContent.includes('No credits left')`, 'show No credits left in the Settings signal box');
+        await ev(`document.querySelector('.sv-key-card').scrollIntoView({ block: 'center' })`);
+        await capture(theme, 'settings-voice-no-credits');
+        await closeSettings();
+        await responseCode(200);
+        await button(`${vc} .sv-composer-problem button`, 'Test again');
+        await until(`document.querySelector('${vc} .sv-composer-problem')?.hidden`, 'clear the composer problem after a successful retest');
+        await ev(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+        await until(`document.querySelector('${vc}')?.dataset.voice !== 'on'`, 'end Voice Mode after the Sarvam screenshots');
+      }
+      await responseCode(401);
+      await c.call('sarvam.test', {});
+      await until(`document.querySelector('${vc} .sv-composer-problem')?.textContent.includes('Your Sarvam key stopped working')`, 'show the bad-key signal without switching engines');
+      await button(`${vc} .sv-composer-problem button`, 'Use local voice');
+      await until(`document.querySelector('${vc} .sv-composer-problem')?.hidden`, 'clear the problem after explicitly choosing local voice');
+      const localChoice = await c.call<{ settings: { tts_engine: string } }>('settings.get', {});
+      if (localChoice.settings.tts_engine !== 'local') throw new Error('Use local voice did not save the local engine');
+      await c.call('settings.set', { patch: { tts_engine: 'local', theme: 'system' } });
+      await c.call('sarvam.clearKey', {});
+      console.log('OPSCODE_SMOKE: Sarvam PASS: real Settings, real Voice Mode panel and composer, both themes, masked DOM, real REST test and 402 stream, no automatic fallback, retest recovery');
+    }
+    if (process.env.OPSCODE_SMOKE_FOCUS === 'sarvam') {
+      await sarvamSteps();
+      await c.call('workspace.remove', { workspace_id: workspace.id }); c.close(); rmSync(project, { recursive: true, force: true });
+      clearTimeout(watchdog); await finish(0, 'PASS Sarvam screenshots'); return;
+    }
 
     // The workspace.changed push makes the new project active; its sidebar row appears.
     await until("!!document.querySelector('.sidebar-item[aria-current=true] .sidebar-label') && document.title.includes('Opscode')", "show the project in the sidebar");
@@ -380,13 +534,16 @@ async function runSmoke(win: BrowserWindow, sup: RuntimeSupervisor): Promise<voi
     const pagePort = (page.address() as { port: number }).port;
     try {
       // OPSCODE_SMOKE_FOCUS=voice: only the voice-mode steps (the part being changed), then stop.
-      if (process.env.OPSCODE_SMOKE_FOCUS === "voice") {
+      // OPSCODE_SMOKE_FOCUS=voice-type: only the text box of voice mode.
+      if (process.env.OPSCODE_SMOKE_FOCUS === "voice" || process.env.OPSCODE_SMOKE_FOCUS === "voice-type") {
         // The voice is normally downloaded by the read-aloud step; here it is installed first.
         await c.call("tts.install", {});
         for (const end = Date.now() + 20_000; Date.now() < end && !(await c.call<{ installed: boolean }>("tts.status", {})).installed; ) await pause(200);
+        // The typing run needs no one in front of the window: the microphone is not paused when it loses focus.
+        if (process.env.OPSCODE_SMOKE_FOCUS === "voice-type") await c.call("settings.set", { patch: { voice_background: true } });
         await voiceSteps();
         clearTimeout(watchdog);
-        await finish(0, "PASS (focus: voice mode only)");
+        await finish(0, `PASS (focus: ${process.env.OPSCODE_SMOKE_FOCUS} only)`);
         return;
       }
       await ev("document.querySelector('.sp:not([hidden]) .sp-tab-new').click()");
@@ -554,6 +711,44 @@ async function runSmoke(win: BrowserWindow, sup: RuntimeSupervisor): Promise<voi
       console.log("OPSCODE_SMOKE: voice: mic fills the box live (project word fixed), click finishes, Esc cancels; voice note keeps the recording as an attachment");
       console.log("OPSCODE_SMOKE: file links: reply paths are links; right-click menu (Open, Show in Finder, Copy, Attach); attach to message; project file opens in the File tab");
 
+      async function typingSteps(vc: string): Promise<void> {
+        // The text box on the voice stage, with real key events: a key opens it, Shift+Enter breaks the line, the voice
+        // shortcuts leave it alone, Esc leaves the box (not voice mode), Enter sends it like a spoken line.
+        const box = `document.querySelector('${vc} .vox-type-in')`;
+        const press = (keyCode: string, modifiers: ("shift" | "alt")[] = [], char?: string): void => {
+          win.webContents.sendInputEvent({ type: "keyDown", keyCode, modifiers });
+          if (char) win.webContents.sendInputEvent({ type: "char", keyCode: char, modifiers });
+          win.webContents.sendInputEvent({ type: "keyUp", keyCode, modifiers });
+        };
+        win.webContents.focus();
+        await ev(`document.activeElement?.blur()`);
+        await until(`!!${box} && ${box}.offsetHeight > 0 && !document.querySelector('${vc} .vox-typebtn').hidden`, "show the text box and the Type button on the voice stage");
+        press("h", [], "h");
+        await until(`document.activeElement === ${box} && ${box}.value === 'h'`, "focus the box on the first typed letter and keep the letter");
+        await win.webContents.insertText("ere is the file:");
+        press("Return", ["shift"], "\r");
+        await win.webContents.insertText("src/renderer/voicechat.js");
+        await until(`${box}.value === 'here is the file:\\nsrc/renderer/voicechat.js'`, "break the line with Shift+Enter");
+        press("Space", ["alt"]);
+        await pause(400);
+        await until(`document.querySelector('${vc} .vox-mute').getAttribute('aria-pressed') === 'false'`, "leave the microphone alone while typing (Option+Space in the box)");
+        await shot("05k-voice-typing");
+        const theme = await ev<string>("document.documentElement.dataset.theme || ''");
+        await ev(`document.documentElement.dataset.theme = '${theme === "light" ? "dark" : "light"}'`);
+        await shot("05k-voice-typing-other-theme");
+        await ev(`document.documentElement.dataset.theme = '${theme}'`);
+        press("Escape");
+        await pause(600);
+        await until(`document.activeElement !== ${box} && document.querySelector('${vc}').dataset.voice === 'on'`, "leave the box with Esc and stay in voice mode");
+        await ev(`document.querySelector('${vc} .vox-typebtn').click()`);
+        await until(`document.activeElement === ${box}`, "focus the box with the Type button");
+        press("Return", [], "\r");
+        await until(`${box}.value === '' && /src\\/renderer\\/voicechat\\.js/.test(document.querySelector('${vc} .vox-user').textContent) && [...document.querySelectorAll('${vc} .msg-voice-user')].some((m) => m.textContent.includes('src/renderer/voicechat.js') && !m.querySelector('.vc-mic'))`, "send with Enter and show it in the voice chat as a typed line", 15_000);
+        await pause(900);
+        await shot("05k-voice-typed");
+        console.log("OPSCODE_SMOKE: voice typing: a key opens the box, Shift+Enter, shortcuts ignored, Esc leaves the box only, Enter sends a typed line");
+      }
+
       async function voiceSteps(): Promise<void> {
         // Voice mode (renderer/voicechat.js + runtime/voiceagent; fake microphone helper, stand-in voice, fake Claude Code as
         // the front agent): the message box dissolves, the orb takes over, what you say is heard, the agent briefs the worker
@@ -576,6 +771,7 @@ async function runSmoke(win: BrowserWindow, sup: RuntimeSupervisor): Promise<voi
         const layout = await ev<Record<string, boolean | string>>(`(() => { const q = (s) => document.querySelector('${vc} ' + s); const d = (s) => q(s) ? getComputedStyle(q(s)).display : 'missing'; return { textareaGone: d('.composer textarea') === 'none', sendGone: d('.send') === 'none', micGone: d('.cmp-mic') === 'none', crewGone: d('.crew-switch') === 'none', voiceChip: d('.cmp-voice-model') !== 'none' && d('.cmp-voice-model') !== 'missing' && /Voice/.test(q('.cmp-voice-model').textContent), chipInfo: d('.cmp-voice-model') + '|' + (q('.cmp-voice-model') ? q('.cmp-voice-model').textContent : ''), plus: d('.composer-controls .cmp-icon[aria-label="Add files and more"]') !== 'none', under: !!q('.composer-under'), workerChip: d('.cmp-model') !== 'none' }; })()`);
         if (!Object.entries(layout).filter(([k]) => k !== 'chipInfo').every(([, v]) => v === true)) throw new Error(`voice mode layout: ${JSON.stringify(layout)}`);
         await shot("05k-voice-on");
+        if (process.env.OPSCODE_SMOKE_FOCUS === "voice-type") { await typingSteps(vc); return; }
         const va = (await c.call<{ running: string | null }>("voiceagent.status", {})).running;
         if (!va) throw new Error("voice mode did not start a session");
         const heard = (words: string): Promise<unknown> => c.call("voiceagent.audio", { session: va, pcm: Buffer.from(`SAY:${words}`, "latin1").toString("base64") });
@@ -673,6 +869,7 @@ async function runSmoke(win: BrowserWindow, sup: RuntimeSupervisor): Promise<voi
         await pause(300);
         await shot("05k-voice-browser");
         }
+        await typingSteps(vc);
         await ev(`document.querySelector('${vc} .vox-launch').click()`);
         await until(`!document.querySelector('${vc}').dataset.voice && document.querySelector('${vc} .vox').hidden && getComputedStyle(document.querySelector('${vc} .composer textarea')).display !== 'none' && getComputedStyle(document.querySelector('${vc} .cmp-mic')).display !== 'none'`, "end voice mode and bring the message box and the small mic back", 15_000);
         if ((await c.call<{ running: string | null }>("voiceagent.status", {})).running) throw new Error("the voice session did not end");
@@ -1386,6 +1583,7 @@ async function runSmoke(win: BrowserWindow, sup: RuntimeSupervisor): Promise<voi
     } finally {
       mockApi.close();
     }
+    if (!process.env.OPSCODE_SMOKE_FOCUS) await sarvamSteps();
     await c.call("workspace.remove", { workspace_id: workspace.id });
     c.close();
     rmSync(project, { recursive: true, force: true });
@@ -1442,11 +1640,37 @@ if (!app.requestSingleInstanceLock()) {
 
     // Run the runtime with Electron's own binary in Node mode (dev). A packaged
     // build would flip the RunAsNode fuse off and ship a separate node instead.
+    // The journal (self-improve part 1) lives with the runtime's state; the app writes crashes it sees from outside (the runtime died).
+    if (!SMOKE) initJournal(join(app.getPath("userData"), "runtime"), log);
+    const data = app.getPath("userData");
+    const runtime = join(data, "runtime");
+    const applications = "/Applications";
+    const appName = "Opscode";
+    const canShip = app.isPackaged && process.platform === "darwin" && !SMOKE && !process.env.OPSCODE_REALTEST &&
+      process.execPath === join(applications, `${appName}.app`, "Contents", "MacOS", appName);
+    ship = new ShipManager({
+      runtime, updaterDir: join(data, "updater"), applications, appName, version: app.getVersion(), supported: canShip,
+      node: runtimeCommand(),
+      supervisor: () => supervisor,
+      ask: async (message) => {
+        if (!mainWindow) return "cancel";
+        const { response } = await dialog.showMessageBox(mainWindow, {
+          type: "question", message, buttons: ["Wait", "Restart now", "Cancel"], defaultId: 0, cancelId: 2,
+        });
+        return response === 0 ? "wait" : response === 1 ? "now" : "cancel";
+      },
+      close: () => app.quit(), log,
+    });
     supervisor = await RuntimeSupervisor.create({
       command: runtimeCommand(),
       args: [join(__dirname, "..", "runtime", "index.js")],
       env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-      stateDir: join(app.getPath("userData"), "runtime"),
+      stateDir: runtime,
+      shipKey: ship.key,
+      shipStartup: ship.startupPending,
+      onUnexpectedExit: () => ship?.fatal("The runtime closed during startup."),
+      ...(canShip ? { onMessage: (message: unknown) => ship?.word(message) } : {}),
+      sharedProcessGroup: SELFCHANGE_LAUNCH,
       appVersion: app.getVersion(),
       log,
     });
@@ -1458,6 +1682,30 @@ if (!app.requestSingleInstanceLock()) {
 
     const preloadPath = join(__dirname, "..", "preload", "index.js");
     mainWindow = attachMain(createMainWindow(preloadPath));
+    const wc = mainWindow.webContents;
+    if (ship.startupPending) {
+      process.on("SIGTERM", () => app.quit()); // The updater asks a failed candidate to close before rollback.
+      wc.on("render-process-gone", () => ship?.fatal("The window closed during startup."));
+      const loaded = new Promise<void>((resolve, reject) => {
+        wc.once("did-finish-load", resolve);
+        wc.on("did-fail-load", (_event, _code, description, _url, mainFrame) => { if (mainFrame) reject(new Error(description)); });
+      });
+      void loaded.catch((e: unknown) => ship?.fatal(String(e)));
+      const rendererReady = new Promise<void>((resolve) => {
+        const ready = (event: Electron.IpcMainEvent): void => {
+          if (event.sender !== wc || event.senderFrame !== wc.mainFrame || !isOwnFrame(event.senderFrame?.url)) return;
+          ipcMain.removeListener(CH.SHIP_READY, ready);
+          resolve();
+        };
+        ipcMain.on(CH.SHIP_READY, ready);
+      });
+      void ship.startup(Promise.all([loaded, rendererReady]).then(() => undefined));
+    }
+    ipcMain.handle(CH.SHIP, async (event, chatId: unknown, callId: unknown) => {
+      if (!isOwnFrame(event.senderFrame?.url) || event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame ||
+          typeof chatId !== "string" || chatId.length > 100 || typeof callId !== "string" || callId.length > 300) return;
+      await ship?.request(chatId, callId);
+    });
     // The notch: always on at the top of the screen, with its own runtime connection (works with the window closed).
     if (!SMOKE && !process.env.OPSCODE_REALTEST && process.env.OPSCODE_NOTCH !== "0" && (process.platform === "darwin" || process.platform === "win32")) {
       notch = new Notch({

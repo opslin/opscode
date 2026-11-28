@@ -4,7 +4,7 @@
 // started with Electron-as-Node, or a program) and that is started directly.
 
 import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams, type ExecFileOptions, type SpawnOptions } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { accessSync, constants, existsSync, readdirSync, readFileSync } from "node:fs";
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 
 const WIN = process.platform === "win32";
@@ -79,6 +79,27 @@ export function userToolDirs(): string[] {
   const l = process.env.LOCALAPPDATA || join(home, "AppData", "Local");
   const pf = process.env.ProgramFiles || "C:\\Program Files";
   return [join(a, "npm"), join(home, ".local", "bin"), join(l, "Microsoft", "WindowsApps"), join(home, "scoop", "shims"), join(l, "Programs"), join(pf, "nodejs"), join(home, ".bun", "bin"), join(home, ".npm-global")].filter((d) => isAbsolute(d));
+}
+
+/** Finds a bare program name (npx, uvx…) also in the usual install places an app launched from the Dock doesn't see. */
+export function resolveProgram(command: string): { command: string; pathAdd?: string } {
+  if (command.includes("/") || command.includes("\\")) return { command };
+  const home = process.env.HOME || process.env.USERPROFILE || "";
+  const dirs = [...(process.env.PATH ?? "").split(delimiter), "/opt/homebrew/bin", "/usr/local/bin", join(home, ".local/bin"), join(home, ".bun/bin"), join(home, ".cargo/bin"), ...userToolDirs()];
+  try {
+    const nvm = join(home, ".nvm/versions/node");
+    const versions = readdirSync(nvm).filter((v) => /^v\d/.test(v)).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+    for (const v of versions) dirs.push(join(nvm, v, "bin"));
+  } catch { /* no nvm */ }
+  for (const d of dirs.filter(Boolean)) {
+    for (const ext of PROGRAM_EXTS) {
+      try {
+        accessSync(join(d, `${command}${ext}`), constants.X_OK);
+        return { command: join(d, `${command}${ext}`), pathAdd: d };
+      } catch { /* keep looking */ }
+    }
+  }
+  return { command };
 }
 
 export { delimiter };

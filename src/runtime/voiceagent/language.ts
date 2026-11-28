@@ -21,6 +21,8 @@ export function spokenKind(text: string): Spoken {
 
 /** The reply-language line for the agent. `fixed` is a language the person pinned in settings. */
 export function replyGuide(kind: Spoken | undefined, fixed?: string): string {
+  if (fixed === "en") return "Reply in plain, simple English even when the person spoke Hindi or a mix. Say software terms, file names, commands and product names in English exactly as written; never translate them into Hindi.";
+  if (fixed === "hinglish") return "Reply in Hindi written in Devanagari, but write every software term, file name, command, product name and number-with-unit in English letters, exactly as an Indian software engineer speaks.";
   if (fixed) {
     const name = new Intl.DisplayNames(["en"], { type: "language" }).of(fixed) ?? fixed;
     return `Reply in ${name}, using its native script.`;
@@ -32,8 +34,8 @@ export function replyGuide(kind: Spoken | undefined, fixed?: string): string {
 }
 
 /** The speaking language to prefer for a reply (the voice engine only knows whole languages). */
-export function voiceHint(kind: Spoken | undefined): string | undefined {
-  return kind === "hi" || kind === "mix" ? "hi" : kind === "en" ? "en" : undefined;
+export function voiceHint(kind: Spoken | "hinglish" | undefined): string | undefined {
+  return kind === "hi" || kind === "mix" || kind === "hinglish" ? "hi" : kind === "en" ? "en" : undefined;
 }
 
 const DEV = "ऀ-ॿ";
@@ -54,11 +56,33 @@ export function hindiAnswer(text: string): "yes" | "no" | null {
   return null;
 }
 
+// "पूछ" as the recogniser writes it: पूछ, पूच, पूझ (and with a short vowel).
+const ASK_HI = "(?:पू|पु)(?:छ|च|झ)";
+const APPROVE_HI = "(?:approve|अप्रूव)";
+const TRUST_OFF_HI = new RegExp([
+  `पहले (?:मुझसे |मुझे )?${ASK_HI}`, `मुझसे ${ASK_HI} ?कर`, "pehle (?:mujhse )?p(?:oo|u)ch",
+  // "approve मत करो", "तुम मत approve करना", "approve करना बंद करो"
+  `${APPROVE_HI} (?:मत|mat) (?:कर|kar)`, `(?:तुम|खुद|अपने आप|tum|khud) (?:मत|mat) ${APPROVE_HI}`, `${APPROVE_HI} (?:करना|karna) (?:मत|mat|बंद|band)`,
+].join("|"));
+const TRUST_ON_HI = new RegExp([
+  "पूछो मत", "मत पूछो", "पूछने की (?:ज़रूरत|जरूरत) नहीं", "खुद (?:ही )?(?:approve|अप्रूव|कर लो|allow|देख लो)", "अपने आप (?:approve|अप्रूव|कर लो)",
+  `(?:तुम|tum|tumhi) (?:ही |hi )?(?:खुद |khud )?${APPROVE_HI} (?:कर (?:दो|लो|देना|लेना|दीजिए)|करना|करो|kar (?:do|dena|lo)|karo|karna)`,
+  "khud approve", "apne aap approve", "(?:puchho|poocho|pucho) mat", "mat (?:puchho|poocho|pucho)", "mujh(?:se|e) mat p(?:oo|u)ch",
+  // "कोई भी approval आये … approve भी कर देना": any approval, approve it (not "tell me first", which stops the gap).
+  // It must be about approvals that will come, not one that is waiting ("कोई approval हो तो approve कर दो").
+  "(?:कोई भी|कोई|हर|koi bhi|koi|har|any|every) (?:approval|अप्रूवल|approve) (?:\\S+ ){0,3}?(?:आये|आए|आ जाये|आ जाए|आएगा|आयेगा|आता|aaye|aae|aaega|aayega|aata)(?:(?!बता|दिखा|पूछ|bata|dikha|pooch|puch).){0,50}(?:approve|अप्रूव) (?:भी |bhi )?(?:कर (?:देना|दो|दीजिए|दीजिये|लेना|लो)|kar (?:dena|do|lena|lo))",
+  // "next time से कोई approval आये तो तुम कर दो"
+  "(?:next time|अगली बार).{0,80}(?:approv|अप्रूव|permission).{0,60}(?:तुम|खुद|tum|khud) (?:ही |hi )?(?:approve )?(?:कर (?:दो|लो|देना|लेना)|kar (?:do|dena|lo|lena))",
+].join("|"));
+// The looser spellings ("मत पूझना", "पूचो मत", "mat poochna") count only when approving or "next time" is also in the sentence.
+const DONT_ASK_HI = new RegExp(`${ASK_HI}\\S* मत|मत (?:मुझे |मुझसे )?${ASK_HI}|mat p(?:oo|u)ch|p(?:oo|u)ch\\S* mat`);
+const ABOUT_APPROVALS = /approv|proval|अप्रूव|प्रूव|पूबल|next time|नेक्स्ट टाइम|अगली बार/;
+
 /** "मुझसे मत पूछो" and "खुद approve कर लो" turn self-approval on; "पहले मुझसे पूछो" turns it off. */
 export function hindiTrust(text: string): "on" | "off" | null {
   const t = clean(text);
   if (!t) return null;
-  if (/(पहले (मुझसे |मुझे )?पूछ|मुझसे पूछकर|मुझसे पूछ कर|pehle (mujhse )?puch)/.test(t)) return "off";
-  if (/(पूछो मत|मत पूछो|मुझे पूछो मत|पूछने की (ज़रूरत|जरूरत) नहीं|खुद (ही )?(approve|अप्रूव|कर लो|allow|देख लो)|अपने आप (approve|अप्रूव|कर लो)|तुम (ही )?(approve|अप्रूव) कर (दो|लो)|puchho mat|mat puchho|khud approve|apne aap approve)/.test(t)) return "on";
+  if (TRUST_OFF_HI.test(t)) return "off";
+  if (TRUST_ON_HI.test(t) || (DONT_ASK_HI.test(t) && ABOUT_APPROVALS.test(t))) return "on";
   return null;
 }

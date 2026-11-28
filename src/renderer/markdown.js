@@ -11,10 +11,13 @@ function fileLink(label, path, code = false) {
   return h("a", { class: `op-file${code ? " op-file-code" : ""}`, href: "#", title: path, dataset: { path } }, code ? h("code", {}, label) : label);
 }
 
-/** Where a link points: { web } for http(s), { file } for a local path, null for anything else. */
+/** Where a link points: { web } for http(s), { chat } for opscode://chat/<id>, { file } for a local path, null for anything else. */
 export function linkTarget(raw, root) {
   let href = raw.trim();
   if (href.startsWith("<") && href.endsWith(">")) href = href.slice(1, -1).trim();
+  // Another Opscode chat (the Upgrade chat's report links its example chats).
+  const chat = /^opscode:\/\/chat\/([0-9a-f-]{36})$/i.exec(href);
+  if (chat) return { chat: chat[1].toLowerCase() };
   if (/^https?:\/\//i.test(href)) return { web: href };
   if (/^file:\/\//i.test(href)) { try { return { file: decodeURI(href.slice(7)) }; } catch { return { file: href.slice(7) }; } }
   if (href.startsWith("/") || href.startsWith("~/") || /^[A-Za-z]:[\\/]/.test(href)) return { file: href };
@@ -43,6 +46,7 @@ function inline(text, ctx = {}) {
       const [, label, href] = /^\[([^\]]+)\]\((.+)\)$/.exec(t);
       const to = linkTarget(href, ctx.root);
       if (to?.web) out.push(h("a", { href: to.web, target: "_blank", rel: "noreferrer noopener" }, label));
+      else if (to?.chat) out.push(h("a", { class: "op-chat", href: "#", title: "Open this chat", dataset: { chat: to.chat } }, label));
       else if (to?.file) out.push(fileLink(label, to.file));
       else out.push(label);
     } else out.push(fileLink(t, t));

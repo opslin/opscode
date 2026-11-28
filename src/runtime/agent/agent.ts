@@ -1,12 +1,14 @@
 // The agent loop: stream a model reply, run any tool calls it makes (asking
 // the user first for writes and commands), feed results back, repeat.
 
+import { shipBlocked, shipRefusal } from "../upgrade";
 import type { ChatMessage } from "../../shared/protocol";
 import type { Engine, EngineInput, TurnHost } from "../turns";
 import { streamLlm, type Block, type LlmConfig, type Msg } from "./llm";
 import { TOOLS, policy, type Tool, type ToolChoice } from "./tools";
 import { devicesNote, FILE_LINK_NOTE, STEP_NOTE, repoNote } from "../engines/claude";
-import { autoAsks, riskOf, toolRisk } from "../engines/safety";
+import { decideForHost, type PermissionRequest } from "../permissions";
+import { resolveExisting } from "../paths";
 
 const MAX_STEPS = 25;
 const SUB_MAX_STEPS = 12;
@@ -46,7 +48,7 @@ export const SYSTEM = (workspaceName: string, memory: string, skills: { name: st
     ...(invoked ? ["", `The user invoked the skill "${invoked.name}". Follow these steps for their request:`, invoked.body] : []),
   ].join("\n");
 
-function toMessages(history: readonly ChatMessage[], text: string): Msg[] {
+export function toMessages(history: readonly ChatMessage[], text: string): Msg[] {
   const out: Msg[] = [];
   for (const m of history) {
     if (!m.text.trim()) continue;
@@ -57,8 +59,11 @@ function toMessages(history: readonly ChatMessage[], text: string): Msg[] {
   const last = out[out.length - 1];
   if (last?.role === "user") last.blocks.push({ type: "text", text: `\n${text}` });
   else out.push({ role: "user", blocks: [{ type: "text", text }] });
-  // Providers require the first message to be from the user.
-  while (out[0] && out[0].role !== "user") out.shift();
+  // Providers require the first message to be from the user. A chat that Opscode opened with a message of its own (the Upgrade
+  // chat's report) keeps that text: it goes into the first user message as context instead of being dropped.
+  const lead: string[] = [];
+  while (out[0] && out[0].role !== "user") lead.push(...out.shift()!.blocks.flatMap((b) => (b.type === "text" ? [b.text] : [])));
+  if (lead.length && out[0]) out[0].blocks.unshift({ type: "text", text: `(This chat opened with this message from Opscode:)\n${lead.join("\n").trim()}\n\n` });
   return out;
 }
 
@@ -197,17 +202,31 @@ export class AgentEngine implements Engine {
   private async runTool(all: Tool[], id: string, name: string, input: Record<string, unknown>, signal: AbortSignal, host: TurnHost): Promise<{ content: string; is_error: boolean; image?: { media_type: string; data: string } }> {
     const tool = all.find((t) => t.def.name === name);
     if (!tool) return { content: `Unknown tool "${name}".`, is_error: true };
-    let rule = policy(host.mode(), tool.kind);
-    // Auto: the call itself decides — a risky command or a destructive tool asks, the rest goes ahead.
-    if (host.mode() === "auto" && rule !== "hide" && (tool.kind === "command" || tool.kind === "mcp")) {
-      const risk = tool.kind === "command" ? riskOf(String(input.command ?? ""), host.root) : toolRisk(name);
-      rule = autoAsks(risk, host.trusted?.() ?? false) ? "ask" : "auto";
-    }
-    if (rule === "hide") {
-      const msg = "This chat is read-only, so that action is not available.";
-      return { content: msg, is_error: true };
+    const request: PermissionRequest = { tool: name, input, kind: tool.kind, profile: "api",
+      ...(tool.kind === "command" ? { command: String(input.command ?? "") } : {}) };
+    if (policy(host.mode(), tool.kind) === "hide") {
+      return { content: "This chat is read-only, so that action is not available.", is_error: true };
     }
     let { summary, detail } = tool.describe(input);
+    if (tool.kind === "read" && (name === "read_file" || name === "list_dir") && typeof input.path === "string") {
+      try {
+        // Check the project's file boundary first, and classify a symlink by the file it actually reads.
+        request.input = { ...input, resolvedPath: resolveExisting(host.root, input.path).rel };
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        host.toolStart({ call_id: id, tool: name, summary, detail }, false);
+        host.toolEnd(id, { output: msg, is_error: true });
+        return { content: msg, is_error: true };
+      }
+    }
+    // The Upgrade chat never ships (installing, restarting Opscode, writing under /Applications): refused before anything asks.
+    const shipWhy = host.noShip && tool.kind === "command" ? shipBlocked(String(input.command ?? "")) : undefined;
+    if (shipWhy) {
+      const msg = shipRefusal(shipWhy);
+      host.toolStart({ call_id: id, tool: name, summary, detail }, false);
+      host.toolEnd(id, { output: msg, is_error: true, denied: true });
+      return { content: msg, is_error: true };
+    }
     let approvedApp: string | undefined;
     let choices: ToolChoice[] | undefined;
     if (tool.gate) {
@@ -226,12 +245,22 @@ export class AgentEngine implements Engine {
         host.toolEnd(id, { output: msg, is_error: true, denied: true });
         return { content: msg, is_error: true };
       }
-      rule = g.rule;
+      request.gate = g.rule;
       approvedApp = g.app;
       choices = g.choices;
     }
-    host.toolStart({ call_id: id, tool: name, summary, detail, ...(choices?.length ? { choices } : {}) }, rule === "ask");
-    if (rule === "ask") {
+    const verdict = decideForHost(host, request);
+    const needsApproval = verdict === "ask";
+    host.toolStart({ call_id: id, tool: name, summary, detail, permissionRequest: request, ...(choices?.length ? { choices } : {}) }, needsApproval);
+    if (!needsApproval && (verdict === "deny" || tool.kind === "command" || tool.kind === "mcp" || request.gate)) {
+      host.recordApproval?.(name, request.command, verdict, "auto");
+    }
+    if (verdict === "deny") {
+      const msg = host.mode() === "read" ? "This chat is read only." : "A permission rule refused this action.";
+      host.toolEnd(id, { output: msg, is_error: true, denied: true });
+      return { content: msg, is_error: true };
+    }
+    if (needsApproval) {
       const allowed = await host.approve(id);
       if (!allowed) {
         const msg = "The user denied this action.";
@@ -241,7 +270,7 @@ export class AgentEngine implements Engine {
     }
     try {
       const askUser = host.askUser;
-      const r = await tool.run(input, { root: host.root, signal, saveNote: host.saveNote, readSkill: host.readSkill, ...(approvedApp !== undefined ? { approvedApp } : {}), ...(host.choiceOf?.(id) !== undefined ? { choice: host.choiceOf(id) } : {}), ...(askUser ? { ask: (qs) => askUser(id, qs) } : {}) });
+      const r = await tool.run(input, { callId: id, root: host.root, signal, saveNote: host.saveNote, readSkill: host.readSkill, ...(approvedApp !== undefined ? { approvedApp } : {}), ...(host.choiceOf?.(id) !== undefined ? { choice: host.choiceOf(id) } : {}), ...(askUser ? { ask: (qs) => askUser(id, qs) } : {}) });
       host.toolEnd(id, { output: r.output, is_error: r.is_error });
       return { content: r.output, is_error: r.is_error, ...(r.image ? { image: r.image } : {}) };
     } catch (e) {

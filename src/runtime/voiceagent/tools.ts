@@ -7,7 +7,7 @@ import { listDir, readFile } from "../files";
 
 /** What the tools need from the service (kept narrow so the tools can be tested alone). */
 /** How a new worker is set up: which project it works in and what it runs on (all optional: the defaults). */
-export interface WorkerSpec { project?: string; engine?: string; model?: string; effort?: string; /** Start it even though a worker already has similar work. */ separate?: boolean; /** A worker that may only read: it inspects and reports, it changes nothing. */ readonly?: boolean }
+export interface WorkerSpec { project?: string; engine?: string; model?: string; effort?: string; /** Start it even though a worker already has similar work. */ separate?: boolean; /** A worker that may only read: it inspects and reports, it changes nothing. */ readonly?: boolean; /** The person said yes to what the agent said back. */ confirmed?: boolean }
 
 export interface WorkerApi {
   root: string;
@@ -35,7 +35,7 @@ export interface WorkerApi {
   /** Takes one research look from this brief's budget; a sentence to give back instead of looking when the budget is gone. */
   budget?(): string | undefined;
   /** The last workers of a project and what is saved about it. */
-  projectHistory?(project: string | undefined, count: number): string;
+  projectHistory?(project: string | undefined, count: number, savedChats: boolean, query?: string): string;
   /** Saves the project / database summary as a note. */
   projectSummarySave?(project: string | undefined, text: string): string;
   /** For the window's animation: the agent looked at a file / used the browser. */
@@ -77,6 +77,7 @@ export function voiceTools(api: WorkerApi): Tool[] {
         effort: s("low, medium, high, xhigh or max, when the person chose one."),
         separate: { type: "boolean", description: "True only when the person clearly asked for a second, separate worker although one already has similar work." },
         readonly: { type: "boolean", description: "True for a worker that only inspects and reports (for example to write the project summary): it cannot edit files or run risky commands." },
+        confirmed: { type: "boolean", description: "true only when you said back what you understood and the person said yes in their latest words." },
       },
       ["brief"],
       (i) => `Brief the worker: ${clip(String(i.title ?? i.brief ?? ""), 60)}${typeof i.project === "string" && i.project ? ` in ${clip(i.project, 30)}` : ""}`,
@@ -88,6 +89,7 @@ export function voiceTools(api: WorkerApi): Tool[] {
         for (const [k, n] of [["project", 200], ["engine", 40], ["model", 120], ["effort", 20]] as const) { const v = opt(i[k], n); if (v) spec[k] = v; }
         if (i.separate === true) spec.separate = true;
         if (i.readonly === true) spec.readonly = true;
+        if (i.confirmed === true) spec.confirmed = true;
         return ok(api.workStart(brief, typeof i.title === "string" ? i.title : undefined, spec));
       }),
 
@@ -121,7 +123,7 @@ export function voiceTools(api: WorkerApi): Tool[] {
       }),
 
     tool("work_trust",
-      "Self-approval. on=true when the person tells you to handle approvals yourself (\"allow it yourself\", \"you decide\", \"don't ask me\"): what is waiting is approved, and from then on Opscode answers routine requests without you; only deleting, migrations, database writes, push and deploy still reach the person. on=false when they want to be asked again.",
+      "Self-approval. on=true when the person tells you to handle approvals yourself (\"allow it yourself\", \"you decide\", \"don't ask me\", \"self approval on\", in any language): what is waiting is approved, and from then on Opscode answers routine requests without you; risky steps (deleting, migrations, database writes, push, deploy, changes on other servers) still reach the person. It is refused unless their latest words asked for it. on=false when they want to be asked again.",
       { on: { type: "boolean", description: "true = decide yourself, false = ask the person again." } },
       ["on"],
       (i) => (i.on === false ? "Ask the person about approvals again" : "Approve routine worker requests myself"),
@@ -154,10 +156,10 @@ export function voiceTools(api: WorkerApi): Tool[] {
 
     // ---- project memory (only when the service offers it) ----
     ...(api.projectHistory ? [tool("project_history",
-      "What the last workers of a project did (their goal, the end of their report, files changed, commands that still fail) plus what Opscode has saved about the project: notes and a project / database summary. Call it FIRST when the person asks for work in a project, before you look at code, so you build on what is known. It says so when no summary exists.",
-      { project: s("Which project (a name or id from projects_list). Leave out for the current project."), count: { type: "number", description: "How many workers back (default 5, at most 8)." } }, [],
+      "Read earlier worker reports and saved project notes. Call it first before briefing a worker. For an earlier conversation or session, set chats true to retrieve saved chats (including voice), optionally searching by title or words from the conversation.",
+      { project: s("Which project (a name or id from projects_list). Leave out for the current project."), count: { type: "number", description: "How many recent results (default 5, at most 8)." }, chats: { type: "boolean", description: "Show saved chat transcripts as excerpts instead of worker reports." }, query: s("Optional title or transcript text to match in saved chats.") }, [],
       (i) => `Project history${typeof i.project === "string" && i.project ? `: ${clip(i.project, 30)}` : ""}`,
-      (i) => ok(api.projectHistory!(typeof i.project === "string" && i.project.trim() ? i.project.trim() : undefined, typeof i.count === "number" ? i.count : 5)))] : []),
+      (i) => ok(api.projectHistory!(typeof i.project === "string" && i.project.trim() ? i.project.trim() : undefined, typeof i.count === "number" && Number.isFinite(i.count) ? i.count : 5, i.chats === true, typeof i.query === "string" ? clip(i.query.trim(), 200) : undefined)))] : []),
     ...(api.projectSummarySave ? [tool("project_summary_save",
       "Save a short project / database summary (what the apps are, where the main screens, models and API live, how to run and test, known traps) so the next brief starts from it. Only text that a worker reported or you checked yourself; at most about 1500 characters. Replaces the earlier summary.",
       { project: s("Which project. Leave out for the current project."), text: s("The summary, short and factual: real folder and file names.") }, ["text"],

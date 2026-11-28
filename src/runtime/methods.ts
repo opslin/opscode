@@ -59,7 +59,8 @@ import { MODES, MODE_IDS } from "./chief/modes";
 import { STAGE_IDS } from "./chief/pipeline";
 import { measureStart } from "./engines/startcost";
 import { ActionStore, ACTION_ICONS, changes as gitChanges, envInfo, remoteCheck, localServers, readProjectActions, searchFiles, suggestActions } from "./project";
-import { EFFORTS, type EngineStore } from "./engines/detect";
+import { CLAUDE_MODELS, EFFORTS, type EngineStore } from "./engines/detect";
+import { existsSync } from "node:fs";
 import type { CodexEngine } from "./engines/codex";
 import { MCP_CATALOG, catalogSecrets } from "./mcpCatalog";
 import type { ChiefManager } from "./chief/manager";
@@ -68,12 +69,19 @@ import { TEMPLATES } from "./automations/templates";
 import { NAME as AUTO_NAME } from "./automations/spec";
 import type { TurnManager } from "./turns";
 import type { WorkspaceStore } from "./workspaces";
+import { aiSummary, buildReport, reportMarkdown, DATE_RE, type Complete as ReportComplete } from "./report";
+import { openUpgrade, upgradePick, UpgradeLed } from "./upgrade";
+import { jotWindowError } from "./journal";
 
 export { RpcFailure };
 export type { AnyMethod, CallContext } from "./rpc";
 
 export interface MethodDeps {
   version: string;
+  restart?: import("./restartControl").RestartControl;
+  upgradeTalk?: import("./upgradeTalk").UpgradeTalk;
+  /** The runtime state folder (the daily report reads the journal, ledgers and chats there). */
+  stateDir?: string;
   settings: SettingsStore;
   workspaces: WorkspaceStore;
   terminals: TerminalManager;
@@ -82,6 +90,9 @@ export interface MethodDeps {
   brain: { compile(root: string): import("./brain").Brain; tasteGet(): string; tasteSet(text: string): void };
   providers: ProviderStore;
   memory: MemoryStore;
+  lessons?: import("./lessons").LessonStore;
+  permissions?: import("./permissions").PermissionStore;
+  reflectLessons?(workspaceId?: string, force?: boolean): Promise<number>;
   chats: ChatStore;
   plugins: PluginStore;
   skillset: SkillSet;
@@ -102,6 +113,7 @@ export interface MethodDeps {
   devices(): import("./devices/bridge").DeviceBridge;
   voice: import("./voice").VoiceService;
   tts: import("./tts").TtsService;
+  sarvam: import("./tts/sarvam").SarvamService;
   voiceAgent(): import("./voiceagent").VoiceAgentService;
   ios(): import("./devices/ios").IosSimulators | undefined;
   broadcast(notification: RpcNotification): void;
@@ -167,6 +179,7 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
   def(
     "settings.set",
     method(true, object({ patch: settingsPatch }), (p) => {
+      if (p.patch.tts_engine === "sarvam" && deps.sarvam.status().status !== "connected") throw fail.conflict("Test and connect your Sarvam key first.");
       const settings = deps.settings.update(p.patch);
       deps.broadcast({ method: "settings.changed", params: { settings } });
       return { settings };
@@ -306,7 +319,7 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
     method(true, object({ workspace_id: id, chat_id: optional(id), text: str({ min: 1, max: LIMITS.TURN_TEXT_MAX_CHARS }), attachments: optional(list(str({ min: 1, max: 1024 }), ATTACH_LIMITS.PER_MESSAGE)), request_id: optional(str({ min: 1, max: 128 })) }), (p) => {
       workspaceOr404(p.workspace_id);
       if (!p.text.trim()) throw fail.invalid("text must not be blank");
-      return deps.turns.submit(p.workspace_id, p.chat_id, p.text, { ...(p.attachments?.length ? { attachments: p.attachments } : {}), ...(p.request_id ? { requestId: p.request_id } : {}) });
+      return deps.turns.submit(p.workspace_id, p.chat_id, p.text, { fromPerson: true, ...(p.attachments?.length ? { attachments: p.attachments } : {}), ...(p.request_id ? { requestId: p.request_id } : {}) });
     }),
   );
   // A Conductor's own chat runs in a private home folder (id "chief:<id>"); attachments for it live there.
@@ -363,6 +376,7 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
       conflicts: brain.conflicts,
       budget_tokens: Math.round(BRAIN_BUDGET_CHARS / 4),
       taste: deps.brain.tasteGet(),
+      learned: deps.lessons?.list(w.id) ?? [],
       memory: (() => {
         const all = deps.memory.list().filter((n) => n.scope === "global" || n.scope === w.id);
         return {
@@ -382,6 +396,8 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
     "turn.interrupt",
     method(true, object({ turn_id: id }), (p) => deps.turns.interrupt(p.turn_id)),
   );
+  // A window error, for the journal (self-improve part 1). Throttled in the runtime too; nothing is shown.
+  def("journal.window_error", method(true, object({ message: str({ min: 1, max: 1000 }), stack: optional(str({ max: 4000 })) }), (p) => ({ recorded: jotWindowError(p.message, p.stack) })));
   // Local microphone transcription. Events come as `voice.event` { session, ev, ... }.
   def("voice.status", method(true, object({}), () => deps.voice.status()));
   def("voice.install", method(true, object({}), () => {
@@ -418,8 +434,8 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
   def("voice.enrol_finish", method(true, object({ other: optional(bool) }), (p) => deps.voice.enrolFinish(p.other === true)));
   // Voice mode: a front agent you talk to; it briefs the worker chat. Events come as `voiceagent.event` { session, ev, ... }.
   const pick = optional(object({ engine: optional(str({ min: 1, max: 40 })), model: optional(str({ min: 1, max: 120 })), effort: optional(str({ min: 1, max: 40 })), account_id: optional(str({ min: 1, max: 40 })) }));
-  def("voiceagent.approve", method(true, object({ session: id, call_id: str({ min: 1, max: 200 }), allow: bool }), (p) => {
-    try { return deps.voiceAgent().approve(p.session, p.call_id, p.allow); } catch (e) { throw fail.conflict(e instanceof Error ? e.message : String(e)); }
+  def("voiceagent.approve", method(true, object({ session: id, call_id: str({ min: 1, max: 200 }), allow: bool, remember: optional(oneOf("allow")), chat_id: optional(id) }), (p) => {
+    try { return deps.voiceAgent().approve(p.session, p.call_id, p.allow, p.remember, p.chat_id); } catch (e) { throw fail.conflict(e instanceof Error ? e.message : String(e)); }
   }));
   def("voiceagent.status", method(true, object({}), () => deps.voiceAgent().status()));
   // Mid-conversation: what the voice agent talks with, or what new workers run on ({} = the default).
@@ -428,19 +444,26 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
   }));
   def(
     "voiceagent.start",
-    method(true, object({ workspace_id: optional(id), chat_id: optional(id), brain: pick, worker: optional(object({ engine: optional(str({ min: 1, max: 40 })), model: optional(str({ min: 1, max: 120 })), effort: optional(str({ min: 1, max: 40 })), account_id: optional(str({ min: 1, max: 40 })), mode: optional(oneOf(...PERMISSION_MODES)) })) }), async (p) => {
+    method(true, object({ workspace_id: optional(id), chat_id: optional(id), record_id: optional(id), muted: optional(bool), brain: pick, worker: optional(object({ engine: optional(str({ min: 1, max: 40 })), model: optional(str({ min: 1, max: 120 })), effort: optional(str({ min: 1, max: 40 })), account_id: optional(str({ min: 1, max: 40 })), mode: optional(oneOf(...PERMISSION_MODES)) })) }), async (p) => {
       if (p.workspace_id) workspaceOr404(p.workspace_id);
       try { return await deps.voiceAgent().start(p); } catch (e) { throw fail.conflict(e instanceof Error ? e.message : String(e)); }
     }),
   );
   // The microphone, ~10 chunks a second: 100 ms of 16 kHz Int16 is 3.2 kB (4.3 kB as base64); a 64 kB cap leaves room.
   def("voiceagent.audio", method(true, object({ session: id, pcm: str({ max: 65536 }) }), (p) => { deps.voiceAgent().audio(p.session, p.pcm); return { ok: true }; }));
+  def("voiceagent.mute", method(true, object({ session: id, muted: bool }), (p) => { deps.voiceAgent().setMuted(p.session, p.muted); return { ok: true }; }));
   def("voiceagent.playback", method(true, object({ session: id, playing: bool }), (p) => { deps.voiceAgent().playback(p.session, p.playing); return { ok: true }; }));
   def("voiceagent.interrupt", method(true, object({ session: id }), (p) => { deps.voiceAgent().interrupt(p.session); return { ok: true }; }));
   def("voiceagent.attach", method(true, object({ session: id, paths: list(str({ min: 1, max: 4096 }), 50) }), (p) => { try { deps.voiceAgent().attach(p.session, p.paths); } catch (e) { throw fail.conflict(e instanceof Error ? e.message : String(e)); } return { ok: true }; }));
   def("voiceagent.say", method(true, object({ session: id, text: str({ min: 1, max: 4000 }) }), (p) => { try { deps.voiceAgent().say(p.session, p.text); } catch (e) { throw fail.conflict(e instanceof Error ? e.message : String(e)); } return { ok: true }; }));
   def("voiceagent.stop", method(true, object({ session: id }), (p) => deps.voiceAgent().stop(p.session)));
-  // Read aloud with Kitten on this computer. Audio and install progress come as `tts.event`.
+  def("sarvam.status", method(true, object({}), () => deps.sarvam.status()));
+  def("sarvam.setKey", method(true, object({ key: str({ min: 1, max: 200 }) }), (p) => {
+    try { return deps.sarvam.setKey(p.key); } catch { throw fail.invalid("Enter a Sarvam key of 1 to 200 characters, with no NUL."); }
+  }));
+  def("sarvam.clearKey", method(true, object({}), () => deps.sarvam.clearKey()));
+  def("sarvam.test", method(true, object({}), () => deps.sarvam.test()));
+  // Read aloud with the chosen engine. Audio and install progress come as `tts.event`.
   def("tts.status", method(true, object({}), () => deps.tts.status()));
   def("tts.install", method(true, object({}), () => {
     try { return deps.tts.install(); } catch (e) { throw fail.conflict(e instanceof Error ? e.message : String(e)); }
@@ -450,12 +473,75 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
   }));
   def(
     "tts.speak",
-    method(true, object({ text: str({ max: 200_000 }), voice: optional(str({ min: 1, max: 40 })) }), (p) => {
-      try { return deps.tts.speak({ text: p.text, voice: p.voice ?? deps.settings.get().tts_voice, language: p.voice ? undefined : deps.settings.get().tts_locale }); } catch (e) { throw fail.conflict(e instanceof Error ? e.message : String(e)); }
+    method(true, object({ text: str({ max: 200_000 }), voice: optional(str({ min: 1, max: 80 })), engine: optional(oneOf("local", "sarvam")), sample: optional(bool) }), (p) => {
+      const settings = deps.settings.get();
+      try { return deps.tts.speak({ text: p.text, engine: p.engine, sample: p.sample, voice: p.voice ?? (p.engine === "sarvam" ? settings.sarvam_voice : settings.tts_voice), language: p.engine === "sarvam" || !p.voice ? settings.tts_locale : undefined }); } catch (e) { throw fail.conflict(e instanceof Error ? e.message : String(e)); }
     }),
   );
   def("tts.progress", method(true, object({ session: id, played: int(0, 100000) }), (p) => { deps.tts.progress(p.session, p.played); return { ok: true }; }));
   def("tts.stop", method(true, object({ session: optional(id) }), (p) => deps.tts.stop(p.session)));
+  // The daily report "What Opscode missed today" (docs/self-improve-plan.md part 2): numbers and ranked problems with no model;
+  // ai: true adds at most 5 short fix suggestions from a small model call (the configured API provider, else a hidden one-off
+  // chat on the default engine, like the second-model review). The report never fails because the model step did.
+  const reportModel = (): { complete: ReportComplete; by: string } | undefined => {
+    const cfg = deps.providers.active();
+    if (cfg) return { complete: makeComplete(cfg, 900), by: `${cfg.kind}${cfg.model ? `/${cfg.model}` : ""}` };
+    const e = deps.engines.store.settings().default_engine;
+    const engine = e === "antigravity" || e === "qoder" ? "claude-code" : e;
+    const ws = deps.workspaces.list().find((w) => /\/opscode\/?$/i.test(w.path)) ?? deps.workspaces.list()[0];
+    if ((engine !== "claude-code" && engine !== "codex") || !ws) return undefined;
+    return {
+      by: engine,
+      complete: async (system, user, signal) => {
+        const rc = deps.chats.create(ws.id, "read", { engine });
+        deps.chats.setReview(rc.id, { of: "daily-report" }); // hidden, never listed, swept at start if left behind
+        try {
+          const sub = deps.turns.submit(ws.id, rc.id, `${system}\n\n${user}`, { event: true });
+          signal.addEventListener("abort", () => { try { deps.turns.interrupt(sub.turn_id); } catch { /* already ended */ } }, { once: true });
+          const res = await deps.turns.whenDone(sub.turn_id);
+          if (res.status !== "complete") throw new Error(res.error ?? "the engine did not finish");
+          return res.text;
+        } finally { try { deps.turns.deleteChat(rc.id); } catch { /* gone */ } }
+      },
+    };
+  };
+  const report = async (date: string | undefined, ai: boolean | undefined): Promise<{ report: import("../shared/protocol").DailyReport; markdown: string }> => {
+    if (!deps.stateDir) throw fail.conflict("the report is not available in this runtime");
+    if (date !== undefined && (!DATE_RE.test(date) || Number.isNaN(Date.parse(`${date}T12:00:00`)))) throw fail.invalid("date must be YYYY-MM-DD");
+    const r = await buildReport(deps.stateDir, date ? { date } : {});
+    if (ai) {
+      const model = reportModel();
+      r.ai = model ? await aiSummary(r, model.complete, { by: model.by, timeoutMs: 120_000 }) : { items: [], error: "no model is set up (no API provider, and the default engine is not Claude Code or Codex)" };
+    }
+    return { report: r, markdown: reportMarkdown(r) };
+  };
+  def("report.today", method(true, object({ ai: optional(bool) }), (p) => report(undefined, p.ai)));
+  def("report.day", method(true, object({ date: optional(str({ min: 10, max: 10 })), ai: optional(bool) }), (p) => report(p.date, p.ai)));
+  // The Upgrade button (self-improve part 3, upgrade.ts): its LED, and today's Upgrade chat in Opscode's own project.
+  const upgradeLed = deps.stateDir ? new UpgradeLed(deps.stateDir) : undefined;
+  def("upgrade.status", method(true, object({ fresh: optional(bool) }), async (p) => {
+    if (!upgradeLed) throw fail.conflict("the Upgrade chat is not available in this runtime");
+    return { status: await upgradeLed.status(deps.chats.list(), p.fresh) };
+  }));
+  def("upgrade.open", method(true, object({}), async () => {
+    if (!upgradeLed || !deps.stateDir) throw fail.conflict("the Upgrade chat is not available in this runtime");
+    const es = deps.engines.store;
+    const d = es.settings();
+    const res = await openUpgrade({
+      stateDir: deps.stateDir,
+      workspaces: deps.workspaces,
+      chats: deps.chats,
+      report: () => upgradeLed.report(true),
+      permissionsText: () => deps.permissions?.cleanupText((id) => deps.workspaces.get(id)?.name ?? id) ?? "",
+      lessonsText: () => deps.lessons?.todayText() ?? "Learned 0 new lessons today.",
+      ...(deps.upgradeTalk ? { summary: (report, chatId) => deps.upgradeTalk!.summary(report, chatId).text } : {}),
+      mode: deps.settings.get().default_mode,
+      pick: () => upgradePick(deps.settings.get(), { claudeInstalled: (() => { const c = es.claudePath(); return !!c && existsSync(c); })(), claudeModels: CLAUDE_MODELS, def: { engine: d.default_engine, ...(d.default_model ? { model: d.default_model } : {}), ...(d.default_effort ? { effort: d.default_effort } : {}) } }),
+    }).catch((e: unknown) => { throw fail.conflict(e instanceof Error ? e.message : String(e)); });
+    if (res.workspace_created) changed();
+    chatsChanged();
+    return res;
+  }));
   // What happened in a chat (files changed and read, commands and results, what was running at a stop),
   // kept by Opscode for hand-offs between engines. null when nothing has happened yet.
   def(
@@ -482,6 +568,34 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
           model: chat.model, effort: chat.effort } } : {}) };
     }),
   );
+
+  def("upgrade.shipStatus", method(true, object({ chat_id: id }), (p) => {
+    try { return { call_id: deps.restart?.source(p.chat_id)?.callId }; }
+    catch { return {}; }
+  }));
+  def("restart.take", method(true, object({}), () => deps.restart?.takeStartup() ?? { pending: false }));
+  def("ship.control", method(true, object({
+    key: str({ min: 64, max: 64 }),
+    action: oneOf("source", "work", "freeze", "thaw", "voice", "health", "resume", "note"),
+    chat_id: optional(id), call_id: optional(str({ min: 1, max: 300 })),
+    idle: optional(bool), session: optional(id), text: optional(str({ max: 3000 })), ask: optional(bool),
+    result: optional(object({ id, chatId: id, version: str({ max: 80 }), ok: bool, message: str({ max: 4000 }) })),
+  }), async (p) => {
+    const r = deps.restart;
+    if (!r) throw fail.conflict("Shipping is unavailable.");
+    r.checkKey(p.key);
+    switch (p.action) {
+      case "source": return p.chat_id ? r.source(p.chat_id, p.call_id) ?? null : null;
+      case "work": return r.work();
+      case "freeze": return r.freeze(p.idle === true);
+      case "thaw": r.thaw(); break;
+      case "voice": if (p.session) r.say(p.session, p.text ?? "", p.ask === true); break;
+      case "health": await r.health(); break;
+      case "resume": r.resume(p.result); break;
+      case "note": if (p.chat_id && p.text && p.call_id) r.announce(p.chat_id, p.text, p.call_id); break;
+    }
+    return null;
+  }));
 
   // ---- chats ----------------------------------------------------------------
   const mode = oneOf(...PERMISSION_MODES);
@@ -702,6 +816,22 @@ export function buildMethods(deps: MethodDeps): Map<string, AnyMethod> {
   // ---- memory ---------------------------------------------------------------
   const noteScope = str({ min: 1, max: 128 });
   const noteState = oneOf("kept", "draft");
+  def("permissions.list", method(true, object({}), () => ({
+    rules: (deps.permissions?.list() ?? []).map((rule) => ({
+      ...rule, project: rule.scope === "all" ? "All projects" : deps.workspaces.get(rule.scope)?.name ?? rule.scope,
+    })),
+  })));
+  def("permissions.delete", method(true, object({ id }), (p) => {
+    if (!deps.permissions?.delete(p.id)) throw fail.notFound("no such permission rule");
+    return { ok: true };
+  }));
+  def("chat.route_not_this", method(true, object({ chat_id: id, turn_id: id }), (p) => deps.turns.ruleNotForThis(p.chat_id, p.turn_id)));
+  def("lessons.list", method(true, object({ workspace_id: optional(id) }), (p) => ({ lessons: deps.lessons?.list(p.workspace_id) ?? [] })));
+  def("lessons.delete", method(true, object({ id }), (p) => {
+    if (!deps.lessons?.remove(p.id)) throw fail.notFound("no such lesson");
+    return { ok: true };
+  }));
+  def("lessons.reflect", method(true, object({ workspace_id: optional(id) }), async (p) => ({ learned: await deps.reflectLessons?.(p.workspace_id, true) ?? 0 })));
   def("memory.list", method(true, object({}), () => ({ notes: deps.memory.list() })));
   def(
     "memory.add",

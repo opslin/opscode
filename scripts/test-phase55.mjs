@@ -105,7 +105,7 @@ try {
   ask = await askOf(id);
   await C.call("turn.approve", { turn_id: id, call_id: ask.call_id, allow: true, choice: "temp" });
   await finished(id);
-  t.check("just this task: temporary, in the person's skills until the chat goes", /temporary/.test(dev("skill_install")[0]?.result ?? "") && existsSync(join(stateDir, "skills", "pdf-forms", "SKILL.md")));
+  t.check("for now: temporary, in the person's skills", /temporary/.test(dev("skill_install")[0]?.result ?? "") && existsSync(join(stateDir, "skills", "pdf-forms", "SKILL.md")));
   // it proved useful: ask again with keep → "all projects" makes it permanent in the same place
   id = await run(wa, chat, `keep it\n${lines(["skill_install", { source: "acme/skills", skill: "pdf-forms", keep: true }])}`);
   ask = await askOf(id);
@@ -122,7 +122,10 @@ try {
   await C.call("turn.approve", { turn_id: id, call_id: ask.call_id, allow: true });
   await finished(id);
   await C.call("chat.delete", { chat_id: chat.id });
-  t.check("a yes with no choice picked takes the narrowest one (just this task)", !existsSync(join(stateDir, "skills", "pdf-forms")));
+  // Temporary skills now stay until 30 days without use, so what shows "narrowest" is that it is listed as temporary.
+  const temporary = JSON.parse(readFileSync(join(stateDir, "skill-finder.json"), "utf8")).temp;
+  t.check("a yes with no choice picked takes the narrowest one (temporary, kept until 30 days unused)", !!temporary["pdf-forms"] && existsSync(join(stateDir, "skills", "pdf-forms")));
+  await C.call("skill.delete", { scope: "user", name: "pdf-forms" });
 
   // ---- no ------------------------------------------------------------------------------------------------------------------------
   chat = await mk(wa);

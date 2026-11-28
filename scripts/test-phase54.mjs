@@ -61,6 +61,7 @@ try {
   t.check("the sign-in finishes: server ready, signed in, tools listed", !!(await until(id, (x) => x.state === "ready" && x.signed_in)), JSON.stringify(await one(id)));
   s = await one(id);
   t.check("its tool is listed", s.tools.some((x) => x.name === "whoami"), JSON.stringify(s.tools));
+  t.check("the list says who is signed in", s.account === "person@example.test", JSON.stringify(s));
   t.check("an mcp.oauth.done event said ok", doneEvents(id).some((n) => n.params.ok === true), JSON.stringify(doneEvents(id)));
   const tokenCall = svc.tokenCalls.find((x) => x.grant_type === "authorization_code");
   t.check("the code was traded with the PKCE verifier, the redirect and the resource", !!tokenCall?.code_verifier && tokenCall.redirect_uri === q.redirect_uri && tokenCall.resource === svc.url && tokenCall.client_id === "client-1", JSON.stringify(tokenCall));
@@ -86,6 +87,7 @@ try {
   t.check("a revoked token is renewed with the refresh token and the call is repeated", (await one(id)).state === "ready" && svc.tokenCalls.filter((x) => x.grant_type === "refresh_token").length === refreshesBefore + 1, why(res));
   const newest = JSON.parse(readFileSync(join(stateDir, "mcp-oauth.json"), "utf8"))[id].tokens;
   t.check("the new tokens replace the old ones (the refresh token is rotated)", newest.access_token !== secret);
+  t.check("the account is still shown after a renewal that sends no ID token", (await one(id)).account === "person@example.test", JSON.stringify(await one(id)));
 
   // ---- refresh is refused: sign-in needed again -----------------------------------------------------------------------------------
   svc.failRefresh = true;
@@ -107,6 +109,7 @@ try {
   // ---- sign out ------------------------------------------------------------------------------------------------------------------------
   res = await C.call("mcp.oauth.sign_out", { id });
   s = await until(id, (x) => x.state === "error");
+  t.check("sign out forgets the account too", !s.account && !JSON.parse(readFileSync(join(stateDir, "mcp-oauth.json"), "utf8"))[id]?.account, JSON.stringify(s));
   t.check("sign out removes the tokens and the server asks for a sign-in", res.result && s.signed_in === false && s.needs_signin === true && !JSON.parse(readFileSync(join(stateDir, "mcp-oauth.json"), "utf8"))[id]?.tokens, why(res));
 
   // ---- cancel and deny -----------------------------------------------------------------------------------------------------------------

@@ -1,7 +1,8 @@
 // Builds the native helpers into dist/native (macOS only; needs Xcode's command-line tools).
 // opscode-sim: touches/keys/buttons for the iOS Simulator (see native/opscode-sim/main.m).
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, statSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 
 const root = new URL("..", import.meta.url).pathname;
@@ -50,6 +51,36 @@ if (process.platform !== "darwin") { console.log("native: skipped (not macOS)");
     } catch (e) {
       // Not fatal: computer use then falls back to screenshots and clicks by position.
       console.warn(`native: opscode-hands not built (${e.message}); computer use falls back to screenshots`);
+    }
+  }
+}
+// opscode-ctx: fast code search, outline and file listing (native/opscode-ctx, Rust, standard library only). Built into
+// dist/native like the others; Cargo's own output stays in native/opscode-ctx/target (not packaged, not committed).
+{
+  const dir = join(root, "native/opscode-ctx");
+  const cout = join(root, "dist/native/opscode-ctx");
+  const sources = ["Cargo.toml", "Cargo.lock", ...readdirSync(join(dir, "src")).map((name) => `src/${name}`)].map((p) => join(dir, p));
+  mkdirSync(join(root, "dist/native"), { recursive: true });
+  if (existsSync(cout) && sources.every((p) => statSync(cout).mtimeMs > statSync(p).mtimeMs)) console.log("native: opscode-ctx up to date");
+  else {
+    // An app started from the Dock has a short PATH, so rustup's own folder is looked in too.
+    const cargo = ["cargo", join(homedir(), ".cargo/bin/cargo")].find((bin) => { try { execFileSync(bin, ["--version"], { stdio: "ignore" }); return true; } catch { return false; } });
+    if (!cargo) {
+      rmSync(cout, { force: true }); // an older binary must not stay beside newer code
+      console.warn("native: opscode-ctx skipped (Rust is not installed); code search uses the slower built-in search");
+    } else {
+      try {
+        // No network and no crates: --offline --locked fails instead of reaching out.
+        execFileSync(cargo, ["build", "--release", "--offline", "--locked", "--manifest-path", join(dir, "Cargo.toml"), "--target-dir", join(dir, "target")], { stdio: "inherit", env: { ...process.env, PATH: `${join(homedir(), ".cargo/bin")}:${process.env.PATH ?? ""}` } });
+        rmSync(cout, { force: true }); // a fresh file: writing over a signed program that has run can get it killed by macOS
+        copyFileSync(join(dir, "target/release/opscode-ctx"), cout);
+        chmodSync(cout, 0o755);
+        execFileSync("codesign", ["--force", "--sign", "-", cout], { stdio: "inherit" });
+        console.log("native: built dist/native/opscode-ctx");
+      } catch (e) {
+        rmSync(cout, { force: true });
+        console.warn(`native: opscode-ctx not built (${e.message}); code search uses the slower built-in search`);
+      }
     }
   }
 }

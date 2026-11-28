@@ -1,9 +1,16 @@
+import { ResumeStore } from "./resume";
+import { RestartControl } from "./restartControl";
+import { UpgradeTalk } from "./upgradeTalk";
+import { buildReport } from "./report";
 // Runtime entry. Started by main with a JSON bootstrap on fd 3 (never argv/env):
 // reads it, opens the settings store, starts the session server on loopback,
 // prints READY_LINE, and exits cleanly on SIGTERM or if its parent disappears.
 
+import { PermissionStore } from "./permissions";
+import { isOpscodeRepo, upgradeTools, type UpgradeToolDeps } from "./upgrade";
+import { SelfChange } from "./selfchange";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { execFile } from "node:child_process";
 import { createReadStream, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { READY_LINE, type Bootstrap } from "../shared/protocol";
@@ -17,6 +24,7 @@ import { rootOf } from "./paths";
 import { McpManager } from "./mcp";
 import { ComputerStore, computerTools, makeDriver } from "./computer";
 import { Hands, ReplayStore, handsBin, handsDir, handsTools, parseInstant, runInstant, runReplay, type Step } from "./hands";
+import { LessonStore } from "./lessons";
 import { MemoryStore } from "./memory";
 import { ChatStore } from "./chats";
 import { PluginStore } from "./plugins";
@@ -34,7 +42,7 @@ import { CodexEngine } from "./engines/codex";
 import { AcpEngine } from "./engines/acp";
 import { EngineRefresher } from "./engines/refresh";
 import { LimitsStore } from "./engines/limits";
-import { opusBlocked } from "./chief/route";
+import { claudeOut, opusBlocked } from "./chief/route";
 import { AccountStore } from "./engines/accounts";
 import { UsageService } from "./usage";
 import { LibraryService } from "./library";
@@ -51,7 +59,6 @@ import { historyTool } from "./history";
 import { codeTools } from "./codeTools";
 import { webTools, type WebHost } from "./webTools";
 import { compileBrain } from "./brain";
-import { correctionsIn } from "./memory";
 import { DEVICES_MCP_PATH, DeviceGrants, devicesMcpHandler } from "./devices/mcp";
 import type { ToolScope } from "./turns";
 import { WorkspaceStore } from "./workspaces";
@@ -61,7 +68,9 @@ import { ImageGen, imageTool } from "./imagegen";
 import { AutoSwitch } from "./autoswitch";
 import { VoiceService } from "./voice";
 import { TtsService } from "./tts";
+import { SarvamService } from "./tts/sarvam";
 import { VoiceAgentService } from "./voiceagent";
+import { initJournal, jot, watchJournal, readJournal, localDay } from "./journal";
 
 process.title = "opscode-runtime";
 
@@ -104,19 +113,31 @@ function readBootstrap(): Promise<Bootstrap> {
   });
 }
 
+// Journal: a crash is recorded before the process goes. A monitor only watches: the runtime still exits as before.
+process.on("uncaughtExceptionMonitor", (err, origin) => {
+  jot({ kind: "crash", where: "runtime", message: `${origin}: ${err instanceof Error ? err.message : String(err)}`, ...(err instanceof Error && err.stack ? { stack: err.stack } : {}) });
+});
+
 async function main(): Promise<void> {
   const boot = await readBootstrap();
-  const settings = new SettingsStore(boot.stateDir); // creates the 0700 state dir
+  initJournal(boot.stateDir, log);
+  const settings: SettingsStore = new SettingsStore(boot.stateDir, () => sarvam.status().status === "connected"); // creates the 0700 state dir
   const workspaces = new WorkspaceStore(boot.stateDir);
   const providers = new ProviderStore(boot.stateDir);
   const memory = new MemoryStore(boot.stateDir);
+  const lessons = new LessonStore(boot.stateDir);
+  const permissions = new PermissionStore(boot.stateDir);
+  lessons.importDrafts(memory.list());
+  watchJournal((event) => { if (settings.get().memory_enabled) lessons.observe(event); });
   const chats = new ChatStore(boot.stateDir);
+  const resume = new ResumeStore(boot.stateDir);
   // What happened in each chat, for hand-offs between engines (docs/cross-engine-handoff-plan.md).
   const ledger = new LedgerStore(boot.stateDir, log);
   // Local voice input: Whisper Large-v3 Turbo Q5.
   const voice = new VoiceService((n) => broadcastRef(n), log, boot.stateDir);
-  // Read aloud: Kitten TTS in a worker process, started on first use (src/runtime/tts).
-  const tts = new TtsService(boot.stateDir, (n) => broadcastRef(n), log);
+  // Both speaking engines share the same sentence sessions and audio events.
+  const sarvam = new SarvamService(boot.stateDir, (n) => broadcastRef(n), () => settings.get().sarvam_voice);
+  const tts = new TtsService(boot.stateDir, (n) => broadcastRef(n), log, sarvam, () => settings.get());
   try { const gone = ledger.sweep(new Set(chats.list().map((c) => c.id))); if (gone) log(`ledger: removed ${gone} of deleted chats`); } catch (e) { log(`ledger sweep failed: ${String(e)}`); }
   const plugins = new PluginStore(boot.stateDir);
   const computer = { store: new ComputerStore(boot.stateDir), driver: makeDriver() };
@@ -229,6 +250,7 @@ async function main(): Promise<void> {
   let automations: AutomationRunner | undefined;
   let chief: ChiefManager | undefined;
   let voiceAgent: VoiceAgentService | undefined;
+  let restart: RestartControl | undefined;
   let devicesRef: DeviceBridge | undefined;
   let simsRef: IosSimulators | undefined;
 
@@ -250,8 +272,20 @@ async function main(): Promise<void> {
       // Web research for every engine: web_search and web_read over the first web connector that works (Firecrawl, then TinyFish).
       mcp.ownWeb = () => settings.get().web_research;
       const webHost: WebHost = { providers: () => mcp.webProviders(), call: (id, tool, args, signal) => mcp.call(id, tool, args, signal), on: () => mcp.webOn() };
+      // Upgrade can read diagnostics and manage an isolated copy of its source.
+      const selfChange = new SelfChange(boot.stateDir, (id) => turns?.isRunning(id) ?? false, (id) => { chats.forgetSession(id, true); });
+      for (const w of workspaces.list().filter((w) => isOpscodeRepo(w.path))) selfChange.cleanup(w.path);
+      // The live Upgrade conversation (voice and text): summary, approved fixes, readiness to ship, cleanup by talk.
+      const upgradeTalk = new UpgradeTalk({
+        stateDir: boot.stateDir, version: boot.appVersion, chats, selfChange, lessons, permissions,
+        projectName: (id) => workspaces.get(id)?.name ?? id,
+        repoOf: (chat) => { const ws = workspaces.get(chat.workspace_id); if (!ws) throw new Error("The Opscode project is gone."); return rootOf(ws); },
+        report: () => buildReport(boot.stateDir, { recheck: false }),
+      });
+      selfChange.onGate = (chatId, event) => voiceAgent?.upgradeGate(chatId, event);
+      const upgradeToolDeps: UpgradeToolDeps = { selfChange, reflectLessons: (wid) => reflectLessons(wid), lessonsText: () => lessons.todayText(), permissionsText: () => permissions.cleanupText((id) => workspaces.get(id)?.name ?? id), stateDir: boot.stateDir, appLogDir: join(dirname(boot.stateDir), "logs"), chats, ledger: (id) => ledger.get(id), workspaceName: (id) => workspaces.get(id)?.name ?? "?" };
       // The base tools every chat gets (browser, simulators, skills, checkpoints, images).
-      const baseTools = (scope: ToolScope): Tool[] => [...(devices.available() ? browserTools(devices, scope) : []), ...(sims?.hasDevices() ? [iosTool(sims, scope)] : []), ...skillFinderTools(skillFinder, scope), checkpointTool(ledger, scope), imageTool(imageGen), askTool(), historyTool((id) => chats.transcript(id), scope), ...codeTools(scope), ...webTools(scope, webHost)];
+      const baseTools = (scope: ToolScope): Tool[] => [...(devices.available() ? browserTools(devices, scope) : []), ...(sims?.hasDevices() ? [iosTool(sims, scope)] : []), ...skillFinderTools(skillFinder, scope), checkpointTool(ledger, scope), imageTool(imageGen), askTool(), historyTool((id) => chats.transcript(id), scope), ...codeTools(scope), ...webTools(scope, webHost), ...(chats.get(scope.chatId)?.upgrade ? upgradeTools(upgradeToolDeps, scope) : [])];
       // The person's own MCP servers (Firecrawl, TinyFish, GitHub, ...) as Opscode tools: one definition for every model. Approvals follow the
       // chat's permission mode, the same for the built-in agent (any provider) and for Claude Code and Codex.
       const userMcpTools = (short: boolean): Tool[] => mcp.agentTools(short).map(({ name, server, tool }) => ({
@@ -281,18 +315,14 @@ async function main(): Promise<void> {
         return [...own, ...baseTools(scope), ...userMcpTools(false)];
       };
       const memoryOn = (): boolean => settings.get().memory_enabled;
-      turns = new TurnManager({ ledger, secondReview: () => settings.get().second_review, autoModel: { codexModelIds: () => engines.codexModelIds(), codexInstalled: () => !!engines.codexPath(), opusBlocked: () => opusBlocked(limits.all().find((l) => l.engine === "claude-code")) }, freshSessionTokens: () => settings.get().fresh_session_tokens, toolOutputTokens: () => settings.get().tool_output_tokens, autoContinue: () => settings.get().auto_continue, doneCheckOn: () => settings.get().done_check, brainSource: (root) => compileBrain(root, { tasteFile: join(boot.stateDir, "taste.md") }), noAsk: (c) => (voiceAgent?.isWorkerChat(c.id) ? "Nobody can answer now: the person is talking with the voice agent, which reads your reply. Put the open question at the end of your reply." : undefined), accounts: { resolve: (e, c) => accounts.resolve(e, c), touch: (e, id) => accounts.touch(e, id), authFailed: (e, id) => void accounts.invalidate(e, id) }, autoSwitch: new AutoSwitch({ enabled: () => engines.settings().auto_switch, installed: (e) => !!(e === "claude-code" ? engines.claudePath() : engines.codexPath()), limits: () => limits.all(), limitsFor: (e, id) => limits.forAccount(e, id ?? "default"), accountOf: (e, c) => accounts.resolve(e, c) }), branches: branchRules, turnEnded: (chatId) => { skillFinder.touch(chatId); }, chatDeleted: (chatId) => { skillFinder.chatGone(chatId); }, agents: { catalog: (wid) => agentSet.list(wid).map((x) => ({ name: x.name, description: x.description })), get: (wid, name) => { const a = agentSet.get(wid, name); return a ? { name: a.def.name, access: a.def.access, body: a.def.body } : undefined; } }, skills: { catalog: (wid) => skillset.list(wid).map((x) => ({ name: x.name, description: x.description })), read: (wid, name) => skillset.get(wid, name)?.body, files: (wid) => skillset.files(wid) }, chats, defaultMode: () => settings.get().default_mode, extraTools: mcpTools, devices: { tools: deviceTools, grants: deviceGrants, url: () => `http://127.0.0.1:${boot.port}${DEVICES_MCP_PATH}` }, memory: {
+      turns = new TurnManager({ localReply: (chatId, text) => upgradeTalk.cleanup(chatId, text), resume, selfChange, permissions, lessons, lessonsOn: memoryOn, ledger, secondReview: () => settings.get().second_review, autoModel: { codexModelIds: () => engines.codexModelIds(), codexInstalled: () => !!engines.codexPath(), opusBlocked: () => opusBlocked(limits.all().find((l) => l.engine === "claude-code")), claudeOut: () => claudeOut(limits.all().find((l) => l.engine === "claude-code")) }, skillSearch: (term, wid) => skillFinder.suggest(term, wid, skillset.list(wid).map((x) => x.name)), skillUsed: (name) => skillFinder.used(name), briefedWorker: (c) => !!voiceAgent?.isWorkerChat(c.id), freshSessionTokens: () => settings.get().fresh_session_tokens, toolOutputTokens: () => settings.get().tool_output_tokens, autoContinue: () => settings.get().auto_continue, doneCheckOn: () => settings.get().done_check, brainSource: (root) => compileBrain(root, { tasteFile: join(boot.stateDir, "taste.md") }), noAsk: (c) => (voiceAgent?.isWorkerChat(c.id) ? "Nobody can answer now: the person is talking with the voice agent, which reads your reply. Put the open question at the end of your reply." : undefined), accounts: { resolve: (e, c) => accounts.resolve(e, c), touch: (e, id) => accounts.touch(e, id), authFailed: (e, id) => void accounts.invalidate(e, id) }, autoSwitch: new AutoSwitch({ enabled: () => engines.settings().auto_switch, installed: (e) => !!(e === "claude-code" ? engines.claudePath() : engines.codexPath()), limits: () => limits.all(), limitsFor: (e, id) => limits.forAccount(e, id ?? "default"), accountOf: (e, c) => accounts.resolve(e, c) }), branches: branchRules, turnEnded: (chatId) => { skillFinder.touch(chatId); }, chatDeleted: (chatId) => { skillFinder.chatGone(chatId); }, agents: { catalog: (wid) => agentSet.list(wid).map((x) => ({ name: x.name, description: x.description })), get: (wid, name) => { const a = agentSet.get(wid, name); return a ? { name: a.def.name, access: a.def.access, body: a.def.body } : undefined; } }, skills: { catalog: (wid) => skillset.list(wid).map((x) => ({ name: x.name, description: x.description })), read: (wid, name) => skillset.get(wid, name)?.body, files: (wid) => skillset.files(wid) }, chats, defaultMode: () => settings.get().default_mode, extraTools: mcpTools, devices: { tools: deviceTools, grants: deviceGrants, url: () => `http://127.0.0.1:${boot.port}${DEVICES_MCP_PATH}` }, memory: {
+        enabled: memoryOn,
+        stable: (wid) => memoryOn() ? memory.stablePrompt(wid) : "",
         prompt: (wid, query) => (memoryOn() ? (query === undefined ? memory.promptFor(wid) : memory.recall(wid, query).text) : ""),
         saveDraft: (wid, title, body) => {
           if (!memoryOn()) throw new Error("memory is turned off in Settings");
           memory.add({ scope: wid, title, body, state: "draft", source: { by: "chat" } });
           hub.broadcast({ method: "memory.changed", params: { notes: memory.list() } });
-        },
-        learn: (wid, chatId, text) => {
-          if (!memoryOn()) return;
-          let added = false;
-          for (const c of correctionsIn(text)) if (memory.learnDraft(wid, c, chatId)) added = true;
-          if (added) hub.broadcast({ method: "memory.changed", params: { notes: memory.list() } });
         },
       }, engine: (chat) => (chat.engine === "claude-code" ? claudeEngine : chat.engine === "codex" ? codexEngine : chat.engine === "antigravity" || chat.engine === "qoder" ? acpEngines[chat.engine] : providers.active() || chat.chief?.role === "home" || chat.voice ? agent : echo), workspace: (id) => workspaces.get(id) ?? chief?.homeWorkspace(id), rootOf, broadcast: hub.broadcast, log,
         observe: (ev) => { chief?.observe(ev); voiceAgent?.observe(ev); }, chiefBrain: (chat, turnId) => voiceAgent?.brain(chat, turnId) ?? chief?.brain(chat, turnId) });
@@ -302,6 +332,13 @@ async function main(): Promise<void> {
       // Voice mode: a front agent you talk to that briefs the worker chat (src/runtime/voiceagent, docs/voice-mode-plan.md).
       broadcastAct = (params) => hub.broadcast({ method: "computer.act", params });
       voiceAgent = new VoiceAgentService({
+        resumeNote: (note) => { try { resume.setVoice(note); } catch (e) { log(`voice resume notes: ${String(e)}`); } },
+        ...(boot.shipKey && process.send ? { shipWord: (chatId, session, action) => {
+          if (process.connected) process.send?.({ type: "ship-word", chatId, session, action }, () => {});
+        } } : {}),
+        upgrade: upgradeTalk,
+        permissions, learnLessons: (wid, chatId, text) => { if (memoryOn()) lessons.learn(wid, chatId, text); },
+        lessonTexts: (wid) => (memoryOn() ? lessons.list(wid).map((l) => l.text) : []),
         broadcast: hub.broadcast, log, voice, tts, turns: tm, chats,
         // The person's Mac for voice mode: the same tools, instant commands and learned tasks as chats.
         ...(hands ? { computer: {
@@ -316,7 +353,40 @@ async function main(): Promise<void> {
             if (await askAccess()) return "Computer use is on and Accessibility is allowed. It works from the next voice session (say End, then start again).";
             return "Computer use is on. System Settings → Accessibility is open: the person must turn on Opscode there themselves, then start voice mode again.";
           },
-          tools: (o) => handsTools(hands, computer.store, { key: o.key, onStep: o.onStep, onAct: (summary, at) => { o.onAct(summary); computerAct({ source: "voice" }).onAct(summary, at); }, onTarget: computerAct({ source: "voice" }).onTarget }),
+          tools: (o) => {
+            const activity = computerAct({ source: "voice" });
+            const semantic = handsTools(hands, computer.store, { key: o.key, onStep: o.onStep, onAct: (summary, at) => { o.onAct(summary); activity.onAct(summary, at); }, onTarget: activity.onTarget });
+            if (!computer.driver) return semantic;
+            const visual = computerTools(computer.driver, computer.store)
+              .filter((t) => t.def.name === "computer_screenshot" || t.def.name === "computer_click")
+              .map((t): Tool => {
+                const click = t.def.name === "computer_click";
+                return {
+                  ...t,
+                  def: click ? { ...t.def, name: "computer_click_at", description: "Click a visible point in the latest computer_screenshot. Afterward, take a new screenshot or read the app to verify the result." } : t.def,
+                  gate: async (i) => computer.store.enabled() ? t.gate!(i) : { rule: "deny", summary: t.describe(i).summary, reason: "Computer use is off in Opscode." },
+                  async run(i, ctx) {
+                    const { summary } = t.describe(i);
+                    const app = ctx.approvedApp;
+                    o.onAct(summary);
+                    activity.onAct(summary, { app });
+                    try {
+                      if (!click && process.env.OPSCODE_COMPUTER_DRIVER !== "mock" && (await hands.check()).screen === false) {
+                        throw new Error("macOS Screen Recording is off for Opscode. Enable it in System Settings → Privacy & Security → Screen & System Audio Recording.");
+                      }
+                      const result = await t.run(i, ctx);
+                      activity.onTarget({ app, ok: !result.is_error });
+                      return result;
+                    } catch (e) {
+                      const error = e instanceof Error ? e.message : String(e);
+                      activity.onTarget({ app, ok: false, error });
+                      return { output: error, is_error: true };
+                    }
+                  },
+                };
+              });
+            return [...semantic, ...visual];
+          },
           instant: async (text) => {
             const cmd = parseInstant(text);
             if (!cmd) return null;
@@ -357,6 +427,7 @@ async function main(): Promise<void> {
         // The voice agent opens and reads pages itself; "full" here only switches off the worker's approval cards, which a
         // hidden chat could not show. voiceagent/browser.ts adds its own rule for sites outside this computer.
         browser: (workspaceId, chatId) => (devices.available() ? browserTools(devices, { workspaceId, chatId, mode: () => "full" }) : undefined),
+        diagnostics: () => upgradeTools(upgradeToolDeps),
         // Research and memory for the agent: the same web host the chats use, the saved notes, a place to keep the project summary.
         web: () => webHost,
         notes: (wid) => memory.list().filter((n) => (n.scope === "global" || n.scope === wid) && (n.state === "kept" || n.pinned || /summary/i.test(n.title))).map((n) => ({ title: n.title, body: n.body, state: n.state, ...(n.kind ? { kind: n.kind } : {}), updated_at: n.updated_at })),
@@ -385,7 +456,6 @@ async function main(): Promise<void> {
         },
         log,
       });
-      automations.startScheduler();
       const runner = automations;
       chief = new ChiefManager({
         stateDir: boot.stateDir,
@@ -421,10 +491,40 @@ async function main(): Promise<void> {
       // Learn this Codex's model ids once (a short app-server, no model run), so a mode's Codex pick applies from the first worker.
       // Right after start the agents are read again in the background (the windows already have the last answer from disk).
       engineRefresher.revalidate(0);
-      cm.startTicker(Number(process.env.OPSCODE_CHIEF_TICK_MS) || undefined);
+      // Timed work waits while a new build is being health-checked: a turn cannot start then, so it would be marked failed.
+      const startTimed = (): void => { runner.startScheduler(); cm.startTicker(Number(process.env.OPSCODE_CHIEF_TICK_MS) || undefined); };
+      if (!boot.shipStartup) startTimed();
       hub.onHttp(CHIEF_MCP_PATH, chiefMcpHandler((token) => cm.toolsFor(token) ?? voiceAgent?.toolsFor(token), boot.appVersion));
       hub.onSessionClosed((sessionId) => t.sessionClosed(sessionId));
-      return buildMethods({ brain: { compile: (root) => compileBrain(root, { tasteFile: join(boot.stateDir, "taste.md") }), tasteGet: () => { try { return readFileSync(join(boot.stateDir, "taste.md"), "utf8"); } catch { return ""; } }, tasteSet: (text) => writeFileSync(join(boot.stateDir, "taste.md"), text, { mode: 0o600 }) }, branches: branchRules, version: boot.appVersion, settings, workspaces, terminals: t, turns, providers, memory, chats, plugins, skillset, agents: agentSet, actions: new ActionStore(boot.stateDir), engines: { store: engines, codex: codexEngine, acp: acpEngines, refresher: engineRefresher, limits, accounts }, imageGen, usage, library, leads, automations: () => automations as AutomationRunner, chief: () => chief as ChiefManager, mcp, computer, hands: { hands, replays, ready: handsReady, askAccess, known: (ok: boolean) => { axKnown = { ok, at: Date.now() }; }, steps: chatSteps, act: (p: Record<string, unknown>) => broadcastAct(p) }, voice, tts, voiceAgent: () => voiceAgent as VoiceAgentService, devices: () => devicesRef as DeviceBridge, ios: () => simsRef, broadcast: hub.broadcast });
+      // The report is built on demand; reflection also gets a daily timer so learning
+      // does not depend on somebody opening Upgrade. The store persists the daily guard.
+      const reflectLessons = async (workspaceId?: string, force = true): Promise<number> => {
+        if (!memoryOn() || !engines.claudePath()) return 0;
+        const ws = workspaceId ? workspaces.get(workspaceId) : workspaces.list()[0];
+        if (!ws) return 0;
+        const since = new Date(); since.setDate(since.getDate() - 30);
+        return lessons.reflect(readJournal(boot.stateDir, localDay(since), localDay()),
+          (prompt, model) => turns!.askLibrarian(ws.id, "lessons-reflect", prompt, new AbortController().signal, model), force);
+      };
+      const reflectDaily = (): void => { void reflectLessons(undefined, false).catch((e: unknown) => log(`lessons: ${String(e)}`)); };
+      const reflectTimer = setInterval(reflectDaily, 60 * 60_000); reflectTimer.unref();
+      const reflectStart = setTimeout(reflectDaily, 60_000); reflectStart.unref();
+      restart = new RestartControl({
+        onStarted: startTimed,
+        shipped: (result) => upgradeTalk.shipped(result),
+        key: boot.shipKey, startupPending: boot.shipStartup === true, turns: tm, resume, chats, selfChange, voiceAgent, voice,
+        root: (chatId) => {
+          const chat = chats.get(chatId);
+          const ws = chat?.upgrade && workspaces.get(chat.workspace_id);
+          return ws ? rootOf(ws) : undefined;
+        },
+        flush: () => {
+          chats.flush();
+          if (chats.saveError) throw new Error("Could not save chats before restarting.");
+          ledger.flush();
+        },
+      });
+      return buildMethods({ upgradeTalk, restart, permissions, lessons, reflectLessons, stateDir: boot.stateDir, brain: { compile: (root) => compileBrain(root, { tasteFile: join(boot.stateDir, "taste.md") }), tasteGet: () => { try { return readFileSync(join(boot.stateDir, "taste.md"), "utf8"); } catch { return ""; } }, tasteSet: (text) => writeFileSync(join(boot.stateDir, "taste.md"), text, { mode: 0o600 }) }, branches: branchRules, version: boot.appVersion, settings, workspaces, terminals: t, turns, providers, memory, chats, plugins, skillset, agents: agentSet, actions: new ActionStore(boot.stateDir), engines: { store: engines, codex: codexEngine, acp: acpEngines, refresher: engineRefresher, limits, accounts }, imageGen, usage, library, leads, automations: () => automations as AutomationRunner, chief: () => chief as ChiefManager, mcp, computer, hands: { hands, replays, ready: handsReady, askAccess, known: (ok: boolean) => { axKnown = { ok, at: Date.now() }; }, steps: chatSteps, act: (p: Record<string, unknown>) => broadcastAct(p) }, voice, tts, sarvam, voiceAgent: () => voiceAgent as VoiceAgentService, devices: () => devicesRef as DeviceBridge, ios: () => simsRef, broadcast: hub.broadcast });
     },
     log,
   );
@@ -436,6 +536,7 @@ async function main(): Promise<void> {
     log(`stopping (${why})`);
     automations?.stopScheduler();
     chief?.stopTicker();
+    try { restart?.preserve(); } catch (e) { log(`resume notes: ${String(e)}`); }
     turns?.abortAll();
     ledger.flush();
     mcp.closeAll();
@@ -459,11 +560,13 @@ async function main(): Promise<void> {
     }
   }, 2000).unref();
 
+  if (!boot.shipStartup) restart?.resume();
   process.stdout.write(`${READY_LINE} ${server.port}\n`);
   log(`listening on ws://${boot.host}:${server.port}/session/v1`);
 }
 
 main().catch((err) => {
+  jot({ kind: "crash", where: "runtime", message: `fatal: ${err instanceof Error ? err.message : String(err)}`, ...(err instanceof Error && err.stack ? { stack: err.stack } : {}) });
   process.stderr.write(`[runtime] fatal: ${err instanceof Error ? err.message : String(err)}\n`);
   process.exit(1);
 });

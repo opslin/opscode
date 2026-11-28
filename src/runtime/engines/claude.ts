@@ -6,7 +6,8 @@
 // Text streams back as deltas; each tool call becomes a card; anything that
 // needs permission shows the card's Allow / Deny.
 
-import { permissionFor, WRITE_TOOLS } from "./safety";
+import { WRITE_TOOLS } from "./safety";
+import { decideForHost, hardFloor, type PermissionRequest } from "../permissions";
 import { skillsNote } from "./skillsNote";
 import { spawnProgram } from "../proc";
 import { existsSync, readdirSync } from "node:fs";
@@ -18,7 +19,7 @@ import type { AccountStore } from "./accounts";
 import { workerStartFlags } from "./startcost";
 import { DEVICES_MCP } from "../devices/mcp";
 import { inlineImage } from "../attachments";
-import { guardBranch } from "./branchGuard";
+import { guardBranch, guarded } from "./branchGuard";
 import { SKILL_FINDER_NOTE } from "../skillFinder";
 import { CHECKPOINT_NOTE } from "../checkpoint";
 import { IMAGE_NOTE } from "../imageNote";
@@ -30,12 +31,13 @@ import { QUESTION_NOTE, claudeAnswers, normalizeQuestions, resultText, type AskR
 export const CHIEF_MCP = "opscode_chief";
 // Read only is "default" with the writing tools switched off (not Claude Code's plan mode, which saves a
 // plan file); Opscode then answers each request itself (engines/safety.ts).
-const MODE: Record<PermissionMode, string> = { read: "default", supervised: "default", auto_edits: "acceptEdits", auto: "acceptEdits", full: "bypassPermissions" };
+const MODE: Record<PermissionMode, string> = { read: "default", supervised: "default", auto_edits: "acceptEdits", auto: "acceptEdits", full: "acceptEdits" };
 const clip = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n)}…` : s);
 
 /** How long Opscode keeps Claude Code's input open for a background job that reports nothing, and after the last one ends. */
 const BG_IDLE_MS = Number(process.env.OPSCODE_CLAUDE_BG_IDLE_MS) || 30 * 60_000;
 const BG_SETTLE_MS = Number(process.env.OPSCODE_CLAUDE_BG_SETTLE_MS) || 20_000;
+const CLOSED_PERMISSION = /Tool permission request failed:.*(?:AbortError|Stream closed)/i;
 /** A background command meant to keep running (a dev server, a watcher, following a log): not worth waiting for. */
 const LONG_LIVED = /\b(dev|start|serve|server|watch|preview|tail\s+-[fF]|logs\s+-f|--watch|nodemon|ngrok|simulator|emulator)\b/i;
 export function longLived(call: { name: string; input: Record<string, unknown> } | undefined): boolean {
@@ -132,7 +134,11 @@ export class ClaudeCodeEngine implements Engine {
     const mode = host.mode();
     const chief = host.chief;
     const args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio", "--permission-mode", chief ? "default" : MODE[mode]];
-    if (mode === "full" && !chief) args.push("--dangerously-skip-permissions");
+    if (!chief) {
+      // Ask rules send tool calls to stdio even when a native mode would approve them first.
+      const ask = ["Bash", "Read", "Edit", "MultiEdit", "Write", "Glob", "Grep", "NotebookEdit"];
+      args.push("--settings", JSON.stringify({ permissions: { ask } }));
+    }
     if (mode === "read" && !chief) args.push("--disallowedTools", WRITE_TOOLS.join(","));
     if (chat.model) args.push("--model", chat.model);
     if (chat.effort) args.push("--effort", chat.effort);
@@ -148,13 +154,22 @@ export class ClaudeCodeEngine implements Engine {
       // Opscode's browser (and later simulators) over MCP. Opscode decides modes and approvals for these
       // tools itself, so Claude Code is told they are allowed and does not ask a second time.
       if (host.devices) args.push("--mcp-config", JSON.stringify({ mcpServers: { [DEVICES_MCP]: { type: "http", url: host.devices.url, headers: { Authorization: `Bearer ${host.devices.token}` } } } }), "--allowedTools", `mcp__${DEVICES_MCP}`);
+      // TurnManager snapshots fixed notes; per-message recall and lessons arrive in input.text.
       const notes = [host.brain?.text ?? "", host.memory ? `Notes the user keeps for this work (follow them as the user's own words):\n${host.memory}` : "", "When the user writes @path, they mean that file or folder in this project.", FILE_LINK_NOTE, STEP_NOTE, repoNote(host.root), host.devices?.note ?? "", skillsNote(host.skillFiles ?? [])].filter(Boolean).join("\n\n");
       args.push("--append-system-prompt", notes);
     }
 
     const account = host.account ?? "default";
     const child = spawnProgram(bin, args, { cwd: host.root, env: this.accounts ? this.accounts.env("claude-code", account) : cleanEnv(), stdio: ["pipe", "pipe", "pipe"] });
-    const send = (m: unknown): void => { if (!child.stdin.destroyed) child.stdin.write(`${JSON.stringify(m)}\n`); };
+    const send = (m: unknown): void => { if (child.stdin.writable) child.stdin.write(`${JSON.stringify(m)}\n`); };
+    const retryPermission = "Claude Code closed the permission request. Retry the turn to ask again.";
+    const pending = new Map<string, { callId: string; cancel(): void }>();
+    const closedCalls = new Set<string>();
+    let permissionError = false;
+    const sendPermission = (m: unknown): Promise<boolean> => new Promise((resolve) => {
+      if (!child.stdin.writable || child.stdin.writableEnded) return resolve(false);
+      child.stdin.write(`${JSON.stringify(m)}\n`, (err) => resolve(!err));
+    });
     let stderr = "";
     child.stderr.on("data", (d: Buffer) => (stderr = (stderr + d.toString("utf8")).slice(-2000)));
     child.stdin.on("error", () => {});
@@ -173,14 +188,15 @@ export class ClaudeCodeEngine implements Engine {
     // when one of them ends, and then may ask permission again: its input must stay open until they are done.
     const inputs = new Map<string, { name: string; input: Record<string, unknown> }>(); // tool_use id -> call
     const bg = new Map<string, string>(); // task id -> what it is
+    let hadBackground = false;
     let idle = false; // the last thing Claude Code sent was a `result`
     let bgTimer: NodeJS.Timeout | null = null;
     const closeInput = (): void => { if (bgTimer) clearTimeout(bgTimer); bgTimer = null; if (!child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.end(); };
     const holdOrClose = (): void => {
       if (bgTimer) clearTimeout(bgTimer);
-      if (!idle) { bgTimer = null; return; }
+      if (!idle || pending.size) { bgTimer = null; return; }
       // Nothing left in the background: give Claude a moment to answer a job that just ended, then close.
-      if (!bg.size) { bgTimer = setTimeout(closeInput, BG_SETTLE_MS); bgTimer.unref(); return; }
+      if (!bg.size) { bgTimer = setTimeout(closeInput, hadBackground ? BG_SETTLE_MS : 0); bgTimer.unref(); return; }
       bgTimer = setTimeout(() => {
         emit(`\n\n(Opscode stopped waiting: ${[...bg.values()].join(", ")} sent nothing for ${BG_IDLE_MS >= 60_000 ? `${Math.round(BG_IDLE_MS / 60_000)} minutes` : `${Math.round(BG_IDLE_MS / 1000)} seconds`}.)`);
         closeInput();
@@ -188,8 +204,21 @@ export class ClaudeCodeEngine implements Engine {
       bgTimer.unref();
     };
     let usage = { ...(chat.usage ?? { input_tokens: 0, output_tokens: 0, cached_tokens: 0 }) };
+    // Each request's own usage (by message id): what a turn cost when it is ended before Claude Code reports a total.
+    const heard = new Map<string, Record<string, number>>();
+    // A request that used a server tool (the advisor, web search) reports the sum of several passes: the context is what the
+    // last pass of the chat's own model held, not the sum.
+    const lastPass = (u: Record<string, number>): Record<string, number> | undefined => {
+      const passes = (u as unknown as { iterations?: unknown }).iterations;
+      return Array.isArray(passes) ? (passes as (Record<string, number> & { type?: string })[]).filter((x) => x?.type === undefined || (x.type as unknown) === "message").at(-1) : undefined;
+    };
+    const contextOf = (u: Record<string, number>): number => { const x = lastPass(u) ?? u; return (x.input_tokens ?? 0) + (x.cache_read_input_tokens ?? 0) + (x.cache_creation_input_tokens ?? 0) + (x.output_tokens ?? 0); };
 
+    const turnSignal = input.signal;
+    const cancelPermissions = (): void => { for (const request of pending.values()) request.cancel(); };
+    child.stdin.on("close", cancelPermissions);
     const onAbort = (): void => {
+      cancelPermissions();
       child.kill("SIGINT");
       setTimeout(() => { if (child.exitCode === null) child.kill("SIGTERM"); }, 2000).unref();
     };
@@ -200,7 +229,10 @@ export class ClaudeCodeEngine implements Engine {
       if (taskEvent) {
         if (m.subtype === "task_started" && typeof m.task_id === "string") {
           const call = typeof m.tool_use_id === "string" ? inputs.get(m.tool_use_id) : undefined;
-          if (!longLived(call)) bg.set(m.task_id, clip(String(m.description || call?.name || "a background job"), 60));
+          if (!longLived(call)) {
+            hadBackground = true;
+            bg.set(m.task_id, clip(String(m.description || call?.name || "a background job"), 60));
+          }
         } else if (m.subtype === "task_notification" && typeof m.task_id === "string") bg.delete(m.task_id);
         holdOrClose(); // while idle: a job that ended (or reported progress) restarts the wait
       } else if (m.type !== "result" && idle) { idle = false; holdOrClose(); } // Claude Code is working again
@@ -217,7 +249,12 @@ export class ClaudeCodeEngine implements Engine {
           emit(d.text);
         }
       } else if (m.type === "assistant") {
-        const msg = m.message as { content?: Record<string, unknown>[] } | undefined;
+        const msg = m.message as { id?: string; usage?: Record<string, number>; content?: Record<string, unknown>[] } | undefined;
+        // The context of this request, before its tool calls are looked at (a helper's context is its own).
+        if (msg?.usage && !m.parent_tool_use_id) {
+          heard.set(String(msg.id ?? heard.size), msg.usage);
+          host.contextUsed?.(contextOf(msg.usage));
+        }
         for (const b of msg?.content ?? []) {
           if (b.type === "text" && !streamed && !m.parent_tool_use_id && typeof b.text === "string") emit(b.text);
           if (b.type === "tool_use" && typeof b.id === "string") inputs.set(b.id, { name: String(b.name), input: (b.input ?? {}) as Record<string, unknown> });
@@ -237,7 +274,14 @@ export class ClaudeCodeEngine implements Engine {
           for (const b of msg.content as Record<string, unknown>[]) {
             if (b.type !== "tool_result" || typeof b.tool_use_id !== "string" || !cards.has(b.tool_use_id)) continue;
             const out = typeof b.content === "string" ? b.content : Array.isArray(b.content) ? (b.content as Record<string, unknown>[]).map((x) => (x.type === "text" ? String(x.text) : `[${String(x.type)}]`)).join("\n") : "";
-            host.toolEnd(b.tool_use_id, { output: out, is_error: b.is_error === true });
+            const closed = CLOSED_PERMISSION.test(out);
+            if (closed) {
+              permissionError = true;
+              const call = inputs.get(b.tool_use_id);
+              if (!closedCalls.has(b.tool_use_id)) host.recordApproval?.(call?.name ?? "tool",
+                typeof call?.input.command === "string" ? call.input.command : undefined, "failed", "auto");
+            }
+            host.toolEnd(b.tool_use_id, { output: closed ? retryPermission : out, is_error: closed || b.is_error === true });
           }
         }
       } else if (m.type === "control_request") {
@@ -245,6 +289,7 @@ export class ClaudeCodeEngine implements Engine {
         const rid = m.request_id;
         if (req?.subtype === "can_use_tool" && chief) {
           // A Chief asks nobody: its own tools are pre-allowed, anything else is refused.
+          host.recordApproval?.(String(req.tool_name), undefined, "deny", "auto");
           send({ type: "control_response", response: { subtype: "success", request_id: rid, response: { behavior: "deny", message: "A Manager has only its own tools." } } });
         } else if (req?.subtype === "can_use_tool" && req.tool_name === "AskUserQuestion") {
           // Claude Code's own question tool: Opscode shows the question card and sends back the person's answers.
@@ -258,42 +303,63 @@ export class ClaudeCodeEngine implements Engine {
           } else {
             send({ type: "control_response", response: { subtype: "success", request_id: rid, response: { behavior: "allow", updatedInput: { ...input, answers } } } });
           }
+        } else if (req?.subtype === "can_use_tool" && turnSignal.aborted) {
+          // The turn was ended: a request still in the queue runs nothing.
+          send({ type: "control_response", response: { subtype: "success", request_id: rid, response: { behavior: "deny", message: "The turn has ended." } } });
         } else if (req?.subtype === "can_use_tool") {
           const id = typeof req.tool_use_id === "string" ? req.tool_use_id : `perm-${String(rid)}`;
-          // Reading, searching, read-only queries and local tests need no question; in read only, anything else is refused.
-          // A new git branch is the person's call (own card; the project's branch rule may already answer).
-          if (String(req.tool_name) === "Bash" && typeof (req.input as { command?: unknown } | undefined)?.command === "string") {
-            if (!cards.has(id)) {
-              cards.add(id);
-              const d = describe("Bash", (req.input ?? {}) as Record<string, unknown>);
-              host.toolStart({ call_id: id, tool: "Bash", summary: d.summary, detail: d.detail }, false);
-            }
-            const b = await guardBranch(host, id, String((req.input as { command: string }).command));
-            if (b) {
-              send({ type: "control_response", response: { subtype: "success", request_id: rid, response: b.allow ? { behavior: "allow", updatedInput: req.input ?? {} } : { behavior: "deny", message: b.message ?? "The user denied this action." } } });
-              if (!b.allow) host.toolEnd(id, { output: b.message ?? "The user chose not to create a new branch.", is_error: true, denied: true });
+          const tool = String(req.tool_name);
+          const input = (req.input ?? {}) as Record<string, unknown>;
+          const request: PermissionRequest = { tool, input, ...(tool === "Bash" && typeof input.command === "string" ? { command: input.command } : {}), profile: "claude" };
+          const key = String(rid);
+          let cancelled = false;
+          let finishCancel!: (allow: boolean) => void;
+          const cancelledAnswer = new Promise<boolean>((resolve) => { finishCancel = resolve; });
+          pending.set(key, { callId: id, cancel() {
+            cancelled = true;
+            closedCalls.add(id);
+            host.failApproval?.(id);
+            finishCancel(false);
+          } });
+          const respond = async (allow: boolean, message = "The user denied this action.") => {
+            if (cancelled || !(await sendPermission({ type: "control_response", response: {
+              subtype: "success", request_id: rid,
+              response: allow ? { behavior: "allow", updatedInput: input } : { behavior: "deny", message },
+            } }))) {
+              if (!turnSignal.aborted) {
+                permissionError = true;
+                if (cards.has(id)) host.toolEnd(id, { output: retryPermission, is_error: true });
+              }
               return;
             }
+            if (!allow && cards.has(id)) host.toolEnd(id, { output: message, is_error: true, denied: true });
+          };
+          try {
+            const verdict = decideForHost(host, request);
+            // The branch card is a separate choice about where to work.
+            if (request.command !== undefined && guarded(host, request.command, verdict !== "deny" && !hardFloor(request, host.root))) {
+              if (!cards.has(id)) {
+                cards.add(id);
+                host.toolStart({ call_id: id, tool, ...describe(tool, input) }, false);
+              }
+              const branch = await Promise.race([guardBranch(host, id, request.command), cancelledAnswer.then(() => ({ allow: false, message: retryPermission, checkCommand: false }))]);
+              if (branch && (!branch.allow || !branch.checkCommand)) { await respond(branch.allow, branch.message); return; }
+            }
+            if (verdict !== "ask") {
+              host.recordApproval?.(tool, request.command, verdict, "auto");
+              await respond(verdict === "allow", host.mode() === "read" ? "This chat is read only." : "A permission rule refused this action.");
+              return;
+            }
+            if (!cards.has(id)) {
+              cards.add(id);
+              host.toolStart({ call_id: id, tool, ...describe(tool, input) }, false);
+            }
+            const allowed = await Promise.race([host.askApproval(id, { ...describe(tool, input), permissionRequest: request }), cancelledAnswer]);
+            await respond(allowed);
+          } finally {
+            pending.delete(key);
+            holdOrClose();
           }
-          const verdict = permissionFor(host.mode(), String(req.tool_name), (req.input ?? {}) as Record<string, unknown>, host.root, host.trusted?.() ?? false);
-          if (verdict === "allow") {
-            send({ type: "control_response", response: { subtype: "success", request_id: rid, response: { behavior: "allow", updatedInput: req.input ?? {} } } });
-            return;
-          }
-          if (verdict === "deny") {
-            const why = "This chat is read only: it can read, search and run read-only checks, but not change files, data or servers.";
-            send({ type: "control_response", response: { subtype: "success", request_id: rid, response: { behavior: "deny", message: why } } });
-            if (cards.has(id)) host.toolEnd(id, { output: why, is_error: true, denied: true });
-            return;
-          }
-          if (!cards.has(id)) {
-            cards.add(id);
-            const d = describe(String(req.tool_name), (req.input ?? {}) as Record<string, unknown>);
-            host.toolStart({ call_id: id, tool: String(req.tool_name), summary: d.summary, detail: d.detail }, false);
-          }
-          const allowed = await host.askApproval(id);
-          send({ type: "control_response", response: { subtype: "success", request_id: rid, response: allowed ? { behavior: "allow", updatedInput: req.input ?? {} } : { behavior: "deny", message: "The user denied this action." } } });
-          if (!allowed) host.toolEnd(id, { output: "The user denied this action.", is_error: true, denied: true });
         } else {
           send({ type: "control_response", response: { subtype: "error", request_id: rid, error: `Opscode does not handle ${String(req?.subtype)}` } });
         }
@@ -303,10 +369,10 @@ export class ClaudeCodeEngine implements Engine {
           input_tokens: usage.input_tokens + (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0),
           output_tokens: usage.output_tokens + (u.output_tokens ?? 0),
           cached_tokens: usage.cached_tokens + (u.cache_read_input_tokens ?? 0),
+          cache_write: (usage.cache_write ?? 0) + (u.cache_creation_input_tokens ?? 0),
         };
-        const iters = Array.isArray((u as unknown as { iterations?: unknown[] }).iterations) ? ((u as unknown as { iterations: Record<string, number>[] }).iterations) : [];
-        const last = iters.at(-1);
-        if (last) usage.context_tokens = (last.input_tokens ?? 0) + (last.cache_read_input_tokens ?? 0) + (last.cache_creation_input_tokens ?? 0) + (last.output_tokens ?? 0);
+        const last = lastPass(u);
+        if (last) usage.context_tokens = contextOf(last);
         // modelUsage: { "<model id>": { contextWindow, ... } } names the model that answered and its window.
         const mu = m.modelUsage && typeof m.modelUsage === "object" ? Object.entries(m.modelUsage as Record<string, Record<string, unknown>>) : [];
         const main = mu.sort((a, b) => Number(b[1]?.outputTokens ?? 0) - Number(a[1]?.outputTokens ?? 0))[0];
@@ -319,7 +385,7 @@ export class ClaudeCodeEngine implements Engine {
         host.setEngineState({ ...(typeof m.session_id === "string" ? { engine_session: m.session_id } : {}), usage });
         result = { is_error: m.is_error === true || (typeof m.subtype === "string" && m.subtype.startsWith("error")), text: typeof m.result === "string" ? m.result : "" };
         // An error ends the turn; otherwise wait while a background job may still wake Claude Code up.
-        if (result.is_error || !bg.size) closeInput();
+        if (result.is_error) { cancelPermissions(); closeInput(); }
         else { idle = true; holdOrClose(); }
       }
     };
@@ -335,6 +401,8 @@ export class ClaudeCodeEngine implements Engine {
     await new Promise<void>((resolve, reject) => {
       let buf = "";
       let chain = Promise.resolve();
+      let closed = false;
+      const cancelled = new Set<string>();
       child.stdout.on("data", (d: Buffer) => {
         buf += d.toString("utf8");
         let i: number;
@@ -344,15 +412,49 @@ export class ClaudeCodeEngine implements Engine {
           if (!line) continue;
           let m: Record<string, unknown>;
           try { m = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
-          chain = chain.then(() => handle(m)).catch(() => {});
+          if (m.type === "control_cancel_request") {
+            const key = String(m.request_id);
+            const request = pending.get(key);
+            if (request) request.cancel(); else cancelled.add(key);
+            continue;
+          }
+          // Some versions report a dropped request as a tool result instead of cancelling its control message.
+          // That result must release the card before it can reach the ordered parser.
+          if (pending.size && m.type === "user" && CLOSED_PERMISSION.test(line)) {
+            const blocks = (m.message as { content?: unknown } | undefined)?.content;
+            if (Array.isArray(blocks)) for (const block of blocks) {
+              if (block?.type !== "tool_result" || !CLOSED_PERMISSION.test(JSON.stringify(block.content) ?? "")) continue;
+              for (const request of pending.values()) if (request.callId === block.tool_use_id) request.cancel();
+            }
+          }
+          if (m.type === "result" && (m.is_error === true || String(m.subtype).startsWith("error"))) cancelPermissions();
+          // Cancel a pending card before waiting for the parser queue on process exit.
+          chain = chain.then(() => {
+            if (m.type === "control_request" && (closed || cancelled.delete(String(m.request_id)))) {
+              if (!turnSignal.aborted) permissionError = true;
+              return;
+            }
+            return handle(m);
+          }).catch(() => {});
         }
       });
       child.on("error", (e) => reject(new Error(`could not start Claude Code: ${e.message}`)));
       child.on("close", (code) => {
+        closed = true;
+        cancelPermissions();
         if (bgTimer) clearTimeout(bgTimer);
         void chain.then(() => {
           input.signal.removeEventListener("abort", onAbort);
+          if (input.signal.aborted && !result && heard.size) {
+            // Ended before the total came: count what the requests reported (output is only partly known).
+            const sum = (key: string): number => [...heard.values()].reduce((n, u) => n + (u[key] ?? 0), 0);
+            const last = [...heard.values()].at(-1)!;
+            const final = lastPass(last) ?? last;
+            usage = { ...usage, input_tokens: usage.input_tokens + sum("input_tokens") + sum("cache_creation_input_tokens"), output_tokens: usage.output_tokens + sum("output_tokens"), cached_tokens: usage.cached_tokens + sum("cache_read_input_tokens"), cache_write: (usage.cache_write ?? 0) + sum("cache_creation_input_tokens"), context_tokens: contextOf(last), cache_tokens: (final.cache_read_input_tokens ?? 0) + (final.cache_creation_input_tokens ?? 0), reported_at: new Date().toISOString() };
+            host.setEngineState({ usage });
+          }
           if (input.signal.aborted) return resolve();
+          if (permissionError || CLOSED_PERMISSION.test(result?.text ?? "")) return reject(new Error(retryPermission));
           if (result?.is_error) return reject(new Error(result.text || "Claude Code reported an error"));
           if (!result) return reject(new Error(`Claude Code stopped (code ${code})${stderr.trim() ? `: ${stderr.trim().split("\n").slice(-3).join(" ")}` : ""}`));
           resolve();

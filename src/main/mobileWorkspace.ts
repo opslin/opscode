@@ -104,19 +104,26 @@ export class MobileWorkspace {
     switch (body.op) {
       case "voice.settings": {
         const [{ settings }, locales, tts] = await Promise.all([
-          client.call<{ settings: { voice_locale: string; tts_locale: string; voice_tts_voice: string } }>("settings.get", {}),
+          client.call<{ settings: { voice_locale: string; tts_locale: string; voice_tts_voice: string; tts_engine: string; sarvam_voice: string } }>("settings.get", {}),
           client.call<{ speech: string[] }>("voice.locales", {}),
           client.call<{ installed: boolean; languages: string[]; voices: { id: string; name: string; language: string }[] }>("tts.status", {}),
         ]);
-        return { settings: { voice_locale: settings.voice_locale, tts_locale: settings.tts_locale, voice_tts_voice: settings.voice_tts_voice }, speech: locales.speech, installed: tts.installed, languages: tts.languages, voices: tts.voices };
+        return { settings: { voice_locale: settings.voice_locale, tts_locale: settings.tts_locale, voice_tts_voice: settings.tts_engine === "sarvam" ? settings.sarvam_voice : settings.voice_tts_voice, tts_engine: settings.tts_engine, sarvam_voice: settings.sarvam_voice }, speech: locales.speech, installed: tts.installed, languages: tts.languages, voices: tts.voices };
       }
       case "voice.settings.set": {
         const field = body.field, value = body.value;
-        if (typeof value !== "string" || typeof field !== "string" || !["voice_locale", "tts_locale", "voice_tts_voice"].includes(field)) throw new Error("Choose a valid voice setting.");
+        if (typeof value !== "string" || typeof field !== "string" || !["voice_locale", "tts_locale", "voice_tts_voice", "sarvam_voice", "tts_engine"].includes(field)) throw new Error("Choose a valid voice setting.");
+        if (field === "tts_engine") {
+          if (value !== "local" && value !== "sarvam") throw new Error("Choose Local or Sarvam.");
+          await client.call("settings.set", { patch: { tts_engine: value } });
+          return { ok: true };
+        }
+        const { settings } = await client.call<{ settings: { tts_engine: string } }>("settings.get", {});
+        const target = field === "voice_tts_voice" && settings.tts_engine === "sarvam" ? "sarvam_voice" : field;
         const info = field === "voice_locale" ? await client.call<{ speech: string[] }>("voice.locales", {}) : await client.call<{ languages: string[]; voices: { id: string }[] }>("tts.status", {});
-        const valid = field === "voice_locale" ? value === "auto" || ("speech" in info && info.speech.includes(value)) : field === "tts_locale" ? value === "auto" || ("languages" in info && info.languages.includes(value)) : value === "" || ("voices" in info && info.voices.some((voice) => voice.id === value));
+        const valid = field === "voice_locale" ? value === "auto" || ("speech" in info && info.speech.includes(value)) : field === "tts_locale" ? ["auto", "en", "hi", "hinglish"].includes(value) : (target !== "sarvam_voice" && value === "") || ("voices" in info && info.voices.some((voice) => voice.id === value));
         if (!valid) throw new Error("Choose an available language or voice.");
-        await client.call("settings.set", { patch: { [field]: value } });
+        await client.call("settings.set", { patch: { [target]: value } });
         return { ok: true };
       }
       case "voice.start": {
@@ -410,9 +417,9 @@ export class MobileWorkspace {
     }
     if (kind === "agent") {
       if (event.session !== voice.session) return;
-      if (!["say_start", "stop_audio", "partial", "heard", "say", "ended", "state", "error"].includes(String(event.ev))) return;
+      if (!["say_start", "stop_audio", "partial", "heard", "say", "ended", "state", "error", "tts_problem"].includes(String(event.ev))) return;
       if (event.ev === "say_start" && typeof event.tts === "string") voice.tts = event.tts;
-      event = { ev: event.ev, session: event.session, ...(typeof event.tts === "string" ? { tts: event.tts } : {}), ...(typeof event.text === "string" ? { text: event.text.slice(0, 4000) } : {}), ...(typeof event.state === "string" ? { state: event.state.slice(0, 80) } : {}), ...(typeof event.why === "string" ? { why: event.why.slice(0, 200) } : {}), ...(typeof event.message === "string" ? { message: event.message.slice(0, 500) } : {}) };
+      event = { ev: event.ev === "tts_problem" ? "error" : event.ev, session: event.session, ...(typeof event.code === "string" ? { code: event.code } : {}), ...(typeof event.tts === "string" ? { tts: event.tts } : {}), ...(typeof event.text === "string" ? { text: event.text.slice(0, 4000) } : {}), ...(typeof event.state === "string" ? { state: event.state.slice(0, 80) } : {}), ...(typeof event.why === "string" ? { why: event.why.slice(0, 200) } : {}), ...(typeof event.message === "string" ? { message: event.message.slice(0, 500) } : {}) };
     } else if (!voice.tts || event.session !== voice.tts) return;
     const append = (value: Record<string, unknown>) => {
       if (voice.events.length >= 200) { this.stopVoice(); return; }

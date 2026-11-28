@@ -188,7 +188,7 @@ function setMode(next, why = "") {
     if (why === "hover" || why === "summon" || why === "click") play("open");
     markChange();
   }
-  if (mode !== "open" && document.activeElement === ta) ta.blur();
+  if (mode !== "open" && (document.activeElement === ta || document.activeElement?.classList.contains("talk-type"))) document.activeElement.blur();
   layout();
   if (mode === "open") requestAnimationFrame(() => layout());
 }
@@ -440,7 +440,10 @@ function render() {
   composer.hidden = talking;
   hint.hidden = talking;
   if (talking) {
+    if (talk.composing) return; // it repaints when the word is finished
+    const keepTyping = talk.holdTyping();
     list.replaceChildren(talk.view(fresh));
+    keepTyping();
     fresh = false;
     measureMarquees();
     return;
@@ -474,7 +477,10 @@ function render() {
   const recent = f.sessions.filter((s) => s.status === "idle").slice(0, Math.max(0, 5 - working.length - finished.length));
   if (needs.length) {
     kids.push(h("div", { class: "sect stagger", style: `--i:${i++}` }, "Needs you"));
-    for (const s of needs) for (const a of s.approvals.slice(0, 2)) kids.push(approvalCard(s, a, i++));
+    for (const s of needs) {
+      if (s.approvals.length) for (const a of s.approvals.slice(0, 2)) kids.push(approvalCard(s, a, i++));
+      else kids.push(row(s, i++));
+    }
   }
   if (working.length) { kids.push(h("div", { class: "sect stagger", style: `--i:${i++}` }, "Working")); for (const s of working) kids.push(row(s, i++)); }
   if (finished.length) {
@@ -507,7 +513,7 @@ function approvalCard(s, a, i) {
     ? [h("button", { class: "wbtn", type: "button", onclick: deny }, "Deny"), ...a.choices.slice(0, 3).map((ch, k) => h("button", { class: `wbtn${k === 0 ? " lit" : ""}`, type: "button", title: ch.hint ?? "", onclick: (e) => allow(e, { choice: ch.id }) }, ch.label))]
     : [
       h("button", { class: "wbtn", type: "button", onclick: deny }, "Deny"),
-      h("button", { class: "wbtn", type: "button", title: "Allow, and don't ask again for this in this project", onclick: (e) => allow(e, { remember: "allow" }) }, "Always"),
+      ...(a.branch || a.permission ? [h("button", { class: "wbtn", type: "button", onclick: (e) => allow(e, { remember: "allow" }) }, "Always")] : []),
       h("button", { class: "wbtn lit", type: "button", onclick: (e) => allow(e) }, "Allow"),
     ];
   return h("div", { class: "card stagger", style: `--i:${i}` },
@@ -517,6 +523,7 @@ function approvalCard(s, a, i) {
       h("span", { class: "tag" }, led("needs"), "Approval")),
     h("div", { class: "what" }, h("b", {}, a.tool.replace(/_/g, " ")), a.summary ? ` · ${a.summary}` : ""),
     a.detail ? h("pre", {}, a.detail) : null,
+    a.permission ? h("div", { class: "what" }, a.permission.label + (a.permission.suggested ? "?" : "")) : null,
     h("div", { class: "btns" }, ...btns),
   );
 }
@@ -525,7 +532,7 @@ function row(s, i) {
   const now = Date.now();
   const time = s.status === "working" && s.started_at ? ago(now - s.started_at) : s.ended_at ? `${ago(now - s.ended_at)} ago` : "";
   const acts = [];
-  acts.push(h("button", { class: "ibtn", type: "button", title: "Reply from here", html: ICON.reply, onclick: (e) => { e.stopPropagation(); if (!guarded(e)) return; replyTo = s.chat_id; renderComposer(); ta.focus(); } }));
+  if (s.engine !== "sarvam") acts.push(h("button", { class: "ibtn", type: "button", title: "Reply from here", html: ICON.reply, onclick: (e) => { e.stopPropagation(); if (!guarded(e)) return; replyTo = s.chat_id; renderComposer(); ta.focus(); } }));
   if (s.status === "working" && s.turn_id) acts.push(h("button", { class: "ibtn", type: "button", title: "Stop", html: ICON.stop, onclick: (e) => { e.stopPropagation(); if (guarded(e)) bridge.act({ type: "stop", turn_id: s.turn_id }); } }));
   if (s.unseen) acts.push(h("button", { class: "ibtn", type: "button", title: "Dismiss", html: ICON.x, onclick: (e) => { e.stopPropagation(); if (guarded(e)) bridge.act({ type: "seen", chat_id: s.chat_id }); } }));
   const side = h("div", { class: "side" }, h("span", { class: "tm", "data-start": s.status === "working" ? s.started_at ?? "" : "" }, time), h("div", { class: "acts" }, ...acts));
@@ -608,6 +615,8 @@ ta.addEventListener("keydown", (e) => {
   else if (e.key === "Escape") { e.preventDefault(); if (voice.on) return voiceCancel(); if (ta.value) { ta.value = ""; autosize(); renderComposer(); return; } summoned = false; ta.blur(); play("close"); setMode("closed"); }
 });
 window.addEventListener("keydown", (e) => { if (e.key === "Escape" && mode === "open" && document.activeElement !== ta) { summoned = false; setMode("closed"); } });
+// While talking, just start typing: the letters land in the talk box.
+window.addEventListener("keydown", (e) => { if (talk.on && mode === "open" && e.key.length === 1 && e.key !== " " && !e.metaKey && !e.ctrlKey && !e.altKey && !e.target.closest?.("input, textarea")) talk.type(); });
 send.addEventListener("click", (e) => { if (guarded(e)) submit(); });
 
 function submit() {

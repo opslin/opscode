@@ -1,3 +1,4 @@
+import { engineControl, sarvamKeyCard, voiceGroups, voiceEngine } from './sarvam.js';
 // Settings page: left nav (in the sidebar) + one section at a time.
 // Sections: General, Appearance, Models & keys, Memory, MCP servers, Keyboard.
 
@@ -8,12 +9,15 @@ import { MODES } from "./modes.js";
 import { confirmDialog, showDialog, closeDialog } from "./dialogs.js";
 import { checking, engineCard, reloadAccounts } from "./accounts.js";
 import { startCapture, micMessage } from "./voicecapture.js";
+import { engineMark, modelName, openModelPicker } from "./modelpicker.js";
 
 export const SECTIONS = [
   { id: "general", label: "General", icon: "sliders", keywords: "name awake sleep app version runtime voice microphone dictation speech language" },
+  { id: "voice", label: "Voice", icon: "sliders", keywords: "sarvam speaking microphone language key credits" },
   { id: "devices", label: "Devices", icon: "monitor", keywords: "android phone pair qr code internet relay connection disconnect" },
   { id: "appearance", label: "Appearance", icon: "sun", keywords: "theme light dark text size density font" },
   { id: "models", label: "Models & keys", icon: "chat", keywords: "api key provider anthropic openai model base url gateway openrouter ollama secret" },
+  { id: "permissions", label: "Permissions", icon: "sliders", keywords: "approval rules allow ask forbid project deploy" },
   { id: "memory", label: "Memory", icon: "file", keywords: "notes remember brief draft pin scope" },
   { id: "mcp", label: "MCP servers", icon: "link", keywords: "mcp server tools plugin connector url command" },
   { id: "skills", label: "Skills", icon: "file", keywords: "skill steps slash command reusable instructions import" },
@@ -57,7 +61,8 @@ function general() {
           const next = e.target.value;
           if (next === "full" && !(await confirmDialog({ title: "Start new chats with full access?", body: "Agents will edit files and run commands without asking, in every new chat. They still cannot leave a project's folder.", confirm: "Use full access", danger: true }))) { e.target.value = state.settings.default_mode; return; }
           void patch({ default_mode: next });
-        } }, ...MODES.map((m) => h("option", { value: m.id, selected: m.id === s.default_mode }, m.label))))),
+        } }, ...MODES.map((m) => h("option", { value: m.id, selected: m.id === s.default_mode }, m.label)))),
+      row("Upgrade chat model", "The Upgrade button (⌘U) opens a chat that works on Opscode itself. Auto = Claude Code with its strongest model (Opus) when it is installed, else your default model.", upgradeModel(s))),
     group("Voice", ...voiceRows(s)),
     group("This app",
       row("Keep this computer awake", "While agents are working.", toggle(s.keep_awake, (on) => patch({ keep_awake: on }), "Keep awake")),
@@ -65,6 +70,23 @@ function general() {
       row("Runtime", state.conn === "ready" ? "Connected." : `Status: ${state.conn}.`, h("code", {}, hello ? `${hello.version} · protocol ${hello.protocol_revision}` : "—")),
       row("Electron / Chromium / Node", null, h("code", {}, `${v.electron ?? "—"} / ${v.chrome ?? "—"} / ${v.node ?? "—"}`))),
   ];
+}
+
+/** What the Upgrade chat runs on (runtime upgrade.ts upgradePick): the setting, or Auto. */
+function upgradeAuto() {
+  const cc = (state.engines ?? []).find((e) => e.id === "claude-code" && e.found);
+  if (cc) return { engine: "claude-code", model: cc.models.find((m) => /opus/i.test(m.id))?.id };
+  const es = state.engineSettings ?? {};
+  return { engine: es.default_engine ?? "api", model: es.default_model || undefined };
+}
+function upgradeModel(s) {
+  const auto = !s.upgrade_engine;
+  const value = auto ? upgradeAuto() : { engine: s.upgrade_engine, model: s.upgrade_model || undefined, effort: s.upgrade_effort || undefined };
+  const btn = h("button", { class: "btn btn-sm", type: "button", "aria-label": "Upgrade chat model", onclick: () => openModelPicker(btn, {
+    value,
+    onChange: (v) => void patch({ upgrade_engine: v.engine, upgrade_model: v.engine === "api" ? "" : v.model ?? "", upgrade_effort: v.effort ?? "" }).then(() => { if (v.engine === "api" && v.provider) void state.client.call("provider.select", { id: v.provider }).catch((e) => toast(e.message)); }),
+  }) }, engineMark(value.engine), `${auto ? "Auto · " : ""}${modelName(value)}`, icon("chevron-down", "icon chip-caret"));
+  return h("div", { class: "set-inline" }, btn, auto ? null : h("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => void patch({ upgrade_engine: "", upgrade_model: "", upgrade_effort: "" }) }, "Use Auto"));
 }
 
 function appearance() {
@@ -682,7 +704,34 @@ function devices() {
   ];
 }
 
-const BUILDERS = { general, devices, appearance, models, memory, mcp, skills, agents, plugins, computer, import: importPage, keyboard };
+function permissions() {
+  const list = h("div", { class: "set-card", role: "region", "aria-label": "Saved permission rules" },
+    row("Loading permissions…", null, null));
+  const date = (value) => value ? new Date(value).toLocaleString() : "—";
+  const load = async () => {
+    try {
+      const { rules } = await state.client.call("permissions.list", {});
+      list.replaceChildren(...(rules.length ? rules.map((rule) => {
+        const pattern = rule.pattern.join(" ");
+        const remove = h("button", { class: "btn btn-ghost btn-sm", type: "button", "aria-label": `Delete rule for ${pattern}`, onclick: async () => {
+          remove.disabled = true;
+          try { await state.client.call("permissions.delete", { id: rule.id }); await load(); }
+          catch (e) { remove.disabled = false; toast(e.message); }
+        } }, "Delete");
+        return row(h("code", { style: "overflow-wrap:anywhere" }, pattern),
+          h("div", {}, h("div", {}, `${rule.decision} · ${rule.project} · ${rule.uses} uses`),
+            h("div", {}, rule.source), h("div", {}, `Last used ${date(rule.last_used)} · ${rule.expires ? `Expires ${date(rule.expires)}` : "No expiry"}`)), remove);
+      }) : [row("No saved rules", null, null)]));
+    } catch (e) {
+      list.replaceChildren(row("Could not load permissions", e.message,
+        h("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => void load() }, "Retry")));
+    }
+  };
+  void load();
+  return [header("Permissions", "Rules and task grants saved for your projects."), list];
+}
+
+const BUILDERS = { voice: () => [header("Voice", "Local listening and your choice of speaking voice."), group("Voice", ...voiceRows(state.settings))], general, devices, appearance, models, permissions, memory, mcp, skills, agents, plugins, computer, import: importPage, keyboard };
 
 // ---- page -----------------------------------------------------------------------------------
 let host = null;
@@ -879,30 +928,37 @@ function voiceRows(s) {
     input.replaceChildren(...languageOptions(r.speech, current, "English + Hindi (auto)"));
   }).catch(() => {});
 
-  const outputLanguage = s.tts_locale ?? "auto";
+  const outputLanguage = s.tts_locale ?? "en";
   const output = h("select", { class: "input select", "aria-label": "Spoken reply language", onchange: (e) => void patch({ tts_locale: e.target.value }) },
-    ...languageOptions(["en", "hi"], outputLanguage, "Same as I speak"));
-  const voice = h("select", { class: "input select", "aria-label": "Speaking voice", onchange: (e) => void patch({ tts_voice: e.target.value }) },
-    h("option", { value: "auto" }, "Automatic"));
+    ...[["en", "English (recommended)"], ["hinglish", "Hinglish"], ["hi", "Hindi"], ["auto", "Same as I speak"]].map(([id, label]) => h("option", { value: id, selected: id === outputLanguage }, label)));
+  const voice = h("select", { class: "input select", "aria-label": "Speaking voice", onchange: (e) => void patch({ [voiceEngine() === "sarvam" ? "sarvam_voice" : "tts_voice"]: e.target.value }) }, h("option", {}, "Loading voices…"));
+  const loadVoices = async () => {
+    try {
+      const st = await state.client.call("tts.status", {});
+      const remote = st.engine === "sarvam";
+      const selected = remote ? state.settings.sarvam_voice : state.settings.tts_voice;
+      voice.replaceChildren(...(remote ? [] : [h("option", { value: "auto", selected: selected === "auto" }, "Automatic")]),
+        ...(remote ? voiceGroups : st.languages.map(lang => [voiceLanguageName(lang), v => v.language === lang])).map(([label, filter]) => h("optgroup", { label },
+          ...st.voices.filter(filter).map(v => h("option", { value: v.id, selected: v.id === selected }, `${v.name}${v.style ? ` · ${v.style}` : ""}`)))));
+    } catch { voice.replaceChildren(h("option", {}, "Could not load voices")); }
+  };
+  void loadVoices();
   const speed = h("select", { class: "input select", "aria-label": "Read-aloud speed", onchange: (e) => void patch({ tts_speed: Number(e.target.value) }) },
     ...[1, 1.25, 1.5, 1.75].map((v) => h("option", { value: String(v), selected: v === (s.tts_speed ?? 1) }, `${v}×`)));
-  void state.client.call("tts.status", {}).then((st) => {
-    output.replaceChildren(...languageOptions(st.languages, outputLanguage, "Same as I speak"));
-    const languages = outputLanguage === "auto" ? st.languages : [outputLanguage];
-    voice.append(...languages.map((language) => h("optgroup", { label: voiceLanguageName(language) },
-      ...st.voices.filter((v) => v.language === language).map((v) => h("option", { value: v.id, selected: v.id === s.tts_voice }, v.name)))));
-  }).catch(() => {});
 
   return [
+    row("Speaking voice", h("span", {}, "Local: Kitten TTS 2 Mini · on this Mac, free. Sarvam: Bulbul V4 Flash · ", h("span", { class: "sv-mono" }, "₹2"), " per ", h("span", { class: "sv-mono" }, "1,000"), " characters."), engineControl(loadVoices)),
+    sarvamKeyCard(),
+    ...(voiceEngine() === "local" ? [modelControl("tts", "Kitten TTS 2 Mini")] : []),
+    row("Spoken reply language", "English keeps software words in English. Hinglish speaks Hindi but keeps every software word in English.", output),
+    row("Voice", voiceEngine() === "sarvam" ? "Used by Voice Mode. This is the same voice as the picker in the Voice Mode chat box." : "Default voice for each language. The Agent voice picker can set a separate voice for Voice Mode.", voice),
+    row("Read-aloud speed", "Playback speed for chat replies.", speed),
     modelControl("voice", "Whisper Large-v3 Turbo Q5"),
+    row("Say back before starting", "Before a worker starts on more than a small change, the voice agent says what it understood and waits for your yes.", toggle(s.voice_say_back !== false, (on) => patch({ voice_say_back: on }), "Say back before starting")),
     row("Listen in other apps", "Voice Mode pauses the microphone while another app is in front, so what you say to someone else or to another tool is not taken as a request. Turn this on to keep listening.", toggle(s.voice_background === true, (on) => patch({ voice_background: on }), "Listen in other apps")),
     row("Only my voice", "Voice Mode ignores the TV, people nearby and other voices. It compares each sentence with a voiceprint you record once; the voiceprint stays on this computer.", toggle(s.voice_only_me !== false, (on) => patch({ voice_only_me: on }), "Only my voice")),
     voicePrintControl(),
     row("How strict", "Relaxed lets more through (use it if your own voice is being ignored). Strict ignores anything that is not clearly you.", segmented(s.voice_strictness ?? "normal", [["loose", "Relaxed"], ["normal", "Normal"], ["strict", "Strict"]], (v) => patch({ voice_strictness: v }), "How strict")),
     row("Microphone language", "Used for dictation, voice notes, and Voice Mode. English + Hindi (auto) understands English, Hindi and the two mixed. Picking one language listens for that language only.", input),
-    modelControl("tts", "Kitten TTS 2 Mini"),
-    row("Spoken reply language", "Voice Mode answers in this language. Same as I speak: Hindi gets Hindi, English gets English, a mix gets a mix.", output),
-    row("Speaking voice", "Default voice for each language. The Agent voice picker can set a separate voice for Voice Mode.", voice),
-    row("Read-aloud speed", "Playback speed for chat replies.", speed),
   ];
 }

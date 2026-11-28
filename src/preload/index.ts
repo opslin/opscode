@@ -39,6 +39,9 @@ const api = {
   closeWindow: (): void => ipcRenderer.send(CH.CLOSE_WINDOW),
   showWindow: (): void => ipcRenderer.send(CH.SHOW_WINDOW),
 
+  shipReady: (): void => ipcRenderer.send(CH.SHIP_READY),
+  ship: (chatId: string, callId: string): Promise<void> => ipcRenderer.invoke(CH.SHIP, chatId, callId),
+
   mobile: {
     status: () => ipcRenderer.invoke(CH.MOBILE_DEVICES, "status"),
     pair: () => ipcRenderer.invoke(CH.MOBILE_DEVICES, "pair"),

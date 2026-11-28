@@ -1,3 +1,4 @@
+import { helperCrashed } from "./records";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, rmSync, rmdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -8,6 +9,7 @@ import { WHISPER_ENGINE, WHISPER_FILES, WHISPER_LANGUAGES } from "./voice/whispe
 import { MAX_OTHERS, SPEAKER_BYTES, SPEAKER_FILES, clearVoiceprint, loadVoiceprint, saveVoiceprint, speakerDir, speakerInstalled, thresholdFor, type Strictness } from "./voice/speaker";
 import { randomUUID } from "node:crypto";
 import type { RpcNotification } from "../shared/protocol";
+import { jot } from "./journal";
 
 export interface VoiceStatus {
   helper: boolean;
@@ -188,9 +190,11 @@ export class VoiceService {
     });
     p.stderr?.on("data", (d: Buffer) => this.log(`voice: ${String(d).trim().slice(0, 300)}`));
     p.stdin?.on("error", (e) => this.log(`voice: ${e.message}`));
-    p.on("close", (code) => {
+    p.on("close", (code, signal) => {
       if (this.proc !== p) return;
       this.proc = null;
+      // An idle helper can stop cleanly; only an abnormal exit is a crash.
+      if (helperCrashed(code, signal)) jot({ kind: "crash", where: "helper", message: `voice helper exited (code ${code}${signal ? `, ${signal}` : ""})` });
       for (const w of this.waiters.splice(0)) w.resolve({ ev: "error", code: "helper_exit", message: `The voice helper stopped (${code}).` });
       this.onEvent({ ev: "error", code: "helper_exit", message: "The voice helper stopped." });
     });
@@ -231,6 +235,16 @@ export class VoiceService {
     }
     if (s.sink) { try { s.sink(fixed); } catch (err) { this.log(`voice: listener failed: ${err instanceof Error ? err.message : String(err)}`); } return; }
     this.broadcast({ method: "voice.event", params: { session: s.id, ...fixed } });
+  }
+
+  isRecording(): boolean { return this.session !== null; }
+
+  async checkHelper(): Promise<void> {
+    const whisper = usesWhisper();
+    if (whisper && !localVoiceAvailable()) throw new Error(LOCAL_VOICE_ERROR);
+    // A newly installed app can take longer on its first start (macOS checks the new files).
+    const r = await this.ask({ cmd: whisper ? "ping" : "status" }, whisper ? "pong" : "status", 20_000);
+    if (r.ev === "error") throw new Error(String(r.message ?? "The voice helper could not start."));
   }
 
   async status(): Promise<VoiceStatus> {

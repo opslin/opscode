@@ -45,6 +45,8 @@ interface Record_ {
   scope?: string;
   tokens?: Tokens;
   signed_in_at?: string;
+  /** Who is signed in (the email, else the user name), for display only. Never used to decide access. */
+  account?: string;
 }
 interface Flow { server: Server; state: string; cancel(reason: string): void; done: Promise<void> }
 
@@ -85,6 +87,23 @@ export function parseChallenge(header: string | null | undefined): Record<string
 /** "https://h/p" + "/.well-known/x" -> "https://h/.well-known/x/p" (path inserted, as RFC 8414 and 9728 say). */
 const wellKnown = (base: string, name: string): string => { const u = new URL(base); const path = u.pathname === "/" ? "" : u.pathname.replace(/\/+$/, ""); return `${u.origin}/.well-known/${name}${path}`; };
 
+/** The name to show for a set of OpenID claims: the email, else the user name. */
+function accountName(claims: unknown): string | undefined {
+  if (!isRecord(claims)) return undefined;
+  for (const k of ["email", "preferred_username", "name"]) {
+    const v = claims[k];
+    if (typeof v === "string") { const s = v.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 120); if (s) return s; }
+  }
+  return undefined;
+}
+/** The claims inside an ID token. Read for display only: the token came straight from the service's token address. */
+function idTokenAccount(idToken: unknown): string | undefined {
+  if (typeof idToken !== "string") return undefined;
+  const part = idToken.split(".")[1];
+  if (!part) return undefined;
+  try { return accountName(JSON.parse(Buffer.from(part, "base64url").toString("utf8"))); } catch { return undefined; }
+}
+
 export interface OAuthHooks {
   /** A flow ended: ok, or the reason it did not. */
   done(id: string, ok: boolean, error?: string): void;
@@ -107,10 +126,10 @@ export class McpOAuth {
 
   private save(): void { writeJsonAtomic(this.file, this.data); }
 
-  status(id: string, serverUrl?: string): { signed_in: boolean; signing_in: boolean; expires_at?: string } {
+  status(id: string, serverUrl?: string): { signed_in: boolean; signing_in: boolean; expires_at?: string; account?: string } {
     const r = this.data[id];
     const ok = !!r?.tokens && (!serverUrl || sameOrigin(r.server_url, serverUrl));
-    return { signed_in: ok, signing_in: this.flows.has(id), ...(ok && r.tokens?.expires_at ? { expires_at: new Date(r.tokens.expires_at).toISOString() } : {}) };
+    return { signed_in: ok, signing_in: this.flows.has(id), ...(ok && r.account ? { account: r.account } : {}), ...(ok && r.tokens?.expires_at ? { expires_at: new Date(r.tokens.expires_at).toISOString() } : {}) };
   }
 
   has(id: string): boolean { return !!this.data[id]?.tokens; }
@@ -139,8 +158,9 @@ export class McpOAuth {
     if (!r?.tokens?.refresh_token || !r.client) { if (r?.tokens) { delete r.tokens; this.save(); } return undefined; }
     try {
       const body = new URLSearchParams({ grant_type: "refresh_token", refresh_token: r.tokens.refresh_token, client_id: r.client.client_id, resource: r.resource });
-      const t = await this.tokenRequest(r, body, localServer(r.server_url));
+      const { account, ...t } = await this.tokenRequest(r, body, localServer(r.server_url));
       r.tokens = { ...t, refresh_token: t.refresh_token ?? r.tokens.refresh_token };
+      if (account) r.account = account;
       this.save();
       return r.tokens.access_token;
     } catch (e) {
@@ -156,6 +176,7 @@ export class McpOAuth {
     if (!this.data[id]) return false;
     delete this.data[id].tokens;
     delete this.data[id].signed_in_at;
+    delete this.data[id].account;
     this.save();
     return true;
   }
@@ -323,8 +344,10 @@ export class McpOAuth {
         try {
           const { code: authCode } = await Promise.race([code, aborted]);
           const body = new URLSearchParams({ grant_type: "authorization_code", code: authCode, redirect_uri: redirect, client_id: client!.client_id, code_verifier: verifier, resource: d.resource });
-          const tokens = await Promise.race([this.tokenRequest(rec, body, local), aborted]);
+          const { account, ...tokens } = await Promise.race([this.tokenRequest(rec, body, local), aborted]);
           rec.tokens = tokens;
+          const who = account ?? (await this.userInfo(rec, tokens, local));
+          if (who) rec.account = who;
           rec.signed_in_at = new Date(this.now()).toISOString();
           this.data[id] = rec;
           this.save();
@@ -353,7 +376,19 @@ export class McpOAuth {
 
   // ---- token endpoint -------------------------------------------------------------------------------------------------------
 
-  private async tokenRequest(r: Record_, body: URLSearchParams, local: boolean): Promise<Tokens> {
+  /** For services that send no ID token: asks the sign-in service who this is. A failure only means no name is shown. */
+  private async userInfo(r: Record_, tokens: Tokens, local: boolean): Promise<string | undefined> {
+    if (!/(^|\s)(openid|email|profile)(\s|$)/.test(r.scope ?? tokens.scope ?? "")) return undefined;
+    try {
+      const meta = await this.getJson(`${r.issuer.replace(/\/+$/, "")}/.well-known/openid-configuration`, local);
+      const url = checkEndpoint(meta.userinfo_endpoint, "account address", local);
+      if (!sameOrigin(url, r.issuer)) return undefined;
+      const res = await this.fetchImpl(url, { method: "GET", headers: { authorization: `Bearer ${tokens.access_token}`, accept: "application/json" }, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS), redirect: "error" });
+      return res.ok ? accountName(JSON.parse((await res.text()).slice(0, MAX_BODY))) : undefined;
+    } catch { return undefined; }
+  }
+
+  private async tokenRequest(r: Record_, body: URLSearchParams, local: boolean): Promise<Tokens & { account?: string }> {
     const headers: Record<string, string> = { "content-type": "application/x-www-form-urlencoded", accept: "application/json" };
     const c = r.client;
     if (c?.auth_method === "client_secret_basic" && c.client_secret) headers.authorization = `Basic ${Buffer.from(`${encodeURIComponent(c.client_id)}:${encodeURIComponent(c.client_secret)}`).toString("base64")}`;
@@ -373,7 +408,8 @@ export class McpOAuth {
       if (typeof j.access_token !== "string" || !j.access_token) throw new OAuthFailed("The service did not send an access token.", "token_refused");
       if (typeof j.token_type === "string" && j.token_type.toLowerCase() !== "bearer") throw new OAuthFailed("The service sent a token type Opscode does not use.", "token_refused");
       const expires = typeof j.expires_in === "number" && j.expires_in > 0 ? this.now() + j.expires_in * 1000 : typeof j.expires_in === "string" && Number(j.expires_in) > 0 ? this.now() + Number(j.expires_in) * 1000 : undefined;
-      return { access_token: j.access_token, ...(typeof j.refresh_token === "string" ? { refresh_token: j.refresh_token } : {}), ...(expires ? { expires_at: expires } : {}), ...(typeof j.scope === "string" ? { scope: j.scope } : {}) };
+      const account = idTokenAccount(j.id_token);
+      return { ...(account ? { account } : {}), access_token: j.access_token, ...(typeof j.refresh_token === "string" ? { refresh_token: j.refresh_token } : {}), ...(expires ? { expires_at: expires } : {}), ...(typeof j.scope === "string" ? { scope: j.scope } : {}) };
     } catch (e) {
       if (e instanceof OAuthFailed) throw e;
       throw new OAuthFailed(`Could not reach the service to finish signing in (${e instanceof Error ? e.message : String(e)}).`, "network");

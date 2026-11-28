@@ -39,6 +39,9 @@ export class MemoryStore {
     ensurePrivateDir(stateDir);
     this.file = join(stateDir, "memory.json");
     this.notes = this.load();
+    let changed = false;
+    for (const n of this.notes) if (n.state === "draft" && !n.title?.trim()) { n.title = draftTitle(n.body); changed = true; }
+    if (changed) this.save();
   }
 
   private load(): Note[] {
@@ -47,7 +50,7 @@ export class MemoryStore {
     const out: Note[] = [];
     for (const n of raw) {
       if (
-        isRecord(n) && typeof n.id === "string" && typeof n.title === "string" && typeof n.body === "string" && typeof n.scope === "string" &&
+        isRecord(n) && typeof n.id === "string" && (typeof n.title === "string" || (n.state === "draft" && n.title === undefined)) && typeof n.body === "string" && typeof n.scope === "string" &&
         (n.state === "kept" || n.state === "draft") && typeof n.pinned === "boolean" && typeof n.created_at === "string" && typeof n.updated_at === "string"
       ) out.push(n as unknown as Note);
     }
@@ -69,7 +72,7 @@ export class MemoryStore {
     if (this.notes.length >= NOTE_LIMITS.COUNT) throw new Error(`at most ${NOTE_LIMITS.COUNT} notes; forget some first`);
     const now = new Date().toISOString();
     if (o.kind !== undefined && !NOTE_KINDS.includes(o.kind)) throw new Error(`kind must be one of ${NOTE_KINDS.join(", ")}`);
-    const note: Note = { id: randomUUID(), title: (o.title ?? "").trim(), body, scope: o.scope, state: o.state ?? "kept", pinned: o.pinned ?? false, created_at: now, updated_at: now, checked_at: now, ...(o.kind ? { kind: o.kind } : {}), source: o.source ?? { by: "you" } };
+    const note: Note = { id: randomUUID(), title: (o.title ?? "").trim() || (o.state === "draft" ? draftTitle(body) : ""), body, scope: o.scope, state: o.state ?? "kept", pinned: o.pinned ?? false, created_at: now, updated_at: now, checked_at: now, ...(o.kind ? { kind: o.kind } : {}), source: o.source ?? { by: "you" } };
     this.notes.push(note);
     this.save();
     return { ...note };
@@ -97,6 +100,7 @@ export class MemoryStore {
     }
     if (patch.state !== undefined) n.state = patch.state;
     else if (patch.body !== undefined || patch.title !== undefined) n.state = "kept";
+    if (n.state === "draft" && !n.title.trim()) n.title = draftTitle(n.body);
     n.updated_at = new Date().toISOString();
     // Keeping, editing or confirming a note counts as checking it.
     if (patch.checked || patch.state === "kept" || patch.body !== undefined) n.checked_at = n.updated_at;
@@ -149,6 +153,9 @@ export class MemoryStore {
     return { text: lines.join("\n"), shown: lines.length, total: mine.length };
   }
 
+  /** Fixed notes only: message-specific recall belongs in the user message. */
+  stablePrompt(workspaceId: string): string { return this.recall(workspaceId, "").text; }
+
   remove(id: string): boolean {
     const i = this.notes.findIndex((n) => n.id === id);
     if (i < 0) return false;
@@ -180,4 +187,9 @@ export class MemoryStore {
     }
     return lines.join("\n");
   }
+}
+
+/** A useful label without spending a model call. */
+export function draftTitle(body: string): string {
+  return (body.replace(/\s+/g, " ").trim().match(/^[^.!?。！？\n]+[.!?。！？]?/)?.[0] ?? "Memory note").slice(0, 60).trim();
 }

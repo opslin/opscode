@@ -7,7 +7,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 /** code: what kind of finding it is, so callers decide on the kind and not on the wording (Opscode's voice agent pushes on some of them). */
-export type CheckCode = "still_failing" | "ui_unseen" | "apk_no_env" | "claimed_untested" | "tests_not_run" | "no_tests" | "swallowed_error" | "removed_export" | "plan_risk";
+export type CheckCode = "still_failing" | "ui_unseen" | "apk_no_env" | "claimed_untested" | "tests_not_run" | "no_tests" | "swallowed_error" | "removed_export" | "plan_risk" | "env_blocked";
 export interface CheckItem { level: "fail" | "warn"; text: string; code?: CheckCode }
 
 export interface DoneInput {

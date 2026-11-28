@@ -6,6 +6,7 @@
 //  - Stopped run when stopped (continue in one tap), Error state when it failed (retry).
 // Markdown is Opscode's own renderer (safe DOM built from text nodes), mounted as nodes.
 
+import type { PermissionOffer } from "../shared/protocol";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { BookOpenIcon, GitBranchIcon, FileTextIcon, GlobeIcon, SearchIcon, ShieldAlertIcon, SquareTerminalIcon, UsersIcon, WrenchIcon } from "lucide-react";
 import { RunActivity, type RunActivityEntry } from "@/components/assistant-ui/elements/run-activity";
@@ -23,11 +24,11 @@ export type MsgPart =
   | { kind: "text"; text: string }
   | { kind: "plan"; steps: PlanStepV[]; by?: string; missing?: string[] }
   | { kind: "check"; items: { level: "fail" | "warn"; text: string }[]; review?: { state: "running" | "done" | "failed"; by: string; count?: number; note?: string } }
-  | { kind: "route"; role: "plan" | "build" | "chore" | "fix"; tier: string; engine: string; model?: string; effort?: string; reasons: string[]; from?: { engine?: string; model?: string }; fresh?: boolean; note?: string }
-  | { kind: "tool"; call_id: string; tool: string; summary: string; detail?: string; status: "awaiting_approval" | "awaiting_answer" | "running" | "done" | "error" | "denied"; output?: string; branch?: { names: string[]; current: string }; choices?: { id: string; label: string; hint?: string }[]; questions?: AskQ[]; answers?: { id: string; picks: string[]; other?: string }[]; skipped?: boolean };
+  | { kind: "route"; role: "plan" | "build" | "chore" | "fix"; tier: string; engine: string; model?: string; effort?: string; reasons: string[]; from?: { engine?: string; model?: string }; fresh?: boolean; note?: string; rule?: { id: string; label: string; off?: boolean } }
+  | { kind: "tool"; call_id: string; tool: string; summary: string; detail?: string; status: "awaiting_approval" | "awaiting_answer" | "running" | "done" | "error" | "denied"; output?: string; branch?: { names: string[]; current: string }; choices?: { id: string; label: string; hint?: string }[]; permission?: PermissionOffer; questions?: AskQ[]; answers?: { id: string; picks: string[]; other?: string }[]; skipped?: boolean };
 interface PlanStepV { step: string; status: "pending" | "in_progress" | "done"; size?: "hard" | "normal" | "chore"; done_when?: string; risks?: string[] }
 interface AskQ { id: string; header?: string; question: string; options: { label: string; description?: string }[]; multi?: boolean }
-export interface MsgSnap { turnId: string; parts: MsgPart[]; status: "streaming" | "complete" | "interrupted" | "failed"; error?: string; startedAt?: number; endedAt?: number }
+export interface MsgSnap { turnId: string; parts: MsgPart[]; status: "streaming" | "complete" | "interrupted" | "failed"; error?: string; shipCallId?: string; startedAt?: number; endedAt?: number }
 export interface MsgHandlers {
   approve(callId: string, allow: boolean, remember?: "allow" | "current", choice?: string): void;
   /** Opens the question card of this call again (it sits on top of the message box). */
@@ -38,6 +39,9 @@ export interface MsgHandlers {
   fixChecks?(items: { level: "fail" | "warn"; text: string }[]): void;
   continue?(): void;
   retry?(): void;
+  ship?(callId: string): void;
+  /** The route chip's "Not for this": stop using the person's model rule that chose this reply's model. */
+  ruleNotForThis?(): void;
   /** Opscode's markdown renderer: text -> a DOM node. */
   markdown(text: string): Node;
 }
@@ -87,12 +91,14 @@ const modelShort = (engine: string, model?: string): string => {
 };
 
 /** Auto model: which model this reply ran on and why (a small chip above the reply). */
-function RouteChip({ r }: { r: Extract<MsgPart, { kind: "route" }> }) {
+function RouteChip({ r, notForThis }: { r: Extract<MsgPart, { kind: "route" }>; notForThis?: () => void }) {
   const why = [...r.reasons, r.from ? `changed from ${modelShort(r.from.engine ?? r.engine, r.from.model)}` : "", r.fresh ? "started a fresh session with the hand-off, so nothing was re-read" : "", r.note ?? ""].filter(Boolean).join(". ");
   return (
     <div className="route-chip" data-slot="route-chip" title={why}>
       <b>{modelShort(r.engine, r.model)}</b>
       <span>{ROLE_NAME[r.role]}{r.effort ? ` · ${r.effort}` : ""}</span>
+      {r.rule ? <span data-slot="route-rule">{r.rule.off ? "rule not used here" : r.rule.label}</span> : null}
+      {r.rule && !r.rule.off && notForThis ? <button type="button" className="route-not pxwave" title="Do not use this rule in this chat" onClick={notForThis}>Not for this</button> : null}
     </div>
   );
 }
@@ -188,6 +194,28 @@ function AskLine({ p, open }: { p: Extract<MsgPart, { kind: "tool" }>; open?: ()
   );
 }
 
+function UpgradeGateCard({ p, ready, ship }: { p: Extract<MsgPart, { kind: "tool" }>; ready: boolean; ship?: (id: string) => void }) {
+  const text = p.output ?? "";
+  const matches = [...text.matchAll(/^- (Pass|Fail|Skip) — (Type check|Changed files|Voice tests|Launch|New tests)$/gm)];
+  const title = p.status === "running" ? "Running Upgrade tests" : p.status === "done" ? "Test gate passed" : "Test gate failed";
+  return (
+    <div className="check-card" data-slot="upgrade-test-gate" data-state={p.status === "error" ? "fail" : "review"}>
+      <div className="check-head">
+        <span className="check-title">{title}</span>
+        {ship ? <button type="button" className="btn btn-primary btn-sm pxwave ml-auto" disabled={!ready || p.status !== "done"} onClick={() => ship(p.call_id)}>Ship</button> : null}
+      </div>
+      {matches.length ? (
+        <ul className="check-items">
+          {matches.map(([, status, name]) => <li key={name} data-level={status === "Fail" ? "fail" : undefined}>
+            <span className="check-text">{name}</span><span className="check-count">{status}</span>
+          </li>)}
+        </ul>
+      ) : null}
+      {text ? <details className="check-review"><summary>Test output</summary><pre className="whitespace-pre-wrap break-words">{text}</pre></details> : null}
+    </div>
+  );
+}
+
 function Tool({ p }: { p: Extract<MsgPart, { kind: "tool" }> }) {
   const [open, setOpen] = useState(false);
   const target = after(p.summary);
@@ -249,10 +277,11 @@ export function Message({ m, on }: { m: MsgSnap; on: MsgHandlers }) {
   const answer = m.parts.slice(lastTool + 1).filter((p): p is { kind: "text"; text: string } => p.kind === "text").map((p) => p.text).join("");
   const asking = tools.filter((p) => p.status === "awaiting_approval");
   const questions = tools.filter((p) => !!p.questions?.length);
+  const gates = tools.filter((p) => p.tool === "selfchange_gate" || p.tool.endsWith("__selfchange_gate"));
   const entries: RunActivityEntry[] = m.parts.slice(0, lastTool + 1).flatMap((p, i): RunActivityEntry[] => {
     if (p.kind === "plan" || p.kind === "check" || p.kind === "route") return [];
     if (p.kind === "text") return p.text.trim() ? [{ id: `t${i}`, kind: "commentary", label: p.text.trim().split("\n")[0]!.slice(0, 120), content: <Markdown text={p.text} md={on.markdown} /> }] : [];
-    if (p.status === "awaiting_approval" || p.questions?.length) return [];
+    if (p.status === "awaiting_approval" || p.questions?.length || gates.includes(p)) return [];
     const Icon = ICON[p.tool] ?? WrenchIcon;
     return [{ id: p.call_id, kind: "tool", label: p.summary, content: <div className="flex flex-col gap-2"><span className="sr-only"><Icon /></span><Tool p={p} /></div> }];
   });
@@ -273,9 +302,10 @@ export function Message({ m, on }: { m: MsgSnap; on: MsgHandlers }) {
           onOpenChange={setOpen}
         />
       ) : null}
-      {route ? <RouteChip r={route} /> : null}
+      {route ? <RouteChip r={route} {...(on.ruleNotForThis ? { notForThis: on.ruleNotForThis } : {})} /> : null}
       {plan ? <PlanCard plan={plan} finished={m.status === "complete"} {...(on.continuePlan ? { onContinue: on.continuePlan } : {})} /> : null}
       {check ? <CheckCard items={check.items} {...(check.review ? { review: check.review } : {})} {...(on.fixChecks ? { onFix: () => on.fixChecks!(check.items) } : {})} /> : null}
+      {gates.map((p) => <UpgradeGateCard key={p.call_id} p={p} ready={m.shipCallId === `${m.turnId}:${p.call_id}`} {...(on.ship ? { ship: (id: string) => on.ship!(`${m.turnId}:${id}`) } : {})} />)}
       {questions.map((p) => <AskLine key={p.call_id} p={p} {...(on.openQuestion ? { open: () => on.openQuestion!(p.call_id) } : {})} />)}
       {asking.map((p) => p.choices?.length ? (
         // More than one way to say yes (where a skill is installed): one button per choice, what each means in the details.
@@ -309,7 +339,10 @@ export function Message({ m, on }: { m: MsgSnap; on: MsgHandlers }) {
       ) : (
         <ApprovalCard key={p.call_id} className="max-w-none" data-call={p.call_id} state="request" variant={COMMANDS.has(p.tool) ? "destructive" : "default"}
           icon={<ShieldAlertIcon className="size-4" />} title={COMMANDS.has(p.tool) ? "Run this command?" : EDITS.has(p.tool) ? "Change this file?" : "Allow this?"} subtitle={p.tool}
-          command={p.detail ? p.detail.slice(0, 1200) : p.summary} allowOnceLabel="Allow" denyLabel="Deny"
+          command={p.detail ? p.detail.slice(0, 1200) : p.summary} denyLabel="Deny"
+          description={p.permission ? `${p.permission.label}${p.permission.suggested ? "?" : ""}` : undefined}
+          alwaysAllowLabel="Always for this project"
+          onAlwaysAllow={p.permission ? () => on.approve(p.call_id, true, "allow") : undefined}
           onAllowOnce={() => on.approve(p.call_id, true)} onDeny={() => on.approve(p.call_id, false)} />
       ))}
       {m.status === "interrupted" ? (

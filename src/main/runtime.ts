@@ -8,6 +8,7 @@ import { randomBytes } from "node:crypto";
 import { createServer } from "node:net";
 import type { Writable } from "node:stream";
 import { READY_LINE, SESSION_PATH, type Bootstrap } from "../shared/protocol";
+import { jot } from "../runtime/journal";
 
 const HOST = "127.0.0.1";
 const WINDOWS = process.platform === "win32";
@@ -23,7 +24,13 @@ export interface SupervisorOptions {
   args: string[];
   env: NodeJS.ProcessEnv;
   stateDir: string;
+  /** The launch gate can stop Electron and its runtime with one group signal. */
+  sharedProcessGroup?: boolean;
   appVersion: string;
+  shipKey?: string;
+  shipStartup?: boolean;
+  onUnexpectedExit?(): void;
+  onMessage?(message: unknown): void;
   log(line: string): void;
 }
 
@@ -61,6 +68,8 @@ export class RuntimeSupervisor {
     return new RuntimeSupervisor(options, await freePort(), randomBytes(32).toString("hex"));
   }
 
+  finishShipStartup(): void { this.options.shipStartup = false; }
+
   get pid(): number | undefined {
     return this.child?.pid;
   }
@@ -70,8 +79,8 @@ export class RuntimeSupervisor {
     const { command, args, env, log } = this.options;
     const child = spawn(command, args, {
       env,
-      stdio: ["ignore", "pipe", "pipe", "pipe"],
-      detached: !WINDOWS, // own process group, so stop() can signal the whole tree
+      stdio: ["ignore", "pipe", "pipe", "pipe", ...(this.options.onMessage ? ["ipc" as const] : [])],
+      detached: !WINDOWS && !this.options.sharedProcessGroup, // own process group, so stop() can signal the whole tree
       windowsHide: true,
     });
     this.child = child;
@@ -85,6 +94,8 @@ export class RuntimeSupervisor {
       stateDir: this.options.stateDir,
       appVersion: this.options.appVersion,
       parentPid: process.pid,
+      shipKey: this.options.shipKey,
+      shipStartup: this.options.shipStartup,
     };
     const fd3 = child.stdio[3] as Writable | null;
     fd3?.on("error", () => undefined);
@@ -103,6 +114,7 @@ export class RuntimeSupervisor {
       for (const line of chunk.split("\n")) if (line.trim()) log(`runtime(stderr): ${line}`);
     });
 
+    if (this.options.onMessage) child.on("message", this.options.onMessage);
     child.on("error", (err) => log(`runtime: spawn error ${err.message}`));
     child.on("exit", (code, signal) => this.onExit(child, code, signal));
   }
@@ -159,7 +171,9 @@ export class RuntimeSupervisor {
       this.options.log(`runtime: stopped code=${code} signal=${signal}`);
       return;
     }
+    this.options.onUnexpectedExit?.();
     this.options.log(`runtime: exited unexpectedly code=${code} signal=${signal}`);
+    jot({ kind: "crash", where: "runtime", message: `runtime process exited unexpectedly (code ${code}${signal ? `, ${signal}` : ""})` });
 
     const now = Date.now();
     this.crashes = this.crashes.filter((t) => now - t < 60_000);
@@ -180,7 +194,7 @@ export class RuntimeSupervisor {
     const pid = child.pid;
     if (pid === undefined) return;
     try {
-      if (WINDOWS) child.kill(sig);
+      if (WINDOWS || this.options.sharedProcessGroup) child.kill(sig);
       else process.kill(-pid, sig);
     } catch {
       try {

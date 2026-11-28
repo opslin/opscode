@@ -104,7 +104,8 @@ try {
   await finished(id);
   t.check("a follow-up that needs it again gets it without asking or downloading", !events(id).some((e) => e.type === "approval_request") && /already installed/.test(dev("skill_install")[0]?.result ?? "") && hits.length === before, `${dev("skill_install")[0]?.result?.slice(0, 80)} hits+${hits.length - before}`);
   await del(chat);
-  t.check("deleting the chat removes its temporary skill", !(await names()).includes("pdf-forms") && !existsSync(join(stateDir, "skills", "pdf-forms")));
+  t.check("deleting the chat keeps its temporary skill (it goes only after 30 days unused)", (await names()).includes("pdf-forms") && existsSync(join(stateDir, "skills", "pdf-forms")));
+  await C.call("skill.delete", { scope: "user", name: "pdf-forms" });
 
   // ---- keep for later ----------------------------------------------------------------------------
   let c2 = await mk();
@@ -145,9 +146,10 @@ try {
     const r = dev("skill_install")[0]?.result ?? "";
     await del(c);
     odd.push({ card: card(id), r, has: (await names()).includes("odd-layout") });
+    if (n < 3) await C.call("skill.delete", { scope: "user", name: "odd-layout" }); // as if it had gone unused for 30 days
   }
   t.check("a skill kept in an unusual folder is found through the repo's file list", /Do the odd thing/.test(odd[0].r));
-  t.check("first and second task: temporary, gone with its chat", !odd[0].has && !odd[1].has && odd[0].card?.choices?.some((c) => c.id === "temp"));
+  t.check("first and second task: offered as temporary, and still there when the chat is deleted", odd[0].has && odd[1].has && odd[0].card?.choices?.some((c) => c.id === "temp") && odd[1].card?.choices?.some((c) => c.id === "temp"));
   t.check("third task: the card says it was needed 3 times, no longer offers temporary, and it stays", /3 times/.test(odd[2].card?.detail ?? "") && !odd[2].card?.choices?.some((c) => c.id === "temp") && odd[2].has, odd[2].card?.detail);
 
   // ---- a long skill comes in part; its notes come too; scripts never ------------------------------------
@@ -163,7 +165,7 @@ try {
   t.check("scripts are never downloaded; the chat is told to do those steps itself", !hits.some((h) => /fill\.py/.test(h)) && /Not copied .*scripts\/fill\.py/.test(big), hits.join(" "));
   t.check("a note that cannot be found is listed as not copied", /missing-notes\.md/.test(big));
   await del(c2);
-  t.check("deleting the chat removes the notes too", !existsSync(join(stateDir, "skills", "big-guide")));
+  t.check("the notes stay with the skill when the chat is deleted", existsSync(join(stateDir, "skills", "big-guide", "forms.md")));
 
   // ---- edges -------------------------------------------------------------------------------------
   const ec = await mk();
@@ -210,10 +212,10 @@ mkdirSync(join(stateDir, "skills", "leftover"), { recursive: true });
 writeFileSync(join(stateDir, "skills", "leftover", "SKILL.md"), "---\nname: leftover\ndescription: x\n---\n\nsteps");
 mkdirSync(join(stateDir, "skills", "recent"), { recursive: true });
 writeFileSync(join(stateDir, "skills", "recent", "SKILL.md"), "---\nname: recent\ndescription: x\n---\n\nsteps");
-writeFileSync(join(stateDir, "skill-finder.json"), JSON.stringify({ temp: { leftover: { source: "a/b", skill: "leftover", chat: "gone", at: new Date(Date.now() - 5 * 3600e3).toISOString() }, recent: { source: "a/c", skill: "recent", chats: ["c1"], at: new Date().toISOString(), last: Date.now() } }, uses: {} }));
+writeFileSync(join(stateDir, "skill-finder.json"), JSON.stringify({ temp: { leftover: { source: "a/b", skill: "leftover", chat: "gone", at: new Date(Date.now() - 31 * 86_400e3).toISOString() }, recent: { source: "a/c", skill: "recent", chats: ["c1"], at: new Date().toISOString(), last: Date.now() } }, uses: {} }));
 rt = await startRuntime({ env, stateDir, keepState: true });
 t.check("restart starts", rt.ready);
-t.check("on start, a temporary skill whose chats went quiet hours ago is removed", !existsSync(join(stateDir, "skills", "leftover")));
+t.check("on start, a temporary skill unused for more than 30 days is removed", !existsSync(join(stateDir, "skills", "leftover")));
 t.check("but one a chat used minutes ago stays (it may get a follow-up)", existsSync(join(stateDir, "skills", "recent", "SKILL.md")));
 t.check("but a kept skill (odd-layout, needed 3 times) is still there", existsSync(join(stateDir, "skills", "odd-layout", "SKILL.md")));
 await rt.stop();
@@ -226,10 +228,10 @@ const fake = async (u) => ({ ok: /SKILL\.md$/.test(u), status: 200, text: async 
 const fu = new F.SkillFinder(join(base, "unit-state-dir-x"), ud, () => {}, fake, () => clock);
 mkdirSync(join(base, "unit-state-dir-x"), { recursive: true });
 await fu.install("acme/skills", "pdf-forms", "w1", "temp");
-clock += F.IDLE_MS - 60_000; fu.touch("w1"); fu.sweep();
+clock += F.UNUSED_MS - 60_000; fu.touch("w1"); fu.sweep();
 t.check("a worker that keeps running turns keeps its temporary skill", existsSync(join(ud, "pdf-forms", "SKILL.md")));
-clock += F.IDLE_MS + 1; fu.sweep();
-t.check("a few hours after its last turn it is removed", !existsSync(join(ud, "pdf-forms")));
+clock += F.UNUSED_MS + 1; fu.sweep();
+t.check("30 days after its last use it is removed", !existsSync(join(ud, "pdf-forms")));
 t.check("file mentions: notes and scripts found, nothing outside the folder, no URLs", JSON.stringify(F.mentionedFiles("Read `forms.md` and ./ref/api.md, run scripts/x.py. Not ../up.md or https://x.io/a.md or SKILL.md.")) === JSON.stringify(["forms.md", "ref/api.md", "scripts/x.py"]), JSON.stringify(F.mentionedFiles("Read `forms.md` and ./ref/api.md, run scripts/x.py. Not ../up.md or https://x.io/a.md or SKILL.md.")));
 const tools = F.skillFinderTools(fu, { chatId: "x", workspaceId: "y", mode: () => "auto_edits" });
 const cost = Math.round((F.SKILL_FINDER_NOTE.length + JSON.stringify(tools.map((x) => ({ name: x.def.name, description: x.def.description, input_schema: x.def.schema }))).length) / 4);

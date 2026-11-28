@@ -2,7 +2,7 @@
 // lists projects, looks inside a folder (read-only, home folder only, never private folders), adds a folder as a project
 // only after it looked and the person said yes, and starts each worker in the project and on the engine / model / effort
 // the person chose. Against a fake microphone helper, a fake voice and a mock model playing the voice agent and workers.
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -60,6 +60,7 @@ const tool = (id, name, input) => sse([{ type: "content_block_start", index: 0, 
 const flat = (c) => (typeof c === "string" ? c : c.map((b) => (b.type === "text" ? b.text : b.type === "tool_result" ? `[result] ${typeof b.content === "string" ? b.content : JSON.stringify(b.content)}` : "")).join("\n"));
 const BRIEF = "Goal: Fix the login so a wrong password shows an error.\nContext: The person asked for it.\nWhere to start: the auth routes.\nConstraints: none.\nDone when: a wrong password returns 401 with a message.\nReport: what changed.";
 const brainReqs = [];
+const upgradeReqs = [];
 const results = [];
 let n = 0;
 const server = createServer((req, res) => {
@@ -68,6 +69,12 @@ const server = createServer((req, res) => {
   req.on("end", () => {
     const b = JSON.parse(body);
     const reply = (s) => { res.writeHead(200, { "content-type": "text/event-stream" }); res.end(s); };
+    if (String(b.system).includes("<upgrade_chat>")) {
+      upgradeReqs.push(b);
+      const last = b.messages.at(-1);
+      if (last.content.some?.((x) => x.type === "tool_result")) return reply(text("I found the voice transcript. Here is the plan. Please approve it."));
+      return reply(tool(`up_${++n}`, "opscode_chat", { voice_only: true, search_messages: true, query: "take a screenshot of Chrome" }));
+    }
     if (!String(b.system).includes("You are the voice of Opscode")) return reply(text("Done."));
     const last = b.messages.at(-1);
     const lastText = flat(last.content);
@@ -76,6 +83,7 @@ const server = createServer((req, res) => {
     const isResult = last.role === "user" && Array.isArray(last.content) && last.content.some((x) => x.type === "tool_result");
     if (isResult) {
       results.push(lastText);
+      if (lastText.includes("Screenshot 1280x800")) return reply(tool(id(), "computer_click_at", { x: 100, y: 200 }));
       if (lastText.includes('[result] project "dealker-server"')) return reply(tool(id(), "work_start", { brief: BRIEF, title: "Server login", project: "dealker-server", engine: "api", effort: "high" }));
       const folder = /\[result\] (\/\S*billing-tool)/.exec(lastText);
       if (folder && !lastText.includes("folder:")) return reply(tool(id(), "folder_look", { path: folder[1] }));
@@ -94,6 +102,7 @@ const server = createServer((req, res) => {
     if (heard.startsWith("use a weird engine")) return reply(tool(id(), "work_start", { brief: BRIEF, title: "Weird", engine: "skynet" }));
     if (heard.startsWith("what models")) return reply(tool(id(), "models_list", {}));
     if (heard.startsWith("peek in shopkart")) return reply(tool(id(), "peek", { project: "Shopkart", path: "src" }));
+    if (heard === "take a screenshot of Chrome") return reply(tool(id(), "computer_screenshot", {}));
     return reply(text("Got it."));
   });
 });
@@ -107,7 +116,8 @@ writeFileSync(join(state, "tts", FOLDER, "a.onnx"), "x");
 const env = {
   OPSCODE_VOICE_HELPER: join(ROOT, "scripts/lib/fake-voice.mjs"), OPSCODE_FAKE_VOICE_LOG: join(home, "voice.log"),
   OPSCODE_TTS_URL: "http://127.0.0.1:1/unused", OPSCODE_TTS_FILES: "a.onnx", OPSCODE_TTS_WORKER: join(ROOT, "scripts/lib/fake-tts-worker.mjs"), OPSCODE_FAKE_TTS_LOG: join(home, "tts.log"), OPSCODE_FAKE_TTS_MS: "20",
-  OPSCODE_VOICE_HOME: home, OPSCODE_QODER_BIN: join(home, "no-such-qoder"), OPSCODE_TTS_IDLE_MS: "400",
+  OPSCODE_VOICE_HOME: home, OPSCODE_SOURCE_DIR: ROOT, OPSCODE_QODER_BIN: join(home, "no-such-qoder"), OPSCODE_TTS_IDLE_MS: "400",
+  OPSCODE_HANDS_BIN: join(ROOT, "scripts/lib/fake-hands.mjs"), OPSCODE_COMPUTER_DRIVER: "mock", OPSCODE_COMPUTER_MOCK_FRONT: join(home, "front.txt"), OPSCODE_COMPUTER_MOCK_LOG: join(home, "computer.log"),
 };
 const waitFor = async (fn, ms = 8000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(40)) { const v = await fn(); if (v) return v; } return null; };
 const rt = await startRuntime({ env, stateDir: state, keepState: true });
@@ -116,9 +126,14 @@ if (!rt.ready) process.exit(1);
 try {
   const C = await session(rt);
   const ok = async (m, p) => { const r = await C.call(m, p); if (r.error) throw new Error(`${m}: ${r.error.message}`); return r.result; };
+  // These flows start workers at once; the say-back before starting is checked in test-routing-split.mjs.
+  await ok("settings.set", { patch: { voice_say_back: false } });
   const ids = {};
   for (const [name, path] of [["Shopkart", shop], ["dealker-app", dApp], ["dealker-server", dSrv]]) ids[name] = (await ok("workspace.add", { path })).workspace.id;
   await ok("provider.set", { id: "anthropic", api_key: "sk-test-voice-5757", base_url: MOCK, model: "test-model" });
+  writeFileSync(env.OPSCODE_COMPUTER_MOCK_FRONT, "Google Chrome|com.google.Chrome");
+  await ok("computer.set_enabled", { enabled: true });
+  await ok("computer.rule.set", { name: "Google Chrome", bundle_id: "com.google.Chrome", rule: "always" });
   // The person worked in Shopkart last: voice mode with no project picked starts there.
   const c0 = (await ok("chat.create", { workspace_id: ids.Shopkart })).chat;
   await ok("turn.submit", { workspace_id: ids.Shopkart, chat_id: c0.id, text: "hello" });
@@ -141,6 +156,12 @@ try {
   const r0 = brainReqs.at(-1);
   t.check("its instructions: projects, folders and worker setup rules; current project = the one worked in last", r0.body.system.includes("PROJECTS AND FOLDERS") && r0.body.system.includes("WORKER SETUP") && r0.body.system.includes("Current project: Shopkart"), r0.body.system.slice(0, 300));
   t.check("its tools include the new ones", ["projects_list", "project_find", "folder_look", "folder_find", "project_add", "models_list"].every((x) => r0.body.tools.some((y) => y.name === x)));
+  await say("take a screenshot of Chrome");
+  const screenshot = brainReqs.find((r) => r.lastText.includes("Screenshot 1280x800"));
+  t.check("voice passes the screenshot image to the model and can click separately from accessibility elements",
+    !!screenshot?.body.messages.at(-1)?.content.some((b) => Array.isArray(b.content) && b.content.some((p) => p.type === "image" && p.source?.data)) &&
+    results.some((r) => r.includes("Clicked (100, 200)")) &&
+    (existsSync(env.OPSCODE_COMPUTER_MOCK_LOG) && readFileSync(env.OPSCODE_COMPUTER_MOCK_LOG, "utf8").includes('"a":"click"')));
 
   await say("which projects do I have");
   t.check("projects_list: every project with what it is", /Shopkart — .*next\.js.*Online shop/.test(lastResult()) && lastResult().includes("dealker-server") && lastResult().includes("dealker-app"), lastResult());
@@ -208,6 +229,17 @@ try {
   t.check("every change is announced (for the notch and window)", C.find("voiceagent.event", (p) => p.ev === "picks" && p.session === S).length >= 4);
 
   await ok("voiceagent.stop", { session: S });
+  await ok("settings.set", { patch: { upgrade_engine: "api" } });
+  const { chat: upgrade, workspace: upgradeWorkspace } = await ok("upgrade.open", {});
+  const upgradeVoice = await ok("voiceagent.start", { workspace_id: upgradeWorkspace.id, chat_id: upgrade.id, brain: { engine: "api" } });
+  t.check("Voice Mode keeps the existing Upgrade chat selected", upgradeVoice.chat_id === upgrade.id);
+  const incident = "Look up my last Chrome voice incident";
+  await ok("voiceagent.say", { session: upgradeVoice.session, text: incident });
+  const seenUpgrade = await waitFor(() => upgradeReqs.find((r) => flat(r.messages.at(-1).content).includes(started.chat_id)));
+  t.check("the Upgrade engine gets the spoken request, its own tools and the matching earlier voice session",
+    !!seenUpgrade && upgradeReqs.some((r) => flat(r.messages.at(-1).content).includes(incident)) &&
+    seenUpgrade.tools.some((t) => t.name === "opscode_chat") && seenUpgrade.tools.some((t) => t.name === "opscode_journal"));
+  await ok("voiceagent.stop", { session: upgradeVoice.session });
 } finally {
   server.close();
   await rt.stop?.();

@@ -141,7 +141,9 @@ async function deviceCalls(full) {
 async function run(p) {
   if (await chiefRun(p.input[0].text)) return;
   if (await deviceCalls(p.input[0].text)) return;
-  const text = p.input[0].text.split("\n").pop();
+  // Opscode appends recalled notes and lessons to the message. They are context,
+  // not the person's fake command or context-size marker.
+  const text = p.input[0].text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "").trimEnd().split("\n").pop();
   const delta = (t) => note("item/agentMessage/delta", { threadId: thread, turnId: "turn-1", itemId: "m1", delta: t });
   const imgs = p.input.filter((x) => x.type === "localImage").map((x) => x.path);
   if (process.env.OPSCODE_FAKE_ENGINE_LOG) appendFileSync(process.env.OPSCODE_FAKE_ENGINE_LOG, JSON.stringify({ bin: "codex", turn_input: { images: imgs, model: p.model ?? null, effort: p.effort ?? null, text: p.input[0].text } }) + "\n");

@@ -1,8 +1,11 @@
 # ── Dependencies and build output (made again by `npm install` / `npm run build`) ──
-node_modules/
+# Match the directory and the symlink in Upgrade worktrees.
+node_modules
 dist/
 out/
 *.tsbuildinfo
+# Rust build output of the code-search helper (the binary itself is copied to dist/native).
+native/opscode-ctx/target/
 
 # ── Packaged apps and installers (build them with `npm run install-app` / `npm run package:win`) ──
 *.zip

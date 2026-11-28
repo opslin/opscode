@@ -1,3 +1,4 @@
+import { voiceEngine, engineControl, voiceGroups, voiceLanguage, watchSarvam, sarvamStatus, creditNotice } from './sarvam.js';
 // Voice mode in a Normal chat (docs/voice-mode-plan.md). Click the big microphone and the message box dissolves into
 // pixels; what is left is the orb, the account and model chips, + and the project chips. You talk, a front agent answers
 // out loud and briefs the worker (the chat's own engine); files added with + go out with what you say next.
@@ -85,7 +86,7 @@ export function createVoiceMode(o) {
       if (!p && previewing) { clearTimeout(previewEnd); previewEnd = setTimeout(() => { previewing = false; panel?.sync(); }, 500); }
       paint();
     },
-    tone: () => tone(),
+    tone: () => voiceEngine() === "sarvam" ? { speed: 1, pitch: 0 } : tone(),
   });
   const orb = createOrb();
   orb.levelFrom(() => (player.playing && agent !== "hearing" ? player.level() : muted ? 0 : micLevel));
@@ -97,6 +98,29 @@ export function createVoiceMode(o) {
   const statusText = h("span", { class: "vox-status-text" }, "Getting ready…");
   const muteBtn = h("button", { class: "vox-mute", type: "button", hidden: true, title: "Mute or unmute the microphone (⌥Space)", "aria-pressed": "false" }, "Mute");
   const orbBtn = h("button", { class: "vox-orb", type: "button", "aria-label": "Mute the microphone", "aria-pressed": "false", title: "Click to mute. While it talks, click to cut it off." }, orb.el);
+  // Typing while talking: names, paths, code and links are easier typed than said. It goes the same way as speech.
+  const typeIn = h("textarea", { class: "vox-type-in", rows: "1", maxlength: "4000", spellcheck: "false", placeholder: "Or type it: a name, a path, code, a link…", "aria-label": "Type to the voice agent (Enter sends, Shift+Enter new line)" });
+  const typeSend = h("button", { class: "vox-type-send pxwave", type: "button", disabled: true, title: "Send (Enter)", "aria-label": "Send" }, icon("arrow-up"));
+  const typeRow = h("div", { class: "vox-type" }, typeIn, typeSend);
+  const typeBtn = h("button", { class: "vox-typebtn pxwave", type: "button", hidden: true, title: "Type instead of speaking (or just start typing)" }, "Type");
+  function sizeTypeBox() {
+    typeIn.style.height = "auto";
+    if (typeIn.value) typeIn.style.height = `${Math.min(96, typeIn.scrollHeight)}px`;
+    typeSend.disabled = !typeIn.value.trim() || !session;
+  }
+  function sendTyped() {
+    const text = typeIn.value.trim();
+    if (!text || !session) return;
+    typeIn.value = "";
+    sizeTypeBox();
+    void call("voiceagent.say", { session, text }).catch((e) => { if (!typeIn.value) { typeIn.value = text; sizeTypeBox(); } toast(e.message); });
+  }
+  typeIn.addEventListener("input", sizeTypeBox);
+  typeIn.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendTyped(); }
+  });
+  typeBtn.addEventListener("click", () => typeIn.focus());
+  typeSend.addEventListener("click", () => { sendTyped(); typeIn.focus(); });
   // Workers: a box each, left and right of the orb (w1 left, w2 right, …).
   const colL = h("div", { class: "vox-col vox-col-l", "aria-label": "Workers" });
   const colR = h("div", { class: "vox-col vox-col-r", "aria-label": "Workers" });
@@ -120,7 +144,8 @@ export function createVoiceMode(o) {
     h("div", { class: "vox-center" },
       h("div", { class: "vox-lines", "aria-live": "polite" }, userLine, agentLine),
       orbBtn,
-      h("div", { class: "vox-status" }, h("span", { class: "vox-dot" }), statusText, muteBtn),
+      h("div", { class: "vox-status" }, h("span", { class: "vox-dot" }), statusText, muteBtn, typeBtn),
+      typeRow,
       notice));
   const bot = createVoiceBot(el);
   bot.setHome(() => {
@@ -138,6 +163,8 @@ export function createVoiceMode(o) {
     muteBtn.textContent = muted ? "Unmute" : "Mute";
     muteBtn.setAttribute("aria-pressed", String(muted));
     muteBtn.hidden = phase !== "on";
+    typeBtn.hidden = phase !== "on";
+    typeSend.disabled = !typeIn.value.trim() || !session;
     statusText.textContent = SAY[s] ?? s;
     orbBtn.setAttribute("aria-pressed", String(muted));
     orbBtn.setAttribute("aria-label", muted ? "Unmute the microphone" : player.playing ? "Cut it off" : "Mute the microphone");
@@ -185,7 +212,7 @@ export function createVoiceMode(o) {
     const rec = workers.get(id);
     if (!rec?.callId || !session) return;
     rec.el.dataset.answered = allow ? "allow" : "deny";
-    void call("voiceagent.approve", { session, call_id: rec.callId, allow }).catch((e) => toast(e.message));
+    void call("voiceagent.approve", { session, call_id: rec.callId, chat_id: rec.info.chat_id, allow }).catch((e) => toast(e.message));
   }
   function upsertWorker(w) {
     let rec = workers.get(w.id);
@@ -292,6 +319,7 @@ export function createVoiceMode(o) {
 
   function setMuted(m) {
     muted = !!m;
+    if (session) void call("voiceagent.mute", { session, muted }).catch(() => {});
     cap?.setMuted(muted || away);
     paint();
   }
@@ -324,20 +352,20 @@ export function createVoiceMode(o) {
   function brainValue() {
     const s = state.settings ?? {};
     if (s.voice_brain_engine) return { engine: s.voice_brain_engine, ...(s.voice_brain_model ? { model: s.voice_brain_model } : {}), ...(s.voice_brain_effort ? { effort: s.voice_brain_effort } : {}) };
-    // Not chosen yet: a fast, cheap model (talking needs speed, not depth): Claude Haiku when Claude Code is here,
-    // else a fast model of the worker's engine, else the active API model, else the worker's own engine.
+    // Not chosen yet: Claude Sonnet when Claude Code is here (understanding and briefing is the deciding part), else a
+    // fast model of the worker's engine, else the active API model, else the worker's own engine.
     const w = o.getWorker();
     const cat = catalog();
     const fast = (engine) => cat.find((m) => m.engine === engine && /haiku|flash|mini|luna|fast/i.test(`${m.id} ${m.label}`));
-    const cc = fast("claude-code");
-    if (cc) return { engine: "claude-code", model: cc.id };
+    const sonnet = cat.find((m) => m.engine === "claude-code" && /sonnet/i.test(`${m.id} ${m.label}`));
+    if (sonnet) return { engine: "claude-code", model: sonnet.id };
     const mine = fast(w.engine);
     if (mine) return { engine: w.engine, model: mine.id };
     if ((state.providers ?? []).some((p) => p.active)) return { engine: "api" };
     if (BRAIN_ENGINES.includes(w.engine)) return { engine: w.engine, ...(w.model ? { model: w.model } : {}) };
     return { engine: "claude-code" };
   }
-  const chip = h("button", { class: "cmp-voice-model", type: "button", "aria-label": "Voice agent model", title: "VOICE: the model you talk to. It answers, searches the web in the Browser and briefs the worker. Pick a fast one." });
+  const chip = h("button", { class: "cmp-voice-model", type: "button", "aria-label": "Voice agent model", title: "VOICE: the model you talk to. It answers, searches the web in the Browser and briefs the worker." });
   function paintChip() {
     const v = brainValue();
     chip.replaceChildren(h("span", { class: "cmp-role" }, "Voice"), engineMark(v.engine, "icon em"), h("span", { class: "cmp-model-name" }, modelName({ engine: v.engine, model: v.model })), icon("chevron-down", "icon chip-caret"));
@@ -359,20 +387,32 @@ export function createVoiceMode(o) {
   // The agent can choose a Kitten voice independently of read-aloud.
   let allVoices = [];
   const tone = () => { const s = state.settings ?? {}; return { speed: s.voice_tts_speed ?? 1, pitch: s.voice_tts_pitch ?? 0 }; };
-  const voiceId = () => state.settings?.voice_tts_voice || state.settings?.tts_voice || "auto";
+  const voiceId = () => voiceEngine() === "sarvam" ? state.settings?.sarvam_voice : state.settings?.voice_tts_voice || state.settings?.tts_voice || "auto";
   const voiceOptions = () => {
-    const language = state.settings?.tts_locale;
+    if (voiceEngine() === "sarvam") return allVoices;
+    const language = state.settings?.tts_locale === "hinglish" ? "hi" : state.settings?.tts_locale;
     const chosen = allVoices.find((v) => v.id === voiceId());
     const languages = language && language !== "auto" ? [language] : ["en", "hi", chosen?.language];
     return allVoices.filter((v) => languages.includes(v.language));
   };
-  void call("tts.status").then((st) => { allVoices = st.voices; paintVoiceChip(); }).catch(() => {});
-  const voiceChip = h("button", { class: "cmp-voice-tts", type: "button", "aria-label": "Agent voice", "aria-haspopup": "dialog", "aria-expanded": "false", title: "How the agent sounds: voice, speed and pitch" });
+  let catalogEngine = null;
+  let catalogRequest = 0;
+  async function loadVoices() {
+    const request = ++catalogRequest;
+    try {
+      const st = await call("tts.status");
+      if (request !== catalogRequest || st.engine !== voiceEngine()) return;
+      allVoices = st.voices; catalogEngine = st.engine; paintVoiceChip();
+      if (panel) { panel.close(); openPanel(); }
+    } catch (e) { toast(`Could not load voices: ${e.message}`); }
+  }
+  void loadVoices();
+  const voiceChip = h("button", { class: "cmp-voice-tts pxwave", type: "button", "aria-label": "Agent voice", "aria-haspopup": "dialog", "aria-expanded": "false", title: "How the agent sounds: voice, speed and pitch" });
   function paintVoiceChip() {
     const v = voiceOptions().find((x) => x.id === voiceId());
     const t = tone();
     const tuned = Math.abs(t.speed - 1) > 0.001 || Math.abs(t.pitch) > 0.001;
-    voiceChip.replaceChildren(...[h("span", { class: "vtc-bars", "aria-hidden": "true" }, h("i"), h("i"), h("i"), h("i")), h("span", { class: "cmp-model-name" }, v?.name ?? "Automatic"), tuned ? h("span", { class: "vtc-tuned", title: "Speed or pitch changed" }) : null, icon("chevron-down", "icon chip-caret")].filter(Boolean));
+    voiceChip.replaceChildren(...[h("span", { class: "sv-engine-mark", title: voiceEngine() === "sarvam" ? "Sarvam" : "Local" }, voiceEngine() === "sarvam" ? "S" : "L"), voiceEngine() === "sarvam" && ["bad_key", "no_credits"].includes(sarvamStatus()?.blocked ?? sarvamStatus()?.status) ? h("span", { class: "sv-dot sv-blocked", title: "Sarvam needs attention" }) : null, h("span", { class: "vtc-bars", "aria-hidden": "true" }, h("i"), h("i"), h("i"), h("i")), h("span", { class: "cmp-model-name" }, v ? `${v.name}${v.style ? ` · ${v.style}` : ""}` : "Automatic"), tuned ? h("span", { class: "vtc-tuned", title: "Speed or pitch changed" }) : null, icon("chevron-down", "icon chip-caret")].filter(Boolean));
   }
   let saveTimer = null;
   const pending = {};
@@ -388,7 +428,6 @@ export function createVoiceMode(o) {
     }, 250);
   }
   async function preview(id = voiceId()) {
-    if (!session) return;
     const v = voiceOptions().find((x) => x.id === id) ?? voiceOptions()[0];
     if (!v) return;
     if (agent === "thinking") { flash("Try the voice when it has finished answering."); return; }
@@ -397,7 +436,7 @@ export function createVoiceMode(o) {
     clearTimeout(previewEnd);
     panel?.sync();
     try {
-      const r = await call("tts.speak", { text: PREVIEW[v.language], voice: v.id });
+      const r = await call("tts.speak", { text: PREVIEW[v.language] ?? PREVIEW.en, voice: v.id, engine: voiceEngine(), sample: true });
       player.open(r.session);
     } catch (e) { previewing = false; panel?.sync(); toast(e.message); }
   }
@@ -414,19 +453,41 @@ export function createVoiceMode(o) {
     const pitchOut = h("output", { class: "vtone-val" });
     const speed = h("input", { type: "range", min: "0.8", max: "1.4", step: "0.05", class: "vtone-range", "aria-label": "Speed" });
     const pitch = h("input", { type: "range", min: "-4", max: "4", step: "0.5", class: "vtone-range", "aria-label": "Pitch" });
-    const cards = voiceOptions().map((v) => {
+    let cards = [];
+    const list = h("div", { class: voiceEngine() === "sarvam" ? "sv-voice-list" : "vtone-voices", role: "radiogroup", "aria-label": "Voice" });
+    const search = h("input", { class: "input sv-search", type: "search", placeholder: "Search voices", "aria-label": "Search voices", oninput: () => renderVoices() });
+    function makeCard(v) {
+      if (voiceEngine() === "sarvam") {
+        const b = h("button", { class: "sv-voice-select pxwave", type: "button", role: "radio", dataset: { voice: v.id }, tabIndex: v.id === voiceId() ? 0 : -1, "aria-checked": String(v.id === voiceId()), onclick: () => { saveVoice({ sarvam_voice: v.id }); sync(); } },
+          h("span", { class: "vtone-vname" }, v.name), h("span", { class: "vtone-vnote" }, `${v.style} · ${voiceLanguage(v)}`));
+        cards.push(b);
+        return h("div", { class: "sv-voice-row" }, b, h("button", { class: "sv-play pxwave", type: "button", "aria-label": `Play ${v.name} ${v.style} sample`, onclick: () => void preview(v.id) }, icon("play")));
+      }
       const play = h("span", { class: "vtone-play", "aria-hidden": "true" }, icon("play"));
-      const b = h("button", { class: "vtone-voice", type: "button", role: "radio", dataset: { voice: v.id }, onclick: () => { saveVoice({ voice_tts_voice: v.id }); sync(); void preview(v.id); } },
+      const b = h("button", { class: "vtone-voice pxwave", type: "button", role: "radio", dataset: { voice: v.id }, onclick: () => { saveVoice({ voice_tts_voice: v.id }); sync(); void preview(v.id); } },
         h("span", { class: "vtone-ava", "aria-hidden": "true" }, ...Array.from({ length: 5 }, () => h("i"))),
         h("span", { class: "vtone-vtext" }, h("span", { class: "vtone-vname" }, v.name), h("span", { class: "vtone-vnote" }, displayLanguage.of(v.language))),
         play);
-      return b;
-    });
-    const sampleBtn = h("button", { class: "vtone-sample", type: "button", onclick: () => (previewing ? stopPreview() : void preview()) });
-    const reset = h("button", { class: "vtone-reset", type: "button", onclick: () => { saveVoice({ voice_tts_speed: 1, voice_tts_pitch: 0 }); sync(); } }, "Reset");
+      cards.push(b); return b;
+    }
+    function renderVoices() {
+      cards = [];
+      const query = search.value.trim().toLowerCase();
+      const voices = voiceOptions().filter(v => `${v.name} ${v.style ?? ""} ${voiceLanguage(v)}`.toLowerCase().includes(query));
+      list.replaceChildren(...(voiceEngine() === "sarvam" ? voiceGroups.map(([label, filter], i) => {
+        const group = voices.filter(filter);
+        return h("details", { class: "sv-voice-group", open: i === 0 || !!query }, h("summary", {}, label, h("span", { class: "sv-mono" }, String(group.length))), ...group.map(makeCard));
+      }) : voices.map(makeCard)));
+      if (!voices.length) list.replaceChildren(h("p", { class: "sv-help", role: "status" }, catalogEngine ? "No voices match your search." : "Loading voices…"));
+    }
+    renderVoices();
+    const sampleBtn = h("button", { class: "vtone-sample pxwave", type: "button", onclick: () => (previewing ? stopPreview() : void preview()) });
+    const reset = h("button", { class: "vtone-reset pxwave", type: "button", onclick: () => { saveVoice({ voice_tts_speed: 1, voice_tts_pitch: 0 }); sync(); } }, "Reset");
     const el = h("div", { class: "vtone", role: "dialog", "aria-label": "Agent voice" },
-      h("div", { class: "vtone-head" }, h("span", { class: "vtone-title" }, "Agent voice"), h("span", { class: "vtone-sub" }, "Kitten TTS 2 Mini · local")),
-      h("div", { class: "vtone-voices", role: "radiogroup", "aria-label": "Voice" }, ...cards),
+      h("div", { class: "vtone-head" }, h("span", { class: "vtone-title" }, "Agent voice"), h("span", { class: "vtone-sub" }, voiceEngine() === "sarvam" ? "Bulbul V4 Flash · Sarvam" : "Kitten TTS 2 Mini · local")),
+      engineControl(async () => { stopPreview(); if (catalogEngine !== voiceEngine()) await loadVoices(); }, true),
+      voiceEngine() === "sarvam" ? search : null,
+      list,
       row("Speed", speedOut, speed, "Slower", "Faster"),
       row("Pitch", pitchOut, pitch, "Deeper", "Higher"),
       h("div", { class: "vtone-foot" }, reset, sampleBtn));
@@ -438,7 +499,7 @@ export function createVoiceMode(o) {
       pitch.value = String(t.pitch);
       speedOut.textContent = `${Number(t.speed).toFixed(2)}×`;
       pitchOut.textContent = fmtPitch(Number(t.pitch));
-      for (const c of cards) c.setAttribute("aria-checked", String(c.dataset.voice === id));
+      for (const c of cards) { c.setAttribute("aria-checked", String(c.dataset.voice === id)); c.tabIndex = c.dataset.voice === id ? 0 : -1; }
       el.dataset.previewing = String(previewing);
       sampleBtn.replaceChildren(icon(previewing ? "stop" : "play"), h("span", {}, previewing ? "Stop" : "Play a sample"));
       reset.disabled = !state.settings?.voice_tts_voice && Math.abs(t.speed - 1) < 0.001 && Math.abs(t.pitch) < 0.001;
@@ -459,7 +520,13 @@ export function createVoiceMode(o) {
     place();
     requestAnimationFrame(() => el.classList.add("vtone-open"));
     const onDown = (e) => { if (!el.contains(e.target) && !voiceChip.contains(e.target)) close(); };
-    const onKey = (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); voiceChip.focus(); } };
+    const onKey = (e) => {
+      if (["ArrowDown", "ArrowUp"].includes(e.key) && el.contains(e.target) && e.target.type !== "range") {
+        const visible = cards.filter(c => c.getClientRects().length);
+        if (visible.length) { e.preventDefault(); const at = visible.indexOf(document.activeElement); visible[at < 0 ? (e.key === "ArrowDown" ? 0 : visible.length - 1) : (at + (e.key === "ArrowDown" ? 1 : -1) + visible.length) % visible.length].focus(); }
+      }
+      if (e.key === "Enter" && cards.includes(e.target)) { e.preventDefault(); e.target.click(); }
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); voiceChip.focus(); } };
     function close() {
       if (!panel) return;
       panel = null;
@@ -468,17 +535,43 @@ export function createVoiceMode(o) {
       document.removeEventListener("keydown", onKey, true);
       window.removeEventListener("resize", place);
       el.classList.remove("vtone-open");
-      setTimeout(() => el.remove(), 180);
+      el.remove();
     }
     document.addEventListener("mousedown", onDown, true);
     document.addEventListener("keydown", onKey, true);
     window.addEventListener("resize", place);
     voiceChip.setAttribute("aria-expanded", "true");
     panel = { close, sync };
-    cards.find((c) => c.dataset.voice === voiceId())?.focus();
+    (voiceEngine() === "sarvam" ? search : cards.find((c) => c.dataset.voice === voiceId()))?.focus();
   }
   voiceChip.addEventListener("click", openPanel);
   paintVoiceChip();
+
+  let problem = null;
+  const problemHost = h("div", { class: "sv-composer-problem", hidden: true });
+  o.composerBox.before(problemHost);
+  function setProblem(code) {
+    if (["bad_key", "no_credits"].includes(code) || !["bad_key", "no_credits"].includes(problem)) problem = code;
+    paintProblem();
+  }
+  function paintProblem() {
+    const show = voiceEngine() === "sarvam" && problem;
+    problemHost.hidden = !show;
+    problemHost.replaceChildren(...(show ? [creditNotice(problem)] : []));
+    paintVoiceChip();
+  }
+  watchSarvam(s => {
+    if (["connected", "none", "untested"].includes(s.status)) problem = null;
+    else if (s.blocked) problem = s.blocked;
+    else if (["bad_key", "no_credits", "rate_limited", "offline", "error"].includes(s.status)) problem = s.status;
+    paintProblem();
+  }, o.root);
+  window.addEventListener("opscode:settings", () => {
+    if (!o.root.isConnected) return;
+    paintProblem();
+    if (catalogEngine !== voiceEngine()) void loadVoices();
+    else { paintVoiceChip(); panel?.sync(); }
+  });
 
   // ---- runtime events --------------------------------------------------------------------------------------------------------
   // Events can arrive before the start reply has told us our session id: keep them and replay.
@@ -488,6 +581,7 @@ export function createVoiceMode(o) {
     if (!v) return;
     if (!session) { if (phase === "entering") early.push(v); return; }
     if (v.session !== session) return;
+    if (v.ev === "tts_problem") setProblem(v.code);
     switch (v.ev) {
       case "asset": flash(`Getting the speech model… ${Math.round((v.progress ?? 0) * 100)}%`, v.progress >= 1 ? 1200 : 0); break;
       case "ready": notice.hidden = true; break;
@@ -508,7 +602,7 @@ export function createVoiceMode(o) {
       case "worker": upsertWorker(v); mountSlots(v); break;
       case "act": act(v); break;
       case "approval": flash(v.auto ? "Allowed on its own (routine step)." : v.allow ? "Approved: it is going ahead." : "Refused: it will not do that."); break;
-      case "trust": flash(v.on ? "Self-approval on: only risky steps will ask you." : "Self-approval off: every approval asks you again."); break;
+      case "trust": flash(v.on ? "Self-approval on: risky steps and server changes still ask you." : "Self-approval off: every approval asks you again."); break;
       case "bind": o.bindChat(v.chat_id); break;
       case "error": toast(v.code === "mic_denied" ? micMessage({ name: "NotAllowedError" }) : v.message ?? "Voice mode had a problem.", 7000); break;
       case "ended": if (phase === "on" || phase === "entering") void finish(v.why !== "stopped"); break;
@@ -516,16 +610,19 @@ export function createVoiceMode(o) {
   }
   function onTts(e) {
     const v = e.detail;
-    if (!session || !v) return;
+    if (!v) return;
+    if (v.ev === "error" && v.code) setProblem(v.code);
+    if (!session && !previewing) return;
     if (v.ev === "audio") player.add(v);
     else if (v.ev === "done") player.done(v.session);
-    else if (v.ev === "error" && v.session === player.session) { toast(v.message ?? "The voice stopped."); player.done(v.session); }
+    else if (v.ev === "error" && v.session === player.session) { if (!v.code) toast(v.message ?? "The voice stopped."); player.done(v.session); }
   }
   // A worker's box in the saved chat: the chat leaves a slot where the worker started; the live box goes into it (renderer/workerbox.js).
   const lastWorker = new Map(); // worker chat id -> its latest event
   const boxHandlers = {
-    approve: (i) => { if (session && i.ask) void call("voiceagent.approve", { session, call_id: i.ask.callId, allow: true }).catch((e) => toast(e.message)); },
-    refuse: (i) => { if (session && i.ask) void call("voiceagent.approve", { session, call_id: i.ask.callId, allow: false }).catch((e) => toast(e.message)); },
+    approve: (i) => { if (session && i.ask) void call("voiceagent.approve", { session, call_id: i.ask.callId, chat_id: i.chatId, allow: true }).catch((e) => toast(e.message)); },
+    always: (i) => { if (session && i.ask) void call("voiceagent.approve", { session, call_id: i.ask.callId, chat_id: i.chatId, allow: true, remember: "allow" }).catch((e) => toast(e.message)); },
+    refuse: (i) => { if (session && i.ask) void call("voiceagent.approve", { session, call_id: i.ask.callId, chat_id: i.chatId, allow: false }).catch((e) => toast(e.message)); },
     open: (i) => nav.selectChat?.(i.chatId),
   };
   const slotsOf = (chatId) => [...o.root.querySelectorAll("[data-worker-box][data-chat]")].filter((el) => el.dataset.chat === chatId);
@@ -591,20 +688,27 @@ export function createVoiceMode(o) {
   }
 
   // ---- enter / leave --------------------------------------------------------------------------------------------------------------
-  async function enter() {
+  async function enter(resume) {
+    // The runtime restarted under an open window: that session is gone, so close it here before coming back.
+    if (resume && phase === "on") await finish(false);
     if (phase !== "off") return;
     phase = "entering";
     early.length = 0;
     try {
-      if (!(await ensureSpeechModel()) || !(await ensureVoice())) { phase = "off"; return; }
+      if (voiceEngine() === "sarvam" && (await call("sarvam.status")).status !== "connected") {
+        toast("Test and connect your Sarvam key in Settings → Voice to start Voice Mode."); phase = "off"; return;
+      }
+      if (!resume && (!(await ensureSpeechModel()) || (voiceEngine() === "local" && !(await ensureVoice())))) { phase = "off"; return; }
     } catch (e) { toast(e.message); phase = "off"; return; }
     o.onActive?.(true);
     const anim = animateIn();
-    muted = false;
+    muted = !!resume?.muted;
     away = false;
     agent = "starting";
     userLine.textContent = "";
     agentLine.textContent = "";
+    typeIn.value = "";
+    sizeTypeBox();
     workers.clear();
     colL.replaceChildren();
     colR.replaceChildren(screen);
@@ -619,12 +723,14 @@ export function createVoiceMode(o) {
       await abort();
       return;
     }
+    cap.setMuted(muted);
     const w = o.getWorker();
     const b = brainValue();
     const sameAccount = w.account_id && w.engine === b.engine ? { account_id: w.account_id } : {};
     let r;
     try {
-      r = await call("voiceagent.start", { workspace_id: o.workspace.id, ...(o.getChatId() ? { chat_id: o.getChatId() } : {}), brain: { engine: b.engine, ...(b.model ? { model: b.model } : {}), ...(b.effort ? { effort: b.effort } : {}), ...sameAccount }, worker: { ...(w.engine ? { engine: w.engine } : {}), ...(w.model ? { model: w.model } : {}), ...(w.effort ? { effort: w.effort } : {}), ...(w.account_id ? { account_id: w.account_id } : {}), ...(w.mode ? { mode: w.mode } : {}) } });
+      const start = resume ? { workspace_id: resume.workspace_id, chat_id: resume.chat_id, record_id: resume.record_id, muted: resume.muted, brain: resume.brain, worker: resume.worker } : { workspace_id: o.workspace.id, ...(o.getChatId() ? { chat_id: o.getChatId() } : {}), brain: { engine: b.engine, ...(b.model ? { model: b.model } : {}), ...(b.effort ? { effort: b.effort } : {}), ...sameAccount }, worker: { ...(w.engine ? { engine: w.engine } : {}), ...(w.model ? { model: w.model } : {}), ...(w.effort ? { effort: w.effort } : {}), ...(w.account_id ? { account_id: w.account_id } : {}), ...(w.mode ? { mode: w.mode } : {}) } };
+      r = await call("voiceagent.start", start);
     } catch (e) {
       toast(e.message, 9000);
       if (/Claude Code or an API model|No API key|Claude Code is not installed/.test(e.message)) setTimeout(pickBrain, 300);
@@ -644,7 +750,7 @@ export function createVoiceMode(o) {
     paint();
     attachChanged(); // files added before talking go with the first words
     const typed = o.textarea.value.trim();
-    if (typed) { o.textarea.value = ""; o.textarea.dispatchEvent(new Event("input", { bubbles: true })); void call("voiceagent.say", { session, text: typed }).catch((e) => toast(e.message)); }
+    if (!resume && typed) { o.textarea.value = ""; o.textarea.dispatchEvent(new Event("input", { bubbles: true })); void call("voiceagent.say", { session, text: typed }).catch((e) => toast(e.message)); }
   }
 
   /** Something failed while opening: undo cleanly. */
@@ -658,6 +764,10 @@ export function createVoiceMode(o) {
   }
 
   function cleanup() {
+    // Words typed but not sent go back to the message box.
+    if (typeIn.value.trim() && !o.textarea.value.trim()) { o.textarea.value = typeIn.value; o.textarea.dispatchEvent(new Event("input", { bubbles: true })); }
+    typeIn.value = "";
+    sizeTypeBox();
     panel?.close();
     previewing = false;
     clearInterval(tick);
@@ -691,11 +801,21 @@ export function createVoiceMode(o) {
     await finish(false);
   }
 
+  // Question cards stay in the page while hidden: only one on screen counts.
+  const dialogShown = () => [...document.querySelectorAll(".overlay, [role=dialog], [role=alertdialog], [role=menu]")].some((d) => d.getClientRects().length > 0);
   function onKey(e) {
     if (phase !== "on" || !o.root.isConnected || !o.root.offsetParent) return;
+    // In the text box every key is for typing; Esc leaves the box, not voice mode.
+    if (e.target === typeIn) {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); if (!e.isComposing) typeIn.blur(); }
+      return;
+    }
     if (panel) return; // the voice panel is open: its own keys (Esc closes the panel, not voice mode)
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); void leave(); }
     else if (isMicChord(e)) { e.preventDefault(); e.stopPropagation(); setMuted(!muted); }
+    // Just start typing: the first letter lands in the box. Other fields, dialogs and menus keep their keys.
+    else if (e.key.length === 1 && e.key !== " " && !e.metaKey && !e.ctrlKey && !e.altKey && (e.target === document.body || o.root.contains(e.target)) &&
+      !e.target.closest?.("input, textarea, select, [contenteditable]:not([contenteditable=false])") && !dialogShown()) typeIn.focus();
   }
 
   return {

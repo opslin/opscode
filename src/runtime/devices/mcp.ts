@@ -24,7 +24,7 @@ export interface GrantHost {
   /** The engine's own card for this call (running, same tool), so approval shows on it; undefined if none. */
   claimCall(toolName: string): string | undefined;
   toolStart(call: { call_id: string; tool: string; summary: string; detail?: string; choices?: import("../../shared/protocol").ApprovalChoice[] }, needsApproval: boolean): void;
-  toolEnd(callId: string, r: { output: string; is_error: boolean; denied?: boolean }): void;
+  toolEnd(callId: string, r: { output: string; is_error: boolean; denied?: boolean; authoritative?: boolean }): void;
   approve(callId: string): Promise<boolean>;
   askApproval(callId: string, card?: { summary: string; detail?: string; choices?: import("../../shared/protocol").ApprovalChoice[] }): Promise<boolean>;
   /** Which of the card's choices the person picked. */
@@ -143,6 +143,9 @@ async function callTool(grant: Grant, grants: DeviceGrants, name: string, input:
   // Reuse the engine's card for this call when there is one; otherwise show our own.
   const engineCard = host.claimCall(name);
   const callId = engineCard ?? grants.nextId();
+  const finish = (output: string, is_error: boolean) => {
+    if (!engineCard || tool.publishResult) host.toolEnd(callId, { output, is_error, authoritative: tool.publishResult });
+  };
   if (!engineCard) host.toolStart({ call_id: callId, tool: name, summary, ...(detail ? { detail } : {}), ...(choices?.length ? { choices } : {}) }, rule === "ask");
   if (rule === "ask") {
     const allowed = engineCard ? await host.askApproval(callId, { summary, ...(detail ? { detail } : {}), ...(choices?.length ? { choices } : {}) }) : await host.approve(callId);
@@ -153,14 +156,14 @@ async function callTool(grant: Grant, grants: DeviceGrants, name: string, input:
   }
   try {
     const askUser = host.askUser;
-    const r = await tool.run(input, { root: host.root, signal: grant.abort.signal, saveNote: () => { throw new Error("not available"); }, readSkill: () => undefined, ...(host.choiceOf?.(callId) !== undefined ? { choice: host.choiceOf(callId) } : {}), ...(askUser ? { ask: (qs) => askUser(callId, qs) } : {}) });
-    if (!engineCard) host.toolEnd(callId, { output: r.output, is_error: r.is_error });
+    const r = await tool.run(input, { callId, root: host.root, signal: grant.abort.signal, saveNote: () => { throw new Error("not available"); }, readSkill: () => undefined, ...(host.choiceOf?.(callId) !== undefined ? { choice: host.choiceOf(callId) } : {}), ...(askUser ? { ask: (qs) => askUser(callId, qs) } : {}) });
+    finish(r.output, r.is_error);
     const content: Json[] = [{ type: "text", text: r.output }];
     if (r.image) content.push({ type: "image", data: r.image.data, mimeType: r.image.media_type });
     return { content, isError: r.is_error };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    if (!engineCard) host.toolEnd(callId, { output: msg, is_error: true });
+    finish(msg, true);
     return textResult(msg, true);
   }
 }

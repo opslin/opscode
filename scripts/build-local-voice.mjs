@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const source = join(root, "native/local-voice");
-const cache = join(root, "out/cache/voice-runtime");
+const defaultCache = join(root, "out/cache/voice-runtime");
 const pythonVersion = "3.12.14";
 const release = "20260901";
 const sdk = "kittenml==0.9.8";
@@ -24,7 +24,7 @@ const platforms = {
 const hash = (data) => createHash("sha256").update(data).digest("hex");
 const run = (exe, args) => execFileSync(exe, args, { stdio: "inherit", cwd: root, windowsHide: true });
 
-export function prepareLocalVoice(target = `${process.platform}-${process.arch}`) {
+export function prepareLocalVoice(target = `${process.platform}-${process.arch}`, cache = defaultCache) {
   const platform = platforms[target];
   if (!platform) throw new Error(`The bundled local voice runtime is unavailable for ${target}.`);
   const requirements = join(source, "requirements.txt");

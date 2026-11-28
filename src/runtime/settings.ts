@@ -3,6 +3,7 @@
 
 import { join } from "node:path";
 import { DEFAULT_SETTINGS, PERMISSION_MODES, type PermissionMode, type Settings } from "../shared/protocol";
+import { SARVAM_DEFAULT_VOICE, SARVAM_VOICES } from "./tts/sarvamVoices";
 import { KITTEN_LANGUAGES } from "./tts/kitten";
 import { ensurePrivateDir, readJson, writeJsonAtomic } from "./jsonFile";
 import { err, isRecord, ok, type Result } from "./rpc";
@@ -61,6 +62,10 @@ export function validateSettingsPatch(input: unknown): Result<Partial<Settings>>
         if (value !== "off" && value !== "auto" && value !== "always") return err("second_review must be off, auto or always");
         out.second_review = value;
         break;
+      case "voice_say_back":
+        if (typeof value !== "boolean") return err("voice_say_back must be a boolean");
+        out.voice_say_back = value;
+        break;
       case "done_check":
         if (typeof value !== "boolean") return err("done_check must be a boolean");
         out.done_check = value;
@@ -78,8 +83,16 @@ export function validateSettingsPatch(input: unknown): Result<Partial<Settings>>
         if (value !== "loose" && value !== "normal" && value !== "strict") return err("voice_strictness must be loose, normal or strict");
         out.voice_strictness = value;
         break;
+      case "tts_engine":
+        if (value !== "local" && value !== "sarvam") return err("tts_engine must be local or sarvam");
+        out.tts_engine = value;
+        break;
+      case "sarvam_voice":
+        if (typeof value !== "string" || !SARVAM_VOICES.some((v) => v.id === value)) return err("Choose a supported Sarvam voice");
+        out.sarvam_voice = value;
+        break;
       case "tts_locale":
-        if (typeof value !== "string" || (value !== "auto" && !KITTEN_LANGUAGES.includes(value))) return err("Choose a supported speech output language");
+        if (typeof value !== "string" || (value !== "auto" && value !== "hinglish" && !KITTEN_LANGUAGES.includes(value))) return err("Choose a supported speech output language");
         out.tts_locale = value;
         break;
       case "tts_voice":
@@ -96,6 +109,15 @@ export function validateSettingsPatch(input: unknown): Result<Partial<Settings>>
         break;
       case "voice_brain_model":
       case "voice_brain_effort":
+        if (typeof value !== "string" || value.length > 120 || /[\u0000-\u001f]/.test(value)) return err(`${key} must be a short text`);
+        out[key] = value;
+        break;
+      case "upgrade_engine":
+        if (typeof value !== "string" || !/^(|api|claude-code|codex|antigravity|qoder)$/.test(value)) return err("upgrade_engine must be an engine id or empty");
+        out.upgrade_engine = value;
+        break;
+      case "upgrade_model":
+      case "upgrade_effort":
         if (typeof value !== "string" || value.length > 120 || /[\u0000-\u001f]/.test(value)) return err(`${key} must be a short text`);
         out[key] = value;
         break;
@@ -130,7 +152,7 @@ export class SettingsStore {
   private readonly file: string;
   private current: Settings;
 
-  constructor(stateDir: string) {
+  constructor(stateDir: string, private readonly sarvamConnected: () => boolean = () => false) {
     ensurePrivateDir(stateDir);
     this.file = join(stateDir, "settings.json");
     this.current = this.load();
@@ -141,6 +163,7 @@ export class SettingsStore {
   }
 
   update(patch: Partial<Settings>): Settings {
+    if (patch.tts_engine === "sarvam" && !this.sarvamConnected()) throw new Error("Test and connect your Sarvam key first.");
     this.current = { ...this.current, ...patch };
     writeJsonAtomic(this.file, this.current);
     return this.get();
@@ -149,7 +172,7 @@ export class SettingsStore {
   /** Keeps only valid known keys from disk; falls back to defaults. */
   private load(): Settings {
     const raw = readJson(this.file);
-    const merged: Settings = { ...DEFAULT_SETTINGS };
+    const merged: Settings = { ...DEFAULT_SETTINGS, sarvam_voice: SARVAM_DEFAULT_VOICE };
     if (isRecord(raw)) {
       for (const [key, value] of Object.entries(raw)) {
         const one = validateSettingsPatch({ [key]: value });
