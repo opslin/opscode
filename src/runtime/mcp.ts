@@ -15,6 +15,9 @@ import { McpOAuth, SignInRequired, OAuthFailed } from "./mcpOAuth";
 const PROTOCOL = "2024-11-05";
 const LIST_TIMEOUT_MS = 20_000;
 const CALL_TIMEOUT_MS = 120_000;
+/** Servers whose tools may wait on slow work (a video render) before they answer. */
+const SLOW_CALL_TIMEOUT_MS: Record<string, number> = { higgsfield: 600_000 };
+const MAX_TOOL_PAGES = 20;
 const MAX_SERVERS = 32;
 const MAX_RESULT_CHARS = 32 * 1024;
 
@@ -57,6 +60,14 @@ export const DEFAULT_EXPOSE: Record<string, readonly string[]> = {
   tinyfish: ["run_deep_research", "run_deep_research_async", "get_deep_research", "list_deep_research"],
   firecrawl: ["firecrawl_map", "firecrawl_developer_search", "firecrawl_gov_search"],
   "firecrawl-signin": ["firecrawl_map", "firecrawl_developer_search", "firecrawl_gov_search"],
+  // Higgsfield has about 200 tools. Models get the ones for making media; account, billing, publishing and delete tools stay hidden.
+  higgsfield: [
+    "balance", "list_workspaces", "select_workspace", "models_explore", "models_list", "models_get", "get_presets", "get_preset_instructions",
+    "generate_image", "generate_image_batch", "generate_video", "generate_video_batch", "generate_audio", "generate_audio_batch",
+    "estimate_image_cost", "estimate_video_cost", "estimate_audio_cost", "jobs_wait", "job_display", "show_generations", "show_generation_by_ids", "show_medias",
+    "media_upload", "media_confirm", "media_import_url", "remove_background", "upscale_image", "upscale_video", "outpaint_image", "reframe",
+    "motion_control", "list_voices", "voice_change",
+  ],
 };
 export const COVERED_BY_WEB: Record<string, readonly string[]> = {
   tinyfish: ["search", "fetch_content"],
@@ -157,6 +168,22 @@ const parseTools = (res: unknown): McpTool[] => {
   return out;
 };
 
+/** Every page of a server's tool list (large servers send it in parts). */
+async function allTools(page: (params: Record<string, unknown>) => Promise<unknown>): Promise<McpTool[]> {
+  const out: McpTool[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  for (let i = 0; i < MAX_TOOL_PAGES; i++) {
+    const res = await page(cursor ? { cursor } : {});
+    out.push(...parseTools(res));
+    const next = isRecord(res) && typeof res.nextCursor === "string" ? res.nextCursor : undefined;
+    if (!next || seen.has(next)) break;
+    seen.add(next);
+    cursor = next;
+  }
+  return out;
+}
+
 // ---- stdio ---------------------------------------------------------------------
 
 class StdioClient implements Client {
@@ -252,7 +279,7 @@ class StdioClient implements Client {
   }
 
   async listTools(): Promise<McpTool[]> {
-    return parseTools(await this.request("tools/list", {}, LIST_TIMEOUT_MS));
+    return allTools((params) => this.request("tools/list", params, LIST_TIMEOUT_MS));
   }
   async callTool(name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<{ text: string; is_error: boolean }> {
     return toolResult(await this.request("tools/call", { name, arguments: args }, CALL_TIMEOUT_MS, signal));
@@ -278,10 +305,10 @@ interface HttpAuth {
 class HttpClient implements Client {
   private session: string | undefined;
   private nextId = 1;
-  constructor(private readonly url: string, private readonly extraHeaders: Record<string, string> = {}, private readonly auth?: HttpAuth) {}
+  constructor(private readonly url: string, private readonly extraHeaders: Record<string, string> = {}, private readonly auth?: HttpAuth, private readonly callTimeoutMs = CALL_TIMEOUT_MS) {}
 
-  static async start(url: string, headers?: Record<string, string>, auth?: HttpAuth): Promise<HttpClient> {
-    const c = new HttpClient(url, headers, auth);
+  static async start(url: string, headers?: Record<string, string>, auth?: HttpAuth, callTimeoutMs?: number): Promise<HttpClient> {
+    const c = new HttpClient(url, headers, auth, callTimeoutMs);
     await c.rpc("initialize", { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: "opscode", version: "0.0.1" } }, LIST_TIMEOUT_MS);
     await c.rpc("notifications/initialized", undefined, LIST_TIMEOUT_MS, true);
     return c;
@@ -340,10 +367,10 @@ class HttpClient implements Client {
   }
 
   async listTools(): Promise<McpTool[]> {
-    return parseTools(await this.rpc("tools/list", {}, LIST_TIMEOUT_MS));
+    return allTools((params) => this.rpc("tools/list", params, LIST_TIMEOUT_MS));
   }
   async callTool(name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<{ text: string; is_error: boolean }> {
-    return toolResult(await this.rpc("tools/call", { name, arguments: args }, CALL_TIMEOUT_MS, false, signal));
+    return toolResult(await this.rpc("tools/call", { name, arguments: args }, this.callTimeoutMs, false, signal));
   }
   close(): void { /* stateless */ }
 }
@@ -577,7 +604,7 @@ export class McpManager {
         else {
           // A server known to need a sign-in that has none yet is not even called.
           if (c.oauth && !this.oauth.has(c.id) && !hasAuthHeader(c.headers)) throw new SignInRequired();
-          l.client = await HttpClient.start(c.url!, c.headers, { token: () => this.oauth.accessToken(c.id, c.url!), renew: () => this.oauth.refresh(c.id) });
+          l.client = await HttpClient.start(c.url!, c.headers, { token: () => this.oauth.accessToken(c.id, c.url!), renew: () => this.oauth.refresh(c.id) }, c.catalog ? SLOW_CALL_TIMEOUT_MS[c.catalog] : undefined);
         }
         l.tools = await l.client.listTools();
         l.state = "ready";

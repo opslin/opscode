@@ -69,7 +69,8 @@ export async function startOAuthMcp(opts = {}) {
           const refresh = `rt-${randomBytes(6).toString("hex")}`;
           s.access.add(access);
           s.refresh.set(refresh, f.client_id);
-          return json(res, 200, { access_token: access, token_type: "Bearer", expires_in: s.expiresIn, refresh_token: refresh, scope: "read write" });
+          const who = f.grant_type === "authorization_code" ? { id_token: `x.${Buffer.from(JSON.stringify({ email: "person@example.test" })).toString("base64url")}.y` } : {}; // as real services do: who signed in comes with the first trade only
+          return json(res, 200, { access_token: access, token_type: "Bearer", expires_in: s.expiresIn, refresh_token: refresh, scope: "read write", ...who });
         };
         if (f.grant_type === "authorization_code") {
           const c = s.codes.get(f.code);

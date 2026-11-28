@@ -15,7 +15,7 @@ export interface CatalogInput {
   /** Not needed to connect; with it the server gives more (Firecrawl works without a key, rate-limited). */
   optional?: boolean;
 }
-export type CatalogCategory = "Developer tools" | "Productivity" | "Data and analytics" | "Payments and cloud" | "Communication" | "Web" | "Email and marketing";
+export type CatalogCategory = "Developer tools" | "Productivity" | "Data and analytics" | "Payments and cloud" | "Communication" | "Web" | "Email and marketing" | "Images and video";
 export interface CatalogEntry {
   id: string;
   name: string;
@@ -59,6 +59,12 @@ export const MCP_CATALOG: CatalogEntry[] = [
     transport: "http", url: "https://agent.tinyfish.ai/mcp",
     inputs: [{ key: "TINYFISH_API_KEY", label: "API key", help: "agent.tinyfish.ai → API keys. Sign-up is free, and TinyFish says Search and Fetch are free; the Agent and Browser tools are metered.", as: "header", header: "Authorization", template: "Bearer {value}" }],
     docs: "https://docs.tinyfish.ai/mcp-integration",
+  },
+  {
+    id: "higgsfield", category: "Images and video", featured: true, name: "Higgsfield", mark: "Hf", logo: "higgsfield.svg", description: "Make images, video and voice with your Higgsfield account (Seedance, Nano Banana, GPT Image and more)",
+    transport: "http", url: "https://mcp.higgsfield.ai/mcp", auth: "oauth", inputs: [],
+    note: "Making media uses your Higgsfield plan or credits.",
+    docs: "https://higgsfield.ai/mcp",
   },
   {
     id: "zoho-campaigns", category: "Email and marketing", name: "Zoho Campaigns", mark: "Zc", logo: "zoho.svg", description: "Email marketing: campaigns, contacts, segments and reports (80+ tools)",

@@ -65,7 +65,7 @@ export function createPluginsPage() {
     if (s.state === "error") return { text: s.error ?? "Can't start", warn: true };
     if (s.state === "connecting") return { text: "Starting…", warn: false };
     if (!s.enabled) return { text: "Off", warn: false };
-    if (s.state === "ready") return { text: `${s.auth === "oauth" ? "Signed in · " : ""}${s.tools.length} tool${s.tools.length === 1 ? "" : "s"}`, warn: false };
+    if (s.state === "ready") return { text: `${s.auth === "oauth" ? `${s.account ?? "Signed in"} · ` : ""}${s.tools.length} tool${s.tools.length === 1 ? "" : "s"}`, warn: false };
     return { text: s.enabled ? "Off" : "Off", warn: false };
   }
   const needsSetup = (s) => s.enabled && (s.needs_signin || s.needs_key);
@@ -299,7 +299,7 @@ export function createPluginsPage() {
     let signin = null;
     if (s.auth === "oauth") {
       const button = s.signing_in ? h("div", { class: "pl-row-actions" }, h("button", { class: "btn btn-sm", type: "button", disabled: true }, "Waiting for the browser…"), h("button", { class: "btn btn-sm", type: "button", onclick: () => signInCancel(s) }, "Cancel"))
-        : s.signed_in ? h("div", { class: "pl-row-actions" }, h("span", { class: "pl-signed" }, icon("check"), "Signed in"), h("button", { class: "btn btn-sm", type: "button", onclick: () => signOut(s) }, "Sign out"))
+        : s.signed_in ? h("div", { class: "pl-row-actions" }, h("span", { class: "pl-signed" }, icon("check"), s.account ? `Signed in as ${s.account}` : "Signed in"), h("button", { class: "btn btn-sm", type: "button", onclick: () => signOut(s) }, "Sign out"))
         : h("button", { class: "btn btn-primary btn-sm", type: "button", dataset: { act: "signin" }, onclick: () => signIn(s) }, "Sign in");
       signin = h("section", { class: "pl-block", dataset: { block: "signin" } }, h("h3", {}, "Sign-in"), button,
         h("p", { class: "field-help" }, s.signed_in ? "Opscode keeps this sign-in on this computer and renews it by itself when the service allows." : "Opens your browser so you can sign in to the service. Opscode keeps the sign-in on this computer. Agents see the tools, never your login."),
@@ -318,8 +318,8 @@ export function createPluginsPage() {
     paintTools();
     // Which tools models may use (Firecrawl, TinyFish: only a few; the rest cost tokens, and some can spend money).
     const sees = typeof s.models_see === "number" ? h("p", { class: "field-help", dataset: { slot: "models-see" } },
-      `Models can use ${s.models_see} of ${s.tools.length} tools${s.models_mode === "research" ? ": the research ones. Search and page reading come through Opscode's own web_search and web_read. Tools that spend money are never given." : s.models_mode === "all" ? " (all except tools that spend money)." : "."} `,
-      s.models_mode ? h("button", { class: "link", type: "button", onclick: () => state.client.call("mcp.set_exposure", { id: s.id, mode: s.models_mode === "all" ? "research" : "all" }).catch((err) => toast(err.message)) }, s.models_mode === "all" ? "Back to the research ones" : "Give models all of them") : null) : null;
+      `Models can use ${s.models_see} of ${s.tools.length} tools${s.models_mode === "research" ? (s.catalog === "higgsfield" ? ": the ones for making images, video and voice. Account, billing and publishing tools are left out." : ": the research ones. Search and page reading come through Opscode's own web_search and web_read. Tools that spend money are never given.") : s.models_mode === "all" ? " (all except tools that spend money)." : "."} `,
+      s.models_mode ? h("button", { class: "link", type: "button", onclick: () => state.client.call("mcp.set_exposure", { id: s.id, mode: s.models_mode === "all" ? "research" : "all" }).catch((err) => toast(err.message)) }, s.models_mode === "all" ? (s.catalog === "higgsfield" ? "Back to the media ones" : "Back to the research ones") : "Give models all of them") : null) : null;
     const listBtn = h("button", { class: "link", type: "button", onclick: async () => { listBtn.textContent = "Listing…"; try { await state.client.call("mcp.refresh", { id: s.id }); } catch (err) { toast(err.message); } listBtn.textContent = "List its tools"; } }, "List its tools");
     const idle = s.tools.length ? `~${tokens(s.tools.reduce((n, t) => n + t.name.length + t.description.length + 40, 0)).toLocaleString("en-US")} tokens` : "Once listed";
 
@@ -334,6 +334,7 @@ export function createPluginsPage() {
       fact("From", s.plugin ? s.plugin : s.source ?? (s.catalog ? "Opscode's list" : "Added by you")),
       fact("Whose", "Just me"),
       fact("Sign-in", s.auth === "oauth" ? "Browser sign-in" : s.secrets?.length ? "A key" : "None"),
+      s.account ? fact("Account", s.account) : null,
       h("div", { class: "pl-facts-h" }, "Reach"),
       fact("Engines", engineIcons()),
       fact("Idle cost", idle),

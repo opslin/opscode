@@ -624,6 +624,8 @@ export interface McpServerInfo {
   signing_in?: boolean;
   /** When the stored sign-in runs out (it is renewed by itself when the service allows). */
   expires_at?: string;
+  /** Who is signed in (an email or user name), when the service says. */
+  account?: string;
   /** The server said "sign in first" and there is no sign-in yet. */
   needs_signin?: boolean;
 }
